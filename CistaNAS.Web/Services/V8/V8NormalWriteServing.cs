@@ -11,12 +11,13 @@ namespace CistaNAS.Web.Services.V8;
 
 /// <summary>Common existing-volume normal HTTPS writer surface. The PostgreSQL
 /// path is explicitly prepared, retains the active claim on host stop, and can
-/// close only via the offline exact fresh-backup operator. No default or dynamic
-/// control plane activation.</summary>
+/// close only via the offline exact fresh-backup operator. Dynamic creation is a separate explicit opt-in;
+/// no default activation.</summary>
 internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDrain drain,
     IPAddress address, int port, bool normalHttps, Func<string, bool> hostAllowed, string certificatePath,
     string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
-    V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false) : IAsyncDisposable
+    V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false,
+    V8PostgreSqlWriterAdmission.State? dynamicClaim = null, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? dynamicPins = null) : IAsyncDisposable
 {
     internal Guid DeploymentId => deployment;
     internal V8SequentialWriterDrain Drain => drain;
@@ -24,6 +25,21 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     internal int Port => port;
     internal bool IsNormalHttps => normalHttps;
     internal bool ExistingVolumeControlPlane => existingVolumeControlPlane;
+    internal bool DynamicSignedVolumeCreation => dynamicClaim is not null && dynamicPins is not null;
+    internal V8SlotSignerPin? FindPinnedOwner(string ownerId)
+    {
+        if (!DynamicSignedVolumeCreation) return null;
+        var found = dynamicPins!.Where(c => c.IndependentlyPinnedOwner.UserId == ownerId)
+            .Select(c => c.IndependentlyPinnedOwner.Fingerprint).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return found.Length == 1 ? new(ownerId, found[0].ToUpperInvariant()) : null;
+    }
+    internal Task<V8BootstrapResult> CreateSignedVolumeAsync(V8VolumeBootstrap bootstrap, string ownerId, Guid volumeId,
+        V8SignedOwnerVolumeBootstrap? request, CancellationToken ct)
+    {
+        var pin = FindPinnedOwner(ownerId);
+        if (pin is null || dynamicClaim is null || dynamicPins is null) return Task.FromResult(V8BootstrapResult.Invalid);
+        return bootstrap.CreateSignedUnderActiveClaimAsync(dynamicClaim, dynamicPins, ownerId, volumeId, pin, request, ct);
+    }
     internal bool HostAllowed(string host) => hostAllowed(host);
     internal string CertificatePath => certificatePath;
     internal string? CertificatePassword => certificatePassword;
@@ -37,7 +53,9 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         CancellationToken ct = default)
     {
         var mode = options.V8.NormalPostgreSqlWriteServing;
-        if (options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled)
+        if (options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled
+            || options.V8.NormalLocalWriteServing.DynamicSignedVolumeCreationEnabled || options.V8.NormalHttpsWriteServing.DynamicSignedVolumeCreationEnabled
+            || mode.DynamicSignedVolumeCreationEnabled && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled))
             throw new InvalidOperationException("Existing-volume control-plane mutation requires the prepared PostgreSQL writer profile.");
         if (!mode.Enabled)
         {
@@ -92,7 +110,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             new(options.V8.DeploymentId, v.VolumeId, v.Epoch, 0), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
         var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
             TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
-        var admission = V8NormalWriterAdmissionLimits.Create(mode, pins.Length, budget);
+        var admission = V8NormalWriterAdmissionLimits.Create(mode,
+            mode.DynamicSignedVolumeCreationEnabled ? V8QuiescedLocalPair.MaxPairedVolumes : pins.Length, budget);
         if (string.IsNullOrWhiteSpace(options.Database.ConnectionString)) throw new InvalidDataException("Explicit PostgreSQL connection required.");
         var pg = new NpgsqlConnectionStringBuilder(options.Database.ConnectionString) { Pooling = false };
         if (string.IsNullOrWhiteSpace(pg.Database) || string.IsNullOrWhiteSpace(pg.Host)) throw new InvalidDataException("Explicit PostgreSQL database and host required.");
@@ -104,7 +123,7 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         {
             // Do not initialize, migrate, qualify or touch an unprepared pair.
             await using var db = OpenPg();
-            var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct);
+            var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct, allowSignedExtensions: mode.DynamicSignedVolumeCreationEnabled);
             var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn)
                 ?? throw new InvalidOperationException("The matching closed PostgreSQL V8 writer admission was refused.");
             async Task RetainActiveAfterDrain(CancellationToken stop)
@@ -120,7 +139,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             }
             return new(claim.Active.DeploymentId, claim.Drain, ip, mode.ListenPort, true,
                 host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
-                storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled);
+                storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled,
+                mode.DynamicSignedVolumeCreationEnabled ? claim.Active : null, mode.DynamicSignedVolumeCreationEnabled ? cuts : null);
         }
         catch { await storage.DisposeAsync(); throw; }
     }

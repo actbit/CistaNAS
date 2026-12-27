@@ -18,14 +18,15 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
-        if (!readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
+        if (!readOnly || dynamicWriter is { DynamicSignedVolumeCreation: true })
+            V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapMethods("/capability", [HttpMethods.Head], async (UserManager<ApplicationUser> accounts,
             V8SigningIdentityRegistry signing, HttpContext ctx) =>
@@ -39,6 +40,7 @@ internal static class V8OwnerVolumeEndpoints
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
             if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
+            else if (dynamicWriter is { DynamicSignedVolumeCreation: true }) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-signed-volume-control-v1";
             else if (normalExistingVolumeControls) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-existing-control-v1";
             else if (normalResolvedWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-v1";
             return Results.NoContent();
@@ -83,6 +85,39 @@ internal static class V8OwnerVolumeEndpoints
                 _ => Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" }),
             };
         }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
+
+        // Separate signed-only route: the legacy password-wrap-only PUT remains absent in normal mode.
+        if (dynamicWriter is { DynamicSignedVolumeCreation: true })
+        {
+            routes.MapPut("/{volumeId:guid}/signed-creation", async (Guid volumeId, V8SignedOwnerVolumeBootstrap? request,
+                UserManager<ApplicationUser> accounts, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+                var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+                if (owner is null) return Results.Unauthorized();
+                if (dynamicWriter.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
+                return (await dynamicWriter.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted)) switch
+                {
+                    V8BootstrapResult.Created => Results.Created($"{Route}/{volumeId:D}/signed-creation", value: null),
+                    V8BootstrapResult.AlreadyCreated => Results.NoContent(),
+                    V8BootstrapResult.Conflict => Results.Conflict(new { code = "v8_volume_id_unavailable" }),
+                    _ => Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" }),
+                };
+            }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
+            routes.MapGet("/{volumeId:guid}/signed-creation", async (Guid volumeId,
+                UserManager<ApplicationUser> accounts, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                if (!ctx.Request.IsHttps) return Results.BadRequest();
+                var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+                if (owner is null) return Results.Unauthorized();
+                var pin = dynamicWriter.FindPinnedOwner(owner.Id);
+                if (pin is null) return Results.NotFound();
+                var signed = await bootstrap.ReadVerifiedCreationAsync(deploymentId, volumeId, pin, ctx.RequestAborted);
+                return signed is null ? Results.NotFound() : Results.Ok(signed);
+            });
+        }
 
         routes.MapGet("/{volumeId:guid}", async (Guid volumeId, UserManager<ApplicationUser> accounts,
             V8VolumeBootstrap bootstrap, HttpContext ctx) =>

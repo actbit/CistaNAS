@@ -147,17 +147,21 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
     }
 
     internal async Task<bool> VerifyCreationProofAsync(Guid deploymentId, Guid volumeId, V8SlotSignerPin pin, CancellationToken ct)
+        => await ReadVerifiedCreationAsync(deploymentId, volumeId, pin, ct) is not null;
+
+    internal async Task<V8SignedOwnerVolumeBootstrap?> ReadVerifiedCreationAsync(Guid deploymentId, Guid volumeId, V8SlotSignerPin pin, CancellationToken ct)
     {
         var encoded = await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().Where(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId)
             .Select(v => v.Proof).SingleOrDefaultAsync(ct);
-        if (encoded is not { Length: >= 1 and <= 8192 }) return false;
+        if (encoded is not { Length: >= 1 and <= 8192 }) return null;
         V8OwnerVolumeCreationProof? proof;
         try { proof = JsonSerializer.Deserialize<V8OwnerVolumeCreationProof>(encoded, StrictProof); }
-        catch (JsonException) { return false; }
+        catch (JsonException) { return null; }
         var wrap = await ReadOwnAsync(deploymentId, pin.UserId, volumeId, ct);
         var owner = await new V8SigningIdentityRegistry(db).ReadOwnAsync(deploymentId, pin.UserId, ct);
-        return proof is not null && wrap is not null && owner is not null
-            && V8OwnerVolumeCreationVerification.Verify(new(wrap, proof), new(deploymentId, volumeId, pin.UserId, ProtocolVersion, 1), pin, owner.Card);
+        if (proof is null || wrap is null || owner is null) return null;
+        var signed = new V8SignedOwnerVolumeBootstrap(wrap, proof);
+        return V8OwnerVolumeCreationVerification.Verify(signed, new(deploymentId, volumeId, pin.UserId, ProtocolVersion, 1), pin, owner.Card) ? signed : null;
     }
 
     internal const int OwnerPageLimit = 64;

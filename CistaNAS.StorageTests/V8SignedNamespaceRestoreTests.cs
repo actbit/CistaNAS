@@ -1319,13 +1319,169 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         closedRow = await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(stop);
                         Console.WriteLine("V8_PG_SIGNED_AUTHORITY_EXPANSION ACTIVE_CAS EXACT_REPLAY PRIOR_SET_REQUIRED FRESH_CLOSE DERIVED_PIN_SET");
 
-                        Task WriteCutsAsync(string path, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cutsToWrite) => File.WriteAllTextAsync(path,
+                        // Ordinary stock HTTPS process with the separately opted-in dynamic mode.
+                        // The original configuration pins remain unchanged after the prior signed expansion.
+                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                        var dynamicStop = dynamicLifetime.Token;
+                        var dynamicSpec = DynamicConfiguration();
+                        Guid dynamicVolumeId = Guid.NewGuid();
+                        const string dynamicFileName = "pg-signed-created.bin";
+                        byte[] dynamicG1 = Enumerable.Range(0, 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
+                        byte[] dynamicG2 = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 13 + 9)).ToArray();
+                        using (var dynamicHost = new Process { StartInfo = dynamicSpec, EnableRaisingEvents = true })
+                        {
+                            var dynamicLines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                            var dynamicReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            void DynamicReceive(string? line)
+                            {
+                                if (line is null) return;
+                                dynamicLines.Enqueue(line);
+                                if (line.Contains("Now listening on: " + origin.GetLeftPart(UriPartial.Authority), StringComparison.Ordinal)) dynamicReady.TrySetResult();
+                            }
+                            dynamicHost.OutputDataReceived += (_, e) => DynamicReceive(e.Data);
+                            dynamicHost.ErrorDataReceived += (_, e) => DynamicReceive(e.Data);
+                            dynamicHost.Exited += (_, _) => dynamicReady.TrySetException(new IOException("Dynamic PG host exited before listening."));
+                            Assert.True(dynamicHost.Start()); dynamicHost.BeginOutputReadLine(); dynamicHost.BeginErrorReadLine();
+                            try
+                            {
+                                await dynamicReady.Task.WaitAsync(dynamicStop);
+                                HttpClientHandler DynamicTrust() => new()
+                                {
+                                    AllowAutoRedirect = false,
+                                    ServerCertificateCustomValidationCallback = (_, serverCert, _, _) =>
+                                        serverCert is not null && serverCert.GetCertHashString(HashAlgorithmName.SHA256) == certSha,
+                                };
+                                using var dynamicAuth = new HttpClient(DynamicTrust()) { BaseAddress = origin };
+                                async Task<string> DynamicLogin(string username, string password)
+                                {
+                                    using var loginResult = await dynamicAuth.PostAsJsonAsync("/api/v1/auth/login", new { username, password }, dynamicStop);
+                                    Assert.Equal(HttpStatusCode.OK, loginResult.StatusCode);
+                                    using var loginDocument = JsonDocument.Parse(await loginResult.Content.ReadAsByteArrayAsync(dynamicStop));
+                                    return loginDocument.RootElement.GetProperty("accessToken").GetString()!;
+                                }
+                                string dynamicToken = await DynamicLogin(owner, stockLoginPassword);
+                                using var dynamicClient = new CistaNasV8SigningIdentityClient(origin, dynamicToken, DynamicTrust());
+                                var dynamicIdentity = Assert.IsType<V8OwnSigningIdentity>(await dynamicClient.GetOwnAsync(dynamicStop));
+                                Assert.True(dynamicClient.CanCreateSignedOwnerVolume && dynamicClient.CanWriteExistingVolumeControlPlane
+                                    && dynamicClient.IsVerifiedNormalWriterSession && dynamicClient.IsNormalControlPlaneReadOnly);
+                                Assert.True(await dynamicClient.IsOwnerVolumeManagementAvailableAsync(dynamicIdentity, dynamicStop));
+                                var dynamicOwner = dynamicClient.BindOwnerVolumes(dynamicIdentity, deployment, pin);
+                                var dynamicDraft = dynamicClient.PrepareSignedOwnerVolume(dynamicOwner, dynamicVolumeId, stockVolumePassword, phrase);
+                                string signedRoute = "/api/v8/owner/volumes/" + dynamicVolumeId.ToString("D") + "/signed-creation";
+                                string unpinnedToken = await DynamicLogin(newRecipient, newRecipientLogin);
+                                using (var unpinned = new HttpRequestMessage(HttpMethod.Put, signedRoute))
+                                {
+                                    unpinned.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", unpinnedToken);
+                                    unpinned.Content = dynamicDraft.CreateContent();
+                                    using var rejected = await dynamicAuth.SendAsync(unpinned, dynamicStop);
+                                    Assert.Equal(HttpStatusCode.NotFound, rejected.StatusCode);
+                                }
+                                using (var unsigned = new HttpRequestMessage(HttpMethod.Put, "/api/v8/owner/volumes/" + dynamicVolumeId.ToString("D")))
+                                {
+                                    unsigned.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", dynamicToken);
+                                    unsigned.Content = JsonContent.Create(new { passwordWrap = new { } });
+                                    using var rejected = await dynamicAuth.SendAsync(unsigned, dynamicStop);
+                                    Assert.True(rejected.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+                                }
+                                Assert.Equal(V8OwnerVolumeCreation.Created, await dynamicClient.CreateSignedOwnerVolumeAsync(dynamicOwner, dynamicDraft, dynamicStop));
+                                Assert.Equal(V8OwnerVolumeCreation.AlreadyCreated, await dynamicClient.CreateSignedOwnerVolumeAsync(dynamicOwner, dynamicDraft, dynamicStop));
+                                var differentDraft = dynamicClient.PrepareSignedOwnerVolume(dynamicOwner, dynamicVolumeId, stockVolumePassword, phrase);
+                                Assert.Equal(V8OwnerVolumeCreation.Conflict, await dynamicClient.CreateSignedOwnerVolumeAsync(dynamicOwner, differentDraft, dynamicStop));
+                                var dynamicVolume = await dynamicClient.ConfirmCreatedSignedOwnerVolumeAsync(dynamicOwner, dynamicDraft, dynamicStop);
+                                Assert.Contains(dynamicVolumeId, Assert.IsType<V8OwnerVolumePage>(await dynamicClient.ListOwnerVolumesAsync(dynamicOwner, ct: dynamicStop)).VolumeIds);
+                                using var dynamicUnlocked = V8OwnerPasswordBootstrap.Open(dynamicVolume.Scope, dynamicVolume.PasswordWrap, stockVolumePassword);
+                                byte[] dynamicKey = dynamicUnlocked.Borrow().ToArray();
+                                try
+                                {
+                                    using var dynamicFirst = await dynamicClient.PrepareNormalOwnerStreamAsync(dynamicOwner, dynamicVolume, enrollment.Card,
+                                        dynamicFileName, dynamicG1.Length, null, null, 0, stockVolumePassword, phrase, dynamicStop, dynamicStop);
+                                    using var dynamicInput1 = new MemoryStream(dynamicG1, writable: false);
+                                    var dynamicSaved1 = await dynamicFirst.SaveAsync(dynamicInput1, dynamicStop);
+                                    Assert.Equal(1, dynamicSaved1.ContentGeneration);
+                                    using var dynamicSecond = await dynamicClient.PrepareNormalOwnerStreamAsync(dynamicOwner, dynamicVolume, enrollment.Card,
+                                        dynamicFileName, dynamicG2.Length, dynamicFileName, dynamicSaved1, 1, stockVolumePassword, phrase, dynamicStop, dynamicStop);
+                                    using var dynamicInput2 = new MemoryStream(dynamicG2, writable: false);
+                                    var dynamicSaved2 = await dynamicSecond.SaveAsync(dynamicInput2, dynamicStop);
+                                    Assert.Equal(2, dynamicSaved2.ContentGeneration);
+                                    var dynamicListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                        enrollment.Card, dynamicVolumeId, 1, dynamicKey, dynamicStop, 2, dynamicStop));
+                                    var dynamicEntry = Assert.Single(dynamicListing.Entries);
+                                    using var dynamicReader = await dynamicClient.OpenVerifiedOwnerPinnedFileAsync(dynamicOwner, dynamicSaved2, dynamicEntry.VerifiedMetadata!, dynamicKey, dynamicStop, dynamicStop);
+                                    Assert.Equal(dynamicG2, await ReadAllAsync(dynamicReader, dynamicStop));
+                                }
+                                finally { CryptographicOperations.ZeroMemory(dynamicKey); }
+                                using var dynamicTerminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
+                                    ArgumentList = { "-TERM", dynamicHost.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
+                                await dynamicTerminate.WaitForExitAsync(dynamicStop); Assert.Equal(0, dynamicTerminate.ExitCode);
+                                await dynamicHost.WaitForExitAsync(dynamicStop); dynamicHost.WaitForExit();
+                                Assert.Equal(0, dynamicHost.ExitCode);
+                                Assert.Contains(dynamicLines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
+                            }
+                            finally { if (!dynamicHost.HasExited) { dynamicHost.Kill(entireProcessTree: true); await dynamicHost.WaitForExitAsync(); } }
+                        }
+                        var dynamicActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, dynamicStop))!.Value;
+                        Assert.True(dynamicActive.Matches); Assert.NotNull(dynamicActive.State.WriterId);
+                        var dynamicFinalCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(writerDb, priorPins, dynamicStop, allowSignedExtensions: true);
+                        Assert.Equal(4, dynamicFinalCuts.Length);
+                        Assert.Equal(2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
+                        string dynamicSpool = Path.Combine(root.FullName, "dynamic-active.dump");
+                        await using (var output = File.Create(dynamicSpool))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
+                        string dynamicPair = Path.Combine(root.FullName, "dynamic-close-pair");
+                        await using (var input = File.OpenRead(dynamicSpool))
+                            await V8QuiescedPostgreSqlPair.CaptureManyAsync(input, writerObjects, dynamicPair,
+                                (dump, ct) => RestoreMulti(dump, "dynamic_close_verified", ct), dynamicFinalCuts, dynamicStop);
+                        await using var dynamicDump = File.OpenRead(Path.Combine(dynamicPair, V8QuiescedPostgreSqlPair.DumpFile));
+                        await using var dynamicDb = await RestoreMulti(dynamicDump, "dynamic_close_independent", dynamicStop);
+                        var dynamicBootstrap = new V8VolumeBootstrap(dynamicDb);
+                        var dynamicProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await dynamicBootstrap.ReadVerifiedCreationAsync(deployment, dynamicVolumeId, pin, dynamicStop));
+                        using var dynamicRestoredKey = V8OwnerPasswordBootstrap.Open(dynamicProof.Proof.Scope, dynamicProof.PasswordWrap, stockVolumePassword);
+                        byte[] dynamicRestoredGroup = dynamicRestoredKey.Borrow().ToArray();
+                        try
+                        {
+                            var dynamicObjects = new LocalStorageProvider(Path.Combine(dynamicPair, V8QuiescedLocalPair.ObjectsDirectory));
+                            var dynamicSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(dynamicDb, dynamicObjects)
+                                .ListAsync(deployment, dynamicVolumeId, 1, owner, null, dynamicStop));
+                            var dynamicRestoredListing = V8NamespaceProjection.Open(dynamicSnapshot, deployment, dynamicVolumeId, 1, pin, enrollment.Card, dynamicRestoredGroup);
+                            var dynamicRestoredEntry = Assert.Single(dynamicRestoredListing.Entries.Where(e => e.RelativePath == dynamicFileName));
+                            var dynamicScope = Assert.IsType<V8PinnedReadScope>(dynamicRestoredEntry.FileScope); Assert.Equal(2, dynamicScope.ContentGeneration);
+                            var dynamicDescriptor = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(dynamicDb).ReadCommittedOwnAsync(dynamicScope.File, owner, 2));
+                            var dynamicManifest = dynamicDescriptor.Manifest!;
+                            var dynamicLayout = V8ReadManifestCommitment.OpenVerifiedLayout(dynamicScope, dynamicRestoredEntry.VerifiedMetadata!, dynamicDescriptor.Dek,
+                                dynamicRestoredGroup, dynamicManifest.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                            using var dynamicRestoredReader = V8PinnedFileReader.Open(dynamicScope, dynamicLayout, dynamicRestoredGroup, async (request, dst, ct) =>
+                            {
+                                byte[] body = Assert.IsType<byte[]>(await dynamicObjects.ReadAsync(dynamicManifest.Key(dynamicScope.File, request.Ordinal), ct));
+                                body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                            }, dynamicStop);
+                            Assert.Equal(dynamicG2, await ReadAllAsync(dynamicRestoredReader, dynamicStop));
+                        }
+                        finally { CryptographicOperations.ZeroMemory(dynamicRestoredGroup); }
+                        await WriteCutsAsync(priorCutsJson, expanded, dynamicStop); await WriteCutsAsync(pgCutsJson, dynamicFinalCuts, dynamicStop);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, dynamicDb, dynamicPair, 0, true,
+                            dynamicActive.State.WriterId!.Value, dynamicActive.State.Revision, priorCutsJson);
+                        var dynamicClosed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, dynamicStop))!.Value;
+                        Assert.True(dynamicClosed.Matches); Assert.Null(dynamicClosed.State.WriterId);
+                        Assert.Equal(V8PostgreSqlWriterAdmission.OwnerSetDigest(dynamicFinalCuts), dynamicClosed.State.VerifiedOwnerSetSha256);
+                        expanded = dynamicFinalCuts;
+                        closedRow = await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(dynamicStop);
+                        Console.WriteLine($"V8_PG_DYNAMIC_SIGNED_STOCK CREATE EXACT_REPLAY UNPINNED_UNSIGNED_REFUSED G2_FULL_SHA={Convert.ToHexString(SHA256.HashData(dynamicG2))} INDEPENDENT_RESTORE FRESH_CLOSE");
+
+                        ProcessStartInfo DynamicConfiguration()
+                        {
+                            var config = StockPgConfiguration();
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
+                            return config;
+                        }
+
+
+                        Task WriteCutsAsync(string path, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cutsToWrite, CancellationToken? tokenOverride = null) => File.WriteAllTextAsync(path,
                             JsonSerializer.Serialize(cutsToWrite.Select(c => new
                             {
                                 deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
                                 keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
                                 ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
-                            })), stop);
+                            })), tokenOverride ?? stop);
                         // Simulate an incomplete DB/provider pair on the disposable
                         // prefix only. Never reset the marker or credit the storage.
                         byte[] exactMarker = Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(secondWriterObjects, default));

@@ -107,6 +107,8 @@ public sealed class V8NormalLocalWriteServingOptions
     public bool CompatibleS3OptIn { get; set; }
     // Existing-volume signing/slot/share mutations, only in explicitly prepared PostgreSQL HTTPS mode.
     public bool ExistingVolumeControlPlaneEnabled { get; set; }
+    // Opt-in only for an active, verified PostgreSQL writer with existing controls.
+    public bool DynamicSignedVolumeCreationEnabled { get; set; }
     public int LoopbackPort { get; set; }
     public string ListenAddress { get; set; } = "";
     public int ListenPort { get; set; }

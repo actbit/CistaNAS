@@ -498,10 +498,12 @@ if (normalRead is not null || normalWriter is not null)
     // A local writer can mutate files in existing independently pinned volumes;
     // enrollment, volume creation, receiver slots and delivery stay read-only.
     app.MapV8SigningIdentity(deployment, readOnly: !existingControls, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
-        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls);
-    // Fixed independently pinned volume set: owner volume creation remains absent.
-    app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null,
-        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls);
+        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
+        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true);
+    // A separately opted-in signed creation route retains the independently pinned owner set.
+    app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
+        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
+        dynamicWriter: normalWriter);
     // These authenticated read-only calls also revalidate on every file open.
     // Use the existing bounded metadata bucket, not the unrelated general IP API window.
     app.MapV8ReceiverSlots(deployment, writerDrain: normalWriter?.Drain, readOnly: !existingControls, useMetadataReadRateLimit: true);
