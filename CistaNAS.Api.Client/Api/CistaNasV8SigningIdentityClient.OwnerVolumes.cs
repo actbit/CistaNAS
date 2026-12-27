@@ -174,6 +174,18 @@ public sealed partial class CistaNasV8SigningIdentityClient
     }
 
 
+    /// <summary>Bounded public signed wrap for the offline first-owner commissioning command.
+    /// No request is sent and neither password nor the independent pin file is exported.</summary>
+    public byte[] PrepareFirstOwnerCommissionJson(V8OwnerVolumesSession scope, Guid volumeId,
+        ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
+    {
+        var signed = PrepareFirstOwnerCommissionDraft(scope, volumeId, volumePassphrase, communicationPassphrase);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(signed, OwnerVolumeJson);
+        if (json.Length is < 1 or > 8192)
+            throw new InvalidDataException("The public first-owner commission draft exceeds its bound.");
+        return json;
+    }
+
     public V8SignedOwnerVolumeDraft PrepareSignedOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
         ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
     {

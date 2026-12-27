@@ -25,6 +25,9 @@ public partial class V8OwnerVolumesWindow : Window
     private V8SignedOwnerVolumeDraft? _pendingSigned;
     private bool HasPending => _pending is not null || _pendingSigned is not null;
     private Guid? _cursor;
+    private bool _initialPageEmpty;
+    private bool CanExportCommission => _owner is not null && _initialPageEmpty && !HasPending
+        && _session is { Client.IsNormalControlPlaneReadOnly: false, Client.CanCreateSignedOwnerVolume: false };
     private bool _busy;
     private readonly MountService _v8Drives = new();
     private string? _mountedV8Key;
@@ -135,6 +138,8 @@ public partial class V8OwnerVolumesWindow : Window
     private async Task LoadPage(Guid? after, Guid? include = null)
     {
         if (_session is not { } session || _owner is not { } owner) return;
+        _initialPageEmpty = false;
+        SetDraftState();
         // Keep the user's selected volume only if it is still in the refreshed page.
         Guid? selected = include ?? (VolumeIds.SelectedItem is Guid current ? current : null);
         var page = await session.Client.ListOwnerVolumesAsync(owner, after, ct: _stop);
@@ -144,10 +149,64 @@ public partial class V8OwnerVolumesWindow : Window
         VolumeIds.ItemsSource = ids;
         VolumeIds.SelectedItem = selected is { } retained && ids.Contains(retained) ? retained : null;
         _cursor = page?.NextAfter;
+        _initialPageEmpty = page is { VolumeIds.Count: 0, NextAfter: null } && after is null && include is null;
+        SetDraftState();
         Next.IsEnabled = _cursor.HasValue;
         Status.Text = page is null ? "一覧を取得できませんでした。"
             : ids.Count == 0 ? "所有ボリュームはありません。" : "";
     }
+
+    // This exports only the locally signed public encrypted wrap. The server-side
+    // offline command still independently checks the owner's pin, empty deployment,
+    // stopped writers and exact scope. No HTTP creation is performed here.
+    private async void ExportCommissionClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!CanExportCommission || _session is not { } session || _owner is not { } owner) return;
+        byte[] secret = [], check = [], communication = [], json = [];
+        try
+        {
+            secret = Utf8.GetBytes(NewPassword.Text ?? "");
+            check = Utf8.GetBytes(ConfirmPassword.Text ?? "");
+            communication = Utf8.GetBytes(NewCommunicationPassword.Text ?? "");
+            ClearPasswords();
+            if (secret.Length == 0 || !CryptographicOperations.FixedTimeEquals(secret, check) || communication.Length == 0)
+            {
+                Status.Text = "ボリュームパスワードを2回、通信署名パスワードを入力してください。";
+                return;
+            }
+            if (StorageProvider is not { CanSave: true } storage)
+                throw new InvalidOperationException("Local save is not available.");
+            Guid id = Guid.NewGuid();
+            using var file = await storage.SaveFilePickerAsync(new()
+            {
+                Title = "初回導入用の署名済みJSONを保存",
+                SuggestedFileName = $"cistanas-v8-first-owner-{id:D}.json",
+                DefaultExtension = "json",
+                FileTypeChoices = [new FilePickerFileType("JSON") { Patterns = ["*.json"], MimeTypes = ["application/json"] }],
+                ShowOverwritePrompt = true,
+            });
+            _stop.ThrowIfCancellationRequested();
+            if (file is null) { Status.Text = "保存を中止しました。サーバーには送信していません。"; return; }
+            json = await Task.Run(() => session.Client.PrepareFirstOwnerCommissionJson(owner, id, secret, communication), _stop);
+            _stop.ThrowIfCancellationRequested();
+            await using (var output = await file.OpenWriteAsync())
+            {
+                if (output.CanSeek) output.SetLength(0);
+                await output.WriteAsync(json, _stop);
+                await output.FlushAsync(_stop);
+            }
+            _stop.ThrowIfCancellationRequested();
+            Status.Text = $"初回導入用JSONを保存しました（未作成 ID: {id:D}）。独立確認した署名指紋を運用者へ別経路で伝えてください。サーバーには送信していません。";
+        }
+        finally
+        {
+            if (!_stop.IsCancellationRequested) ClearPasswords();
+            CryptographicOperations.ZeroMemory(secret);
+            CryptographicOperations.ZeroMemory(check);
+            CryptographicOperations.ZeroMemory(communication);
+            CryptographicOperations.ZeroMemory(json);
+        }
+    });
 
     private async void PrepareClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
@@ -537,6 +596,9 @@ public partial class V8OwnerVolumesWindow : Window
         bool canPrepare = !HasPending && !controlReadOnly;
         bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && !HasPending;
         Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = NewCommunicationPassword.IsEnabled = canPrepare;
+        ExportCommission.IsVisible = CommissionExplanation.IsVisible = CanExportCommission;
+        ExportCommission.IsEnabled = CanExportCommission;
+        NewCommunicationPassword.IsVisible = _session?.Client.CanCreateSignedOwnerVolume == true || CanExportCommission;
         OpenSave.IsEnabled = canSelect && !readOnly;
         OpenShare.IsEnabled = canSelect && _session?.Client.CanWriteExistingVolumeControlPlane == true;
         Commit.IsEnabled = HasPending && !controlReadOnly;

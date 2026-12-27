@@ -64,6 +64,33 @@ public sealed class V8OwnerVolumeClientTests
     }
 
     [Fact]
+    public async Task FirstOwnerCommissionJsonIsLocalBoundedAndVerifiableWithoutServerMutation()
+    {
+        using var client = NewClient(new Handler((_, _) => throw new InvalidOperationException("Offline export must not call an owner endpoint.")));
+        var session = client.BindOwnerVolumes((await client.GetOwnAsync())!, Deployment, Pin);
+        byte[] body = client.PrepareFirstOwnerCommissionJson(session, Volume,
+            "separate first-owner volume phrase"u8, "synthetic enrollment phrase"u8);
+        Assert.InRange(body.Length, 1, 8192);
+        string json = System.Text.Encoding.UTF8.GetString(body);
+        Assert.DoesNotContain("separate first-owner volume phrase", json);
+        Assert.DoesNotContain("synthetic enrollment phrase", json);
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(new[] { "passwordWrap", "proof" }.Order(), document.RootElement.EnumerateObject().Select(p => p.Name).Order());
+        var strict = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+            AllowDuplicateProperties = false, MaxDepth = 8
+        };
+        var draft = Assert.IsType<V8SignedOwnerVolumeBootstrap>(JsonSerializer.Deserialize<V8SignedOwnerVolumeBootstrap>(body, strict));
+        Assert.True(V8OwnerVolumeCreationVerification.Verify(draft, Expected, Pin, Identity.Value.Card));
+        using var key = V8OwnerPasswordBootstrap.Open(Expected, draft.PasswordWrap, "separate first-owner volume phrase"u8);
+        Assert.Equal(32, key.Borrow().Length);
+        using var other = NewClient(new Handler((_, _) => throw new InvalidOperationException("Unexpected request.")));
+        Assert.Throws<ArgumentException>(() => other.PrepareFirstOwnerCommissionJson(session, Volume,
+            "separate first-owner volume phrase"u8, "synthetic enrollment phrase"u8));
+    }
+
+    [Fact]
     public async Task BindingRequiresExpectedIdentityAndDoesNotTransferAcrossLogin()
     {
         using var client = NewClient(new Handler((_, _) => throw new InvalidOperationException("Unexpected owner request.")));
