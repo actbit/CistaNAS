@@ -459,7 +459,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             root.Delete(recursive: true);
         }
 
-        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "")
+        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "", bool isolatedImmutableFixture = true)
         {
             var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
             Assert.Equal("http", endpoint.Scheme);
@@ -477,7 +477,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             });
             return new S3StorageProvider("paired-multi-fixture", "us-east-1", endpoint.AbsoluteUri,
                 "paired-multi/" + deployment.ToString("N") + suffix, client,
-                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
+                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: isolatedImmutableFixture);
         }
 
         LocalStorageProvider Provider(string name) => new(Path.Combine(root.FullName, name), enableImmutableCreate: true);
@@ -742,12 +742,38 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Console.WriteLine("V8_PG_LOGICAL_CUT LIVE_INDEPENDENT_EQUAL CLAIM_EXCLUDED QUARANTINE_ROW_CHANGE_REFUSED SOURCE_UNCHANGED");
                         // A new disposable PG DB + separate Seaweed prefix; do not
                         // give the retained independent restore or live fixture a claim.
-                        await using var writerObjects = OpenMultiSeaweedFixture("-writer");
-                        await using var secondWriterObjects = OpenMultiSeaweedFixture("-writer");
+                        await using var writerObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        await using var secondWriterObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        await using var ordinaryObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        Assert.False(writerObjects.SupportsImmutableCreate);
+                        Assert.False(writerObjects.SupportsV8WriterAdmission);
+                        await Assert.ThrowsAsync<NotSupportedException>(() => writerObjects.QualifyCompatibleV8ImmutableWriterAsync(false, default));
+                        await writerObjects.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                        await secondWriterObjects.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                        Assert.True(writerObjects.SupportsImmutableCreate);
+                        Assert.True(secondWriterObjects.SupportsV8WriterAdmission);
+                        Assert.False(writerObjects.SupportsCanonicalAdmission);
+                        Assert.False(ordinaryObjects.SupportsImmutableCreate);
+                        Assert.False(ordinaryObjects.SupportsV8WriterAdmission);
                         await using var writerDump = File.OpenRead(publishedDump);
                         await using var writerDb = await RestoreMulti(writerDump, "multi_writer", default);
-                        Assert.Equal(recovery, await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(writerDb,
-                            objects, writerObjects, [first, second], default));
+                        // The live candidate has its one reserved qualification probe;
+                        // detached backup copies must still have an exact object union.
+                        foreach (var (cut, expectedReport) in new[] { (first, recovery[0].Report), (second, recovery[1].Report) })
+                        {
+                            Assert.Equal(expectedReport, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(writerDb,
+                                objects, writerObjects, cut.Expected, cut.IndependentlyPinnedOwner, default));
+                            Assert.Equal(expectedReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(writerDb,
+                                writerObjects, cut.Expected, cut.IndependentlyPinnedOwner, default));
+                        }
+                        var expectedKeys = (await objects.ListAsync(null)).Append(".v8-writer-admission.probe").Order(StringComparer.Ordinal);
+                        Assert.Equal(expectedKeys, (await writerObjects.ListAsync(null)).Order(StringComparer.Ordinal));
+                        var sampleKey = (await objects.ListAsync(null)).First();
+                        byte[] originalCipher = Assert.IsType<byte[]>(await writerObjects.ReadAsync(sampleKey));
+                        using (var different = new MemoryStream(new byte[] { 0x42 }, writable: false))
+                            Assert.False(await secondWriterObjects.TryCreateImmutableAsync(sampleKey, different));
+                        Assert.Equal(originalCipher, await writerObjects.ReadAsync(sampleKey));
+                        Console.WriteLine("V8_COMPATIBLE_WRITER_EXPLICIT PER_INSTANCE NO_FIXTURE_BYPASS NO_REPLACE CANONICAL_DISABLED ORDINARY_DISABLED");
                         var budget = V8PairVerificationBudget.Default;
                         await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(recoveredDb, objects,
                             writerDb, writerObjects, [first, second], true, budget);
