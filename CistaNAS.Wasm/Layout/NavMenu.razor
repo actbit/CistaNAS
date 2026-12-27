@@ -43,7 +43,7 @@
                 </NavLink>
             </div>
             }
-            @if (!_preparedNormal)
+            @if (!_preparedNormal || _existingControls)
             {
             <div class="nav-item px-3">
                 <NavLink class="nav-link" href="v8-enrollment">
@@ -94,11 +94,13 @@
 @code {
     private bool _hasUsers = true;
     private bool _preparedNormal;
+    private bool _existingControls;
 
     protected override async Task OnInitializedAsync()
     {
         Auth.StateChanged += OnAuthStateChanged;
         _preparedNormal = await Profile.IsPreparedNormalAsync();
+        _existingControls = await Profile.HasExistingVolumeControlAsync();
         // A prepared normal V8 profile already requires a verified existing account DB.
         // Setup is not mapped there; probing on every reconstructed layout only consumes
         // the shared authentication request budget needed for login.

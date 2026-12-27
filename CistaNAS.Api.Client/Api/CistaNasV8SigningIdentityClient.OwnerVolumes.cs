@@ -45,6 +45,22 @@ public sealed class V8OwnerVolumeDraft
     }
 }
 
+public sealed class V8SignedOwnerVolumeDraft
+{
+    private readonly byte[] _body;
+    internal V8SignedOwnerVolumeDraft(V8OwnerVolumesSession session, Guid volumeId, byte[] body)
+        => (Session, VolumeId, _body) = (session, volumeId, body.ToArray());
+    internal V8OwnerVolumesSession Session { get; }
+    public Guid VolumeId { get; }
+    internal bool Matches(byte[] body) => _body.AsSpan().SequenceEqual(body);
+    internal HttpContent CreateContent()
+    {
+        var content = new ByteArrayContent(_body.ToArray());
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        return content;
+    }
+}
+
 public sealed record V8OwnerVolumePage(IReadOnlyList<Guid> VolumeIds, Guid? NextAfter);
 
 public sealed record V8OwnOwnerVolume(V8OwnerBootstrapScope Scope, V8OwnerPasswordWrap PasswordWrap);
@@ -139,6 +155,71 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (json.Length > OwnerVolumeBodyLimit)
             throw new InvalidDataException("The V8 owner volume request exceeds its body limit.");
         return new V8OwnerVolumeDraft(scope, volumeId, json);
+    }
+
+    private const int SignedOwnerVolumeBodyLimit = 8192;
+
+    public V8SignedOwnerVolumeDraft PrepareSignedOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
+        ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
+    {
+        if (!CanCreateSignedOwnerVolume) throw new NotSupportedException("Signed V8 owner volume creation is not advertised.");
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        using var material = V8OwnerPasswordBootstrap.Create(expected, volumePassphrase);
+        var signed = V8CommunicationIdentity.SignOwnerVolumeCreation(communicationPassphrase, scope.SigningSalt,
+            scope.SigningDerivationVersion, expected, scope.Pin, material.PasswordWrap);
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(signed, OwnerVolumeJson);
+        if (body.Length > SignedOwnerVolumeBodyLimit) throw new InvalidDataException("Signed owner volume creation exceeds its body limit.");
+        return new(scope, volumeId, body);
+    }
+
+    public async Task<V8OwnerVolumeCreation> CreateSignedOwnerVolumeAsync(V8OwnerVolumesSession scope,
+        V8SignedOwnerVolumeDraft draft, CancellationToken ct = default)
+    {
+        RequireSignedDraft(scope, draft);
+        string path = OwnerVolumesPath + draft.VolumeId.ToString("D") + "/signed-creation";
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Put, path);
+        request.Content = draft.CreateContent();
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Created)
+        {
+            if (response.Headers.Location?.OriginalString != path) throw new InvalidDataException("Unexpected signed owner volume location.");
+            return V8OwnerVolumeCreation.Created;
+        }
+        if (response.StatusCode == HttpStatusCode.NoContent) return V8OwnerVolumeCreation.AlreadyCreated;
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            var conflict = await ReadOwnerVolumeJsonAsync<OwnerVolumeConflict>(response, deadline.Token).ConfigureAwait(false);
+            if (conflict.Code == "v8_volume_id_unavailable") return V8OwnerVolumeCreation.Conflict;
+        }
+        throw UnexpectedStatus(response.StatusCode);
+    }
+
+    public async Task<V8OwnOwnerVolume> ConfirmCreatedSignedOwnerVolumeAsync(V8OwnerVolumesSession scope,
+        V8SignedOwnerVolumeDraft draft, CancellationToken ct = default)
+    {
+        RequireSignedDraft(scope, draft);
+        var expected = GetExpectedOwnerScope(scope, draft.VolumeId);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, OwnerVolumesPath + draft.VolumeId.ToString("D") + "/signed-creation");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedStatus(response.StatusCode);
+        var signed = await ReadOwnerVolumeJsonAsync<V8SignedOwnerVolumeBootstrap>(response, deadline.Token, SignedOwnerVolumeBodyLimit).ConfigureAwait(false);
+        if (signed.Proof?.Scope != expected || !draft.Matches(JsonSerializer.SerializeToUtf8Bytes(signed, OwnerVolumeJson)))
+            throw new InvalidDataException("Signed V8 owner volume creation readback differs from the exact locally signed draft.");
+        var volume = await ReadOwnOwnerVolumeAsync(scope, draft.VolumeId, deadline.Token).ConfigureAwait(false);
+        if (volume is null || !V8OwnerVolumeCreationVerification.WrapDigest(volume.PasswordWrap).AsSpan().SequenceEqual(
+            V8OwnerVolumeCreationVerification.WrapDigest(signed.PasswordWrap)))
+            throw new InvalidDataException("The ordinary owner volume read does not match the signed creation proof.");
+        return volume;
+    }
+
+    private void RequireSignedDraft(V8OwnerVolumesSession scope, V8SignedOwnerVolumeDraft draft)
+    {
+        if (!CanCreateSignedOwnerVolume) throw new NotSupportedException("Signed V8 owner volume creation is not advertised.");
+        ArgumentNullException.ThrowIfNull(draft);
+        GetExpectedOwnerScope(scope, draft.VolumeId);
+        if (!ReferenceEquals(scope, draft.Session)) throw new ArgumentException("The signed draft belongs to another bound session.", nameof(draft));
     }
 
     /// <summary>Sends only the prepared password wrap. No implicit retries, reauth, or fallback.</summary>
@@ -253,16 +334,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new ArgumentException("The V8 owner scope belongs to another login.", nameof(scope));
     }
 
-    private static async Task<T> ReadOwnerVolumeJsonAsync<T>(HttpResponseMessage response, CancellationToken ct)
+    private static async Task<T> ReadOwnerVolumeJsonAsync<T>(HttpResponseMessage response, CancellationToken ct, int bodyLimit = OwnerVolumeBodyLimit)
         where T : class
     {
         if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
-            || response.Content.Headers.ContentLength > OwnerVolumeBodyLimit)
+            || response.Content.Headers.ContentLength > bodyLimit)
             throw new InvalidDataException("Invalid V8 owner volume response type or length.");
-        byte[] buffer = new byte[OwnerVolumeBodyLimit + 1];
+        byte[] buffer = new byte[bodyLimit + 1];
         using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         int length = await stream.ReadAtLeastAsync(buffer, buffer.Length, false, ct).ConfigureAwait(false);
-        if (length > OwnerVolumeBodyLimit)
+        if (length > bodyLimit)
             throw new InvalidDataException("The V8 owner volume response exceeds its body limit.");
         try
         {

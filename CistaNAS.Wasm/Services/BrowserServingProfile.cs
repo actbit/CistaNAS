@@ -8,12 +8,13 @@ namespace CistaNAS.Wasm.Services;
 /// The actual V8 endpoints must independently match their exact capability.</summary>
 public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav)
 {
-    private Task<bool>? _prepared;
-    public Task<bool> IsPreparedNormalAsync() => _prepared ??= ProbeAsync();
+    private Task<(bool Prepared, bool ExistingControls)>? _prepared;
+    public async Task<bool> IsPreparedNormalAsync() => (await (_prepared ??= ProbeAsync())).Prepared;
+    public async Task<bool> HasExistingVolumeControlAsync() => (await (_prepared ??= ProbeAsync())).ExistingControls;
 
-    private async Task<bool> ProbeAsync()
+    private async Task<(bool Prepared, bool ExistingControls)> ProbeAsync()
     {
-        if (new Uri(nav.BaseUri).Scheme != Uri.UriSchemeHttps) return false;
+        if (new Uri(nav.BaseUri).Scheme != Uri.UriSchemeHttps) return default;
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, "/api/v8/browser-profile");
@@ -22,10 +23,12 @@ public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav
             request.SetBrowserRequestOption("credentials", "omit");
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-            return response.StatusCode == HttpStatusCode.NoContent && response.Headers.CacheControl?.NoStore == true
+            bool prepared = response.StatusCode == HttpStatusCode.NoContent && response.Headers.CacheControl?.NoStore == true
                 && response.Headers.TryGetValues("X-CistaNAS-V8-Browser-Profile", out var values)
                 && values.SequenceEqual(["prepared-normal-v1"], StringComparer.Ordinal);
+            return (prepared, prepared && response.Headers.TryGetValues("X-CistaNAS-V8-Control-Plane", out var controls)
+                && controls.SequenceEqual(["existing-volume-control-v1"], StringComparer.Ordinal));
         }
-        catch (Exception) { return false; }
+        catch (Exception) { return default; }
     }
 }

@@ -22,7 +22,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
     private const string Compatible = "--qualify-compatible-s3";
     private const string Bytes = "--max-ciphertext-bytes", Seconds = "--verification-timeout-seconds";
     private const string WriterId = "--expected-writer-id", Revision = "--expected-revision";
-    private const string Pair = "--retained-pair", Cuts = "--cuts-json";
+    private const string Pair = "--retained-pair", Cuts = "--cuts-json", PriorCuts = "--prior-cuts-json";
     internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close;
 
     internal static async Task<int> RunAsync(string[] args)
@@ -33,7 +33,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
         if (args is [_, "--help"])
         {
             Console.WriteLine($"{action} {string.Join(" ", required.Select(f => f + " <value>"))} {Stop}" +
-                (action == Inspect ? "" : $" {Retain} {Restored} [{Compatible}] [{Bytes} <bytes> {Seconds} <seconds>]"));
+                (action == Inspect ? "" : $" {Retain} {Restored} [{Compatible}] [{Bytes} <bytes> {Seconds} <seconds>]" + (action == Close ? $" [{PriorCuts} <absolute-path>]" : "")));
             Console.WriteLine("Configure target CistaNas__Database__Provider=postgresql, CistaNas__Database__ConnectionString and CistaNas__Storage__Provider=s3, BucketOrContainer, PathPrefix, RegionOrConnectionString, EndpointOverride, EnableImmutableCreate. Use AWS credential chain. Retained connection: CISTANAS_V8_RETAINED_PG_CONNECTION. Never pass credentials on the command line.");
             return 0;
         }
@@ -44,13 +44,14 @@ internal static class V8PostgreSqlWriterOperatorCommand
             string key = args[i];
             if (key == Stop || action != Inspect && (key is Retain or Restored or Compatible))
             { if (!flags.Add(key)) return Refuse("InvalidArguments", 2); continue; }
-            if ((!required.Contains(key, StringComparer.Ordinal) && !(action != Inspect && (key is Bytes or Seconds)))
+            if ((!required.Contains(key, StringComparer.Ordinal) && !(action != Inspect && (key is Bytes or Seconds)) && !(action == Close && key == PriorCuts))
                 || ++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--", StringComparison.Ordinal)
                 || !fields.TryAdd(key, args[i])) return Refuse("InvalidArguments", 2);
         }
         if (!flags.Contains(Stop) || action != Inspect && (!flags.Contains(Retain) || !flags.Contains(Restored)))
             return Refuse("OperatorStopDrainRetentionOrRestoreNotConfirmed", 3);
-        if (required.Any(k => !fields.ContainsKey(k)) || required.Where(k => k is Pair or Cuts).Any(k => !Path.IsPathFullyQualified(fields[k])))
+        if (required.Any(k => !fields.ContainsKey(k)) || required.Where(k => k is Pair or Cuts).Any(k => !Path.IsPathFullyQualified(fields[k]))
+            || fields.TryGetValue(PriorCuts, out var priorFile) && !Path.IsPathFullyQualified(priorFile))
             return Refuse("InvalidArguments", 2);
         Guid writer = Guid.Empty, revision = Guid.Empty;
         if (action == Close && (!Guid.TryParseExact(fields[WriterId], "D", out writer) || writer == Guid.Empty
@@ -97,6 +98,12 @@ internal static class V8PostgreSqlWriterOperatorCommand
             }
             var cuts = await V8StoppedBackupPairCommand.ReadCutsAsync(fields[Cuts], cancel.Token);
             if (cuts is null) return Refuse("InvalidCuts", 2);
+            IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? prior = null;
+            if (fields.TryGetValue(PriorCuts, out var priorPath))
+            {
+                prior = await V8StoppedBackupPairCommand.ReadCutsAsync(priorPath, cancel.Token);
+                if (prior is null) return Refuse("InvalidPriorCuts", 2);
+            }
             string pair = V8NormalReadAdmission.RequireDirectory(fields[Pair]);
             string dump = Path.Combine(pair, V8QuiescedPostgreSqlPair.DumpFile);
             V8NormalReadAdmission.RejectLink(dump);
@@ -112,7 +119,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
                 await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(retainedDb, retained, db, candidate, cuts, true, budget,
                     cancel.Token, flags.Contains(Compatible));
             else if (!await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(db, candidate, retainedDb, retained,
-                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible))) return Refuse("ExactFreshActivePairRequired", 3);
+                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible), prior)) return Refuse("ExactFreshActivePairRequired", 3);
             Console.WriteLine(JsonSerializer.Serialize(new { prepared = action == Prepare, closed = action == Close,
                 volumes = cuts.Count, ordinaryWriterStarted = false, retainedSourceUnchanged = true }));
             return 0;

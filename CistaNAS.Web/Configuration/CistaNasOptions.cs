@@ -86,6 +86,8 @@ public sealed class V8Options
     public V8NormalLocalWriteServingOptions NormalLocalWriteServing { get; set; } = new();
     /// <summary>Explicit prepared direct HTTPS writer with an exact listening address and host allowlist.</summary>
     public V8NormalLocalWriteServingOptions NormalHttpsWriteServing { get; set; } = new();
+    /// <summary>Explicit prepared PostgreSQL/immutable S3 direct HTTPS writer. Default off.</summary>
+    public V8NormalLocalWriteServingOptions NormalPostgreSqlWriteServing { get; set; } = new();
 }
 
 public sealed class V8NormalReadServingOptions
@@ -101,6 +103,12 @@ public sealed class V8NormalLocalWriteServingOptions
 {
     public bool Enabled { get; set; }
     public bool PreviousWritersStopped { get; set; }
+    // Only the PostgreSQL normal HTTPS mode uses the explicit compatible-S3 proof.
+    public bool CompatibleS3OptIn { get; set; }
+    // Existing-volume signing/slot/share mutations, only in explicitly prepared PostgreSQL HTTPS mode.
+    public bool ExistingVolumeControlPlaneEnabled { get; set; }
+    // Opt-in only for an active, verified PostgreSQL writer with existing controls.
+    public bool DynamicSignedVolumeCreationEnabled { get; set; }
     public int LoopbackPort { get; set; }
     public string ListenAddress { get; set; } = "";
     public int ListenPort { get; set; }

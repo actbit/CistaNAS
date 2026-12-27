@@ -74,7 +74,7 @@ internal static class V8PostgreSqlWriterAdmission
     internal static async Task<bool> TryCloseAfterDrainingAsync(Claim claim, AppDbContext db, IStorageProvider storage,
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
         bool allWritersStoppedAndBackupRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
-        bool explicitlyQualifyCompatibleS3 = false)
+        bool explicitlyQualifyCompatibleS3 = false, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null)
     {
         ArgumentNullException.ThrowIfNull(claim);
         await claim.Drain.StopAndDrainAsync(ct);
@@ -90,9 +90,11 @@ internal static class V8PostgreSqlWriterAdmission
             || await V8WriterStorageAdmission.ReadAsync(freshBackup, ct) is not null) return false;
         var current = await VerifyAsync(db, storage, cuts, budget, ct);
         var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct);
-        if (current != backup || current.Owners != active.VerifiedOwnerSetSha256) return false;
+        if (current != backup) return false;
+        if (current.Owners != active.VerifiedOwnerSetSha256
+            && !await VerifySignedExtensionAsync(db, freshBackupDb, active, cuts, priorPinnedCuts, ct)) return false;
         await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
-        var closed = active with { WriterId = null, Revision = Guid.NewGuid(), VerifiedCutSha256 = current.Digest };
+        var closed = active with { WriterId = null, Revision = Guid.NewGuid(), VerifiedOwnerSetSha256 = current.Owners, VerifiedCutSha256 = current.Digest };
         if (!await ChangeDbAsync(db, active, closed, ct)) return false;
         return await V8WriterStorageAdmission.CompareExchangeAsync(storage, Encode(active), Encode(closed), ct)
             && await BothAsync(db, storage, closed, ct);
@@ -105,13 +107,14 @@ internal static class V8PostgreSqlWriterAdmission
     internal static async Task<bool> TryCloseExternallyStoppedAsync(AppDbContext db, IStorageProvider storage,
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
         Guid expectedWriter, Guid expectedRevision, bool allWritersStoppedAndDrainedAndBackupRetained,
-        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false)
+        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null)
     {
         if (!allWritersStoppedAndDrainedAndBackupRetained || expectedWriter == Guid.Empty || expectedRevision == Guid.Empty) return false;
         var active = await ReadDbAsync(db, ct);
         if (active is null || active.WriterId != expectedWriter || active.Revision != expectedRevision) return false;
         return await TryCloseAfterDrainingAsync(new(active, new()), db, storage, freshBackupDb, freshBackup,
-            cuts, true, budget, ct, explicitlyQualifyCompatibleS3);
+            cuts, true, budget, ct, explicitlyQualifyCompatibleS3, priorPinnedCuts);
     }
 
     internal static async Task<(State State, bool Matches)?> InspectStoppedAsync(AppDbContext db, IStorageProvider storage, CancellationToken ct)
@@ -180,6 +183,39 @@ internal static class V8PostgreSqlWriterAdmission
         return cuts;
     }
 
+    internal static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadCurrentPinnedCutsAsync(AppDbContext db,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedPins, CancellationToken ct = default, bool allowSignedExtensions = false)
+    {
+        var pins = Freeze(suppliedPins);
+        if (!db.Database.IsNpgsql()) throw new InvalidOperationException("PostgreSQL required.");
+        var actual = await db.V8VolumeAuthorities.AsNoTracking().Take(V8QuiescedLocalPair.MaxPairedVolumes + 1).ToArrayAsync(ct);
+        if (actual.Length > V8QuiescedLocalPair.MaxPairedVolumes || pins.Length > actual.Length || !allowSignedExtensions && pins.Length != actual.Length)
+            throw new InvalidDataException("The prepared PostgreSQL writer authority set changed.");
+        var derived = pins.Select(pin =>
+        {
+            var scope = actual.SingleOrDefault(v => v.DeploymentId == pin.Expected.DeploymentId && v.VolumeId == pin.Expected.VolumeId
+                && v.OwnerId == pin.IndependentlyPinnedOwner.UserId && v.KeyEpoch == pin.Expected.KeyEpoch
+                && v.ProtocolVersion == 8 && !v.IsRetired);
+            if (scope?.CatalogRevision is not long revision || revision < 0 || revision > V8PairedSnapshotVerifier.MaxReceipts)
+                throw new InvalidDataException("The pinned PostgreSQL V8 authority is unavailable.");
+            return pin with { Expected = pin.Expected with { CatalogRevision = revision } };
+        }).ToList();
+        foreach (var row in actual.Where(v => !pins.Any(p => p.Expected.VolumeId == v.VolumeId)))
+        {
+            var ownerPins = pins.Where(p => p.IndependentlyPinnedOwner.UserId == row.OwnerId).Select(p => p.IndependentlyPinnedOwner.Fingerprint)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (!allowSignedExtensions || ownerPins.Length != 1 || row.DeploymentId != pins[0].Expected.DeploymentId
+                || row.VolumeId == Guid.Empty || row.KeyEpoch != 1 || row.ProtocolVersion != 8 || row.IsRetired
+                || row.CatalogRevision is not long revision || revision < 0 || revision > V8PairedSnapshotVerifier.MaxReceipts)
+                throw new InvalidDataException("An extra V8 volume is not within the independently pinned owner set.");
+            var ownerPin = new V8SlotSignerPin(row.OwnerId, ownerPins[0].ToUpperInvariant());
+            if (!await new V8VolumeBootstrap(db).VerifyCreationProofAsync(row.DeploymentId, row.VolumeId, ownerPin, ct))
+                throw new InvalidDataException("An extra V8 volume lacks a verified signed creation proof.");
+            derived.Add(new(new(row.DeploymentId, row.VolumeId, 1, revision), ownerPin));
+        }
+        return Freeze(derived);
+    }
+
     private static async Task<Cut> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
     {
@@ -191,6 +227,7 @@ internal static class V8PostgreSqlWriterAdmission
             && v.VolumeId == c.Expected.VolumeId && v.KeyEpoch == c.Expected.KeyEpoch && v.CatalogRevision == c.Expected.CatalogRevision
             && v.OwnerId == c.IndependentlyPinnedOwner.UserId && v.ProtocolVersion == 8 && !v.IsRetired)))
             throw new InvalidDataException("The cuts do not exactly cover all active PostgreSQL V8 authorities.");
+        _ = await V8StoppedControlPlaneVerifier.VerifyAsync(db, cuts, budget.PerVerificationTimeout, ct);
         var reports = new List<V8QuiescedLocalPair.VolumeReport>();
         long bytes = 0;
         foreach (var cut in cuts)
@@ -204,11 +241,7 @@ internal static class V8PostgreSqlWriterAdmission
         }
         if (logical != await V8PostgreSqlLogicalCut.ComputeAsync(db, ct))
             throw new InvalidDataException("PostgreSQL logical cut changed during stopped verification.");
-        string owners = Digest(JsonSerializer.SerializeToUtf8Bytes(cuts.Select(c => new
-        {
-            c.Expected.DeploymentId, c.Expected.VolumeId, c.Expected.KeyEpoch,
-            c.IndependentlyPinnedOwner.UserId, c.IndependentlyPinnedOwner.Fingerprint,
-        }).ToArray()));
+        string owners = OwnerSetDigest(cuts);
         return new(owners, Digest(JsonSerializer.SerializeToUtf8Bytes(new
         {
             Format = Version, Owners = owners, Logical = logical,
@@ -217,6 +250,41 @@ internal static class V8PostgreSqlWriterAdmission
                 r.Report.ReferencedCiphertextSetSha256 }).ToArray(),
         })));
     }
+
+    internal static string OwnerSetDigest(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
+        => Digest(JsonSerializer.SerializeToUtf8Bytes(Freeze(cuts).Select(c => new
+        {
+            c.Expected.DeploymentId, c.Expected.VolumeId, c.Expected.KeyEpoch,
+            c.IndependentlyPinnedOwner.UserId, c.IndependentlyPinnedOwner.Fingerprint,
+        }).ToArray()));
+
+    // A monotone expansion is explicit: the independent prior set must hash to
+    // the active claim, no old authority may disappear/change, and every new
+    // volume requires a valid signed creation by an already independently pinned owner.
+    private static async Task<bool> VerifySignedExtensionAsync(AppDbContext db, AppDbContext backup,
+        State active, V8QuiescedLocalPair.VolumeCut[] final, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? suppliedPrior, CancellationToken ct)
+    {
+        if (suppliedPrior is null) return false;
+        var prior = Freeze(suppliedPrior);
+        if (OwnerSetDigest(prior) != active.VerifiedOwnerSetSha256 || final.Length <= prior.Length
+            || prior.Any(p => !final.Any(f => f.Expected.DeploymentId == p.Expected.DeploymentId && f.Expected.VolumeId == p.Expected.VolumeId
+                && f.Expected.KeyEpoch == p.Expected.KeyEpoch && f.IndependentlyPinnedOwner == p.IndependentlyPinnedOwner))) return false;
+        foreach (var added in final.Where(f => !prior.Any(p => p.Expected.VolumeId == f.Expected.VolumeId)))
+        {
+            var pin = added.IndependentlyPinnedOwner;
+            if (!prior.Any(p => p.IndependentlyPinnedOwner == pin)
+                || !await new V8VolumeBootstrap(db).VerifyCreationProofAsync(added.Expected.DeploymentId, added.Expected.VolumeId, pin, ct)
+                || !await new V8VolumeBootstrap(backup).VerifyCreationProofAsync(added.Expected.DeploymentId, added.Expected.VolumeId, pin, ct)) return false;
+        }
+        return true;
+    }
+
+    internal static Task<int> LockActiveDbAsync(AppDbContext db, State active, CancellationToken ct)
+        => db.Set<V8LocalWriterAdmissionRecord>().Where(r => r.Key == V8LocalWriterAdmissionRecord.PrimaryKey
+            && active.WriterId != null && r.DeploymentId == active.DeploymentId && r.StorageIdentitySha256 == active.StorageIdentitySha256
+            && r.VerifiedOwnerSetSha256 == active.VerifiedOwnerSetSha256 && r.VerifiedCutSha256 == active.VerifiedCutSha256
+            && r.WriterId == active.WriterId && r.Revision == active.Revision)
+            .ExecuteUpdateAsync(s => s.SetProperty(r => r.Revision, r => r.Revision), ct);
 
     private static async Task<State?> ReadDbAsync(AppDbContext db, CancellationToken ct)
     {
@@ -239,5 +307,6 @@ internal static class V8PostgreSqlWriterAdmission
             && r.VerifiedOwnerSetSha256 == expected.VerifiedOwnerSetSha256 && r.VerifiedCutSha256 == expected.VerifiedCutSha256
             && r.WriterId == expected.WriterId && r.Revision == expected.Revision)
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.WriterId, next.WriterId).SetProperty(r => r.Revision, next.Revision)
-                .SetProperty(r => r.VerifiedCutSha256, next.VerifiedCutSha256), ct) == 1;
+                .SetProperty(r => r.VerifiedCutSha256, next.VerifiedCutSha256)
+                .SetProperty(r => r.VerifiedOwnerSetSha256, next.VerifiedOwnerSetSha256), ct) == 1;
 }

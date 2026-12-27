@@ -48,7 +48,12 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string NormalLocalWriterMode = "verified-normal-local-writer-v1";
     internal bool IsVerifiedNormalLocalWriterSession => Volatile.Read(ref _servingMode) == 3;
     private const string NormalResolvedWriterMode = "verified-normal-writer-v1";
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) == 4;
+    private const string NormalExistingControlMode = "verified-normal-writer-existing-control-v1";
+    private const string NormalSignedVolumeCreationMode = "verified-normal-writer-signed-volume-control-v1";
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6;
+    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) == 6;
+    // Existing-volume control only, not owner-volume creation, vault or legacy APIs.
+    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6;
     internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession || IsVerifiedNormalWriterSession;
     internal bool CanUseResolvedWriterTransport(bool resolvedScope) => IsVerifiedNormalWriterSession ? resolvedScope : IsNumericLoopbackSession;
     private string ResolvedInitialWriterPath(V8FileDekContext file) => IsVerifiedNormalWriterSession
@@ -129,7 +134,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     public V8IdentityEnrollment PrepareEnrollment(V8OwnSigningIdentity state, ReadOnlySpan<byte> passphraseUtf8)
     {
         RequireCurrentState(state);
-        if (IsNormalControlPlaneReadOnly) throw new NotSupportedException("The V8 control plane is explicitly read-only.");
+        if (!CanWriteExistingVolumeControlPlane) throw new NotSupportedException("The V8 control plane is explicitly read-only.");
         if (state.Enrollment is not null)
             throw new InvalidOperationException("The V8 signing identity is already enrolled and cannot be replaced.");
         return V8CommunicationIdentity.CreateEnrollment(passphraseUtf8, V8CommunicationIdentity.CreateSalt(),
@@ -139,7 +144,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     internal V8IdentityEnrollment PrepareEnrollmentFromArgonBase(V8OwnSigningIdentity state, byte[] baseKey, byte[] salt)
     {
         RequireCurrentState(state);
-        if (IsNormalControlPlaneReadOnly || state.Enrollment is not null || Volatile.Read(ref _servingMode) != 0)
+        if (!CanWriteExistingVolumeControlPlane || state.Enrollment is not null)
             throw new InvalidOperationException("The exact mutable, unenrolled V8 account is required.");
         return V8CommunicationIdentity.CreateEnrollmentFromArgonBase(baseKey, salt, V8CommunicationIdentity.DerivationVersion,
             state.DeploymentId, state.UserId);
@@ -197,6 +202,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             if (values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)) mode = 1;
             else if (values.SequenceEqual([NormalLocalWriterMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 3;
             else if (values.SequenceEqual([NormalResolvedWriterMode], StringComparer.Ordinal)) mode = 4;
+            else if (values.SequenceEqual([NormalExistingControlMode], StringComparer.Ordinal)) mode = 5;
+            else if (values.SequenceEqual([NormalSignedVolumeCreationMode], StringComparer.Ordinal)) mode = 6;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -219,9 +226,12 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         if (servingMode == 2) throw new InvalidDataException("The V8 serving mode is no longer valid.");
         if (servingMode == 1 && method != HttpMethod.Get && method != HttpMethod.Head)
             throw new NotSupportedException("This V8 server is explicitly read-only.");
-        if (servingMode == 4 && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
+        if ((servingMode is 4 or 5 or 6) && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
             throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
-        if (servingMode is 3 or 4 && method != HttpMethod.Get && method != HttpMethod.Head && !IsScopedWriterFileMutation(path, servingMode == 4))
+        if ((servingMode is 3 or 4 or 5 or 6) && method != HttpMethod.Get && method != HttpMethod.Head
+            && !IsScopedWriterFileMutation(path, servingMode is 4 or 5 or 6)
+            && !((servingMode is 5 or 6) && IsScopedExistingControlMutation(method, path))
+            && !(servingMode == 6 && IsScopedSignedVolumeCreation(method, path)))
             throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
@@ -233,6 +243,23 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
         return request;
+    }
+
+    private static bool IsScopedSignedVolumeCreation(HttpMethod method, string path)
+    {
+        if (method != HttpMethod.Put || !path.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
+        string[] parts = path[OwnerVolumesPath.Length..].Split('/');
+        return parts.Length == 2 && parts[1] == "signed-creation" && Guid.TryParseExact(parts[0], "D", out var id) && id != Guid.Empty;
+    }
+
+    private static bool IsScopedExistingControlMutation(HttpMethod method, string path)
+    {
+        if (method == HttpMethod.Put && path == Path) return true;
+        if (method == HttpMethod.Post && path == ReceiverSlotsPath) return true;
+        if (method != HttpMethod.Put || !path.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
+        string[] parts = path[OwnerVolumesPath.Length..].Split('/');
+        return parts.Length == 3 && parts[1] == "recipients" && Guid.TryParseExact(parts[0], "D", out var volume) && volume != Guid.Empty
+            && Guid.TryParseExact(parts[2], "D", out var slot) && slot != Guid.Empty;
     }
 
     private static bool IsScopedWriterFileMutation(string path, bool normal)

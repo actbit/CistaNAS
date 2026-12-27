@@ -25,6 +25,7 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         ServerVolumePasswordWrapImportMarker.Configure(builder);
         V8VolumeSlotRecord.Configure(builder);
         V8VolumeAuthorityRecord.Configure(builder);
+        V8OwnerVolumeCreationProofRecord.Configure(builder);
         V8FileDescriptorRecord.Configure(builder);
         V8NamespaceNodeRecord.Configure(builder);
         V8NamespaceRenameReceiptRecord.Configure(builder);

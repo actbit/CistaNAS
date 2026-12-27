@@ -12,15 +12,19 @@ internal static class V8NormalBrowserHosting
             || request.Path == "/app.css" || request.Path == "/appsettings.json"
             || request.Path == "/favicon.png" || request.Path == "/CistaNAS.Wasm.styles.css");
 
-    internal static void MapV8NormalBrowserPages(this WebApplication app)
+    internal static void MapV8NormalBrowserPages(this WebApplication app, bool existingControls = false)
     {
         app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
             ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "prepared-normal-v1";
+            if (existingControls) ctx.Response.Headers["X-CistaNAS-V8-Control-Plane"] = "existing-volume-control-v1";
             return Results.NoContent();
         });
-        foreach (string page in new[] { "/", "/login", "/volumes", "/v8-owner", "/v8-received" })
+        string[] pages = existingControls
+            ? ["/", "/login", "/volumes", "/v8-owner", "/v8-received", "/v8-enrollment", "/v8-slots"]
+            : ["/", "/login", "/volumes", "/v8-owner", "/v8-received"];
+        foreach (string page in pages)
             app.MapMethods(page, [HttpMethods.Get, HttpMethods.Head], (HttpContext ctx) =>
             {
                 var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
