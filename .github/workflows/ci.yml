@@ -18,6 +18,38 @@ env:
   DOTNET_NOLOGO: '1'
 
 jobs:
+  v8-communication-key:
+    name: V8 communication key (${{ matrix.provider }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            provider: native
+          - os: ubuntu-24.04
+            provider: managed
+    env:
+      CISTANAS_TEST_MLDSA_PROVIDER: ${{ matrix.provider }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Run exact seed, signature compatibility and key lifecycle tests
+        run: |
+          openssl version
+          dotnet test CistaNAS.Crypto.Tests/CistaNAS.Crypto.Tests.csproj -c Release --logger "trx;LogFileName=communication-key-${{ matrix.provider }}.trx" --results-directory artifacts/test-results
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: communication-key-${{ matrix.provider }}
+          path: artifacts/test-results
+          if-no-files-found: error
+
   windows-ui:
     name: Windows native UI
     runs-on: windows-latest
@@ -943,7 +975,7 @@ jobs:
   browser-tests:
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1093,6 +1125,7 @@ jobs:
           export CISTANAS_QA_PG_GUI_PROJECT="$GITHUB_WORKSPACE/QaV8PgGui/QaV8PgGui.csproj"
           export CISTANAS_QA_PG_GUI_RESULTS="$GITHUB_WORKSPACE/artifacts/test-results"
           export CISTANAS_QA_PG_LINUX_MIXED=1
+          export CISTANAS_QA_PG_LINUX_DENSE=1
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-browser-signed-controls.trx" \
@@ -1113,6 +1146,12 @@ jobs:
           grep -E 'V8_MIXED_NATIVE_LINUX_RESTORED_G3_ONE_CHANGED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT' artifacts/test-results/pg-mixed-linux-native-gui.trx
           grep -F 'V8_MIXED_LINUX_FUSE_G1_G2_G3' artifacts/test-results/pg-mixed-linux-native-gui.trx
+          grep -F 'V8_DENSE_NATIVE_WRITE PAGES=96 PAGE_BYTES=1048576' artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
+          grep -E 'V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=128' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          for generation in 1 2 3; do
+            grep -E "V8_DENSE_INDEPENDENT_RESTORED_G${generation} SHA=[0-9A-F]{64} BYTES=100663296" artifacts/test-results/pg-stock-browser-signed-controls.trx
+            grep -E "V8_DENSE_LINUX_NATIVE_G${generation}_SHA [0-9A-F]{64} ITERATION=[0-2] BYTES=100663296" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
+          done
           grep -F 'V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/pg-stock-browser-signed-controls.trx

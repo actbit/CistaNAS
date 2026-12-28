@@ -13,6 +13,25 @@ internal static class V8StockPgNativeGuiQualification
     internal const string FileName = "pg-native-gui-sparse.bin";
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
     internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
+    internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
+    internal const int DenseLength = 96 * 1048576;
+    internal static bool DenseLinuxRequested => MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_DENSE") == "1";
+    internal static void FillDensePage(byte[] page, int ordinal, int generation)
+    {
+        Assert.Equal(1048576, page.Length);
+        for (int i = 0; i < page.Length; i++)
+            page[i] = (byte)((29L * i + 37L * ordinal + 11) % 256);
+        if (ordinal == 0 && generation >= 2) page[12345] = 0x55;
+        if (ordinal == 95 && generation >= 3) page[7] = 0x77;
+    }
+    internal static string DenseSha(int generation)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] page = new byte[1048576];
+        for (int i = 0; i < 96; i++) { FillDensePage(page, i, generation); hash.AppendData(page); }
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
     internal static bool MixedLinuxRequested => OperatingSystem.IsLinux()
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_MIXED") == "1";
     internal const string MixedWindowsFinalSha = "C25D5EA444B5192BEEBACCC7F4E8CB485A86572DD8D68A42353EA2F9B16C9851";
@@ -40,12 +59,13 @@ internal static class V8StockPgNativeGuiQualification
 
     internal static async Task RunAsync(string project, Uri origin, string caPath, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
-        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false)
+        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false)
     {
         bool windows = OperatingSystem.IsWindows();
         Assert.True(!mixedWindows || MixedWindowsRequested);
         Assert.True(!mixedLinux || MixedLinuxRequested);
         Assert.False(mixedLinux && mixedWindows);
+        Assert.False(dense && (!mixedLinux || !DenseLinuxRequested));
         bool mixed = mixedWindows || mixedLinux;
         string platform = mixedWindows ? "WINDOWS" : "LINUX";
         Assert.True((windows || OperatingSystem.IsLinux()) && origin.IsLoopback && origin.Scheme == "https");
@@ -53,7 +73,7 @@ internal static class V8StockPgNativeGuiQualification
         string results = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")
             ?? throw new InvalidOperationException("Missing isolated GUI results directory."));
         Directory.CreateDirectory(results);
-        string reportName = mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
+        string reportName = dense ? "pg-mixed-linux-dense-native-gui.trx" : mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
         string report = Path.Combine(results, reportName);
         Assert.False(File.Exists(report));
         var start = new ProcessStartInfo(windows ? "dotnet" : "xvfb-run")
@@ -78,6 +98,8 @@ internal static class V8StockPgNativeGuiQualification
             || k.StartsWith("AWS_", StringComparison.Ordinal)).ToArray())
             start.Environment.Remove(key);
         void Set(string suffix, string value) => start.Environment["CISTANAS_QA_PG_GUI_" + suffix] = value;
+        if (dense) Set("DENSE", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_DENSE");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
@@ -102,11 +124,16 @@ internal static class V8StockPgNativeGuiQualification
             Assert.Equal("Passed", (string?)result.Attribute("outcome"));
             Assert.EndsWith("." + method, (string?)result.Attribute("testName"));
             string evidence = await File.ReadAllTextAsync(report, ct);
-            string sha = Convert.ToHexString(SHA256.HashData(mixed ? MixedWindowsOracle(3) : Oracle()));
-            if (mixed) Assert.Equal(MixedWindowsFinalSha, sha);
+            string sha = dense ? DenseSha(3) : Convert.ToHexString(SHA256.HashData(mixed ? MixedWindowsOracle(3) : Oracle()));
+            if (mixed && !dense) Assert.Equal(MixedWindowsFinalSha, sha);
             for (int i = 0; i < 3; i++)
             {
-                if (mixed)
+                if (dense)
+                {
+                    Assert.Contains($"V8_DENSE_LINUX_NATIVE_G{i + 1}_SHA {DenseSha(i + 1)} ITERATION={i} BYTES={DenseLength}", evidence, StringComparison.Ordinal);
+                    Assert.Contains($"V8_DENSE_LINUX_NATIVE_DETACHED {i}", evidence, StringComparison.Ordinal);
+                }
+                else if (mixed)
                 {
                     var expected = MixedWindowsOracle(i + 1);
                     Assert.Contains($"V8_MIXED_{platform}_NATIVE_G{i + 1}_SHA {Convert.ToHexString(SHA256.HashData(expected))} ITERATION={i} BYTES={expected.Length}", evidence, StringComparison.Ordinal);
@@ -126,6 +153,12 @@ internal static class V8StockPgNativeGuiQualification
                 Assert.Contains("V8_MIXED_WINDOWS_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
                 Assert.Contains("V8_MIXED_WINDOWS_DOKAN_G1_G2_G3", evidence, StringComparison.Ordinal);
                 Console.WriteLine($"V8_MIXED_NATIVE_WINDOWS_DOKAN_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
+            }
+            else if (dense)
+            {
+                Assert.Contains("V8_DENSE_NATIVE_WRITE PAGES=96 PAGE_BYTES=1048576", evidence, StringComparison.Ordinal);
+                Assert.Contains("V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
+                Console.WriteLine($"V8_DENSE_NATIVE_LINUX_FUSE_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
             }
             else if (mixedLinux)
             {
