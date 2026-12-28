@@ -13,7 +13,8 @@
         <Button Content="V8 受け取りスロット" Command="{Binding OpenV8ReceiverSlotsCommand}" IsVisible="{Binding HasV8ReceiverSlots}" Margin="0,0,8,8" />
         <Button Content="RAMプレビュー設定" Command="{Binding OpenPreviewSettingsCommand}" Margin="0,0,8,8"/>
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
-        <Button Content="作成..." IsVisible="{Binding !IsV8LimitedControlPlane}" Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
+        <TextBlock Text="新規作成方式の確認待ち（更新で再確認）" IsVisible="{Binding !V8CreationProfileResolved}" Margin="0,0,8,8" />
+        <Button Content="作成..." IsVisible="{Binding !IsV8LimitedControlPlane}" IsEnabled="{Binding V8CreationProfileResolved}" Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="旧方式で作成（任意）" IsVisible="{Binding IsV8DefaultCreation}" Command="{Binding CreateLegacyVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
         <Button Content="V8 署名 ID" Command="{Binding OpenV8SigningIdentityCommand}" IsVisible="{Binding HasV8SigningIdentity}" Margin="0,0,8,8" />

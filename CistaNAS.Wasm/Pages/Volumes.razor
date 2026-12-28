@@ -27,7 +27,13 @@ else
 {
     <h1>ボリューム管理</h1>
 
-    @if (_v8DefaultCreation)
+    @if (!_creationProfileKnown)
+    {
+        <div class="alert alert-warning">作成方式を確認できません。既存ボリュームは利用できますが、新規作成には確認が必要です。
+            <button class="btn btn-outline-secondary ms-2" @onclick="RefreshCreationProfileAsync">再確認</button>
+        </div>
+    }
+    @if (_creationProfileKnown && _v8DefaultCreation)
     {
         <div class="card mb-4">
             <div class="card-body">
@@ -36,7 +42,7 @@ else
             </div>
         </div>
     }
-    @if (!_v8DefaultCreation || _showLegacyCreation)
+    @if (_creationProfileKnown && (!_v8DefaultCreation || _showLegacyCreation))
     {
     <!-- 従来方式の明示的な作成 -->
     <div class="card mb-4">
@@ -464,7 +470,7 @@ else
     // 作成フォーム
     private CreateModel _createModel = new() { Encrypted = true };
     private bool _isCreating;
-    private bool _v8DefaultCreation, _showLegacyCreation;
+    private bool _v8DefaultCreation, _showLegacyCreation, _creationProfileKnown;
     private string? _createError;
 
     // マウントダイアログ
@@ -522,8 +528,22 @@ else
             return;
         }
         _v8DefaultCreation = await Profile.IsMixedAsync();
+        _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
         try { _sharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
         await LoadVolumesAsync();
+    }
+
+    private async Task RefreshCreationProfileAsync()
+    {
+        _creationProfileKnown = _showLegacyCreation = false;
+        Profile.Invalidate();
+        if (await Profile.IsPreparedNormalAsync())
+        {
+            Nav.NavigateTo("/v8-owner", replace: true);
+            return;
+        }
+        _v8DefaultCreation = await Profile.IsMixedAsync();
+        _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
     }
 
     private async Task LoadVolumesAsync()
@@ -564,7 +584,7 @@ else
 
     private async Task HandleCreate()
     {
-        if (_isCreating || _v8DefaultCreation && !_showLegacyCreation) return;
+        if (_isCreating || !_creationProfileKnown || _v8DefaultCreation && !_showLegacyCreation) return;
         _isCreating = true;
         _createError = null;
 
