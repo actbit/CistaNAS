@@ -31,12 +31,26 @@ image='system-images;android-35;google_apis;x86_64'
 echo QA_ANDROID_INSTALL_IMAGE
 timeout --kill-after=10s 480s "$sdkmanager" "$image"
 echo QA_ANDROID_CREATE_AVD
-echo no | timeout --kill-after=10s 120s "$avdmanager" create avd -n cista-strict-pg-fixture -k "$image" --force
+# SDK tools and emulator must use the same explicit private AVD home.
+unset ANDROID_SDK_HOME
+export ANDROID_USER_HOME="$RUNNER_TEMP/cista-android-user"
+export ANDROID_AVD_HOME="$RUNNER_TEMP/cista-avd"
+mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+echo no | timeout --kill-after=10s 120s "$avdmanager" create avd -n cista-strict-pg-fixture -k "$image" -p "$ANDROID_AVD_HOME/cista-strict-pg-fixture.avd" --force
+test -f "$ANDROID_AVD_HOME/cista-strict-pg-fixture.ini"
+test -f "$ANDROID_AVD_HOME/cista-strict-pg-fixture.avd/config.ini"
+"$emulator" -list-avds | grep -Fx cista-strict-pg-fixture
+echo QA_ANDROID_AVD_DISCOVERABLE
 echo QA_ANDROID_START_EMULATOR
 "$emulator" -avd cista-strict-pg-fixture -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/cista-strict-pg-emulator.log" 2>&1 &
 emulator_pid=$!
 echo QA_ANDROID_WAIT_DEVICE
-timeout --kill-after=10s 180s "$adb" -s emulator-5554 wait-for-device
+for attempt in {1..60}; do
+  kill -0 "$emulator_pid" || { echo QA_ANDROID_EMULATOR_EXITED_BEFORE_ADB; exit 1; }
+  if timeout --kill-after=2s 5s "$adb" -s emulator-5554 get-state 2>/dev/null | grep -Fxq device; then break; fi
+  sleep 2
+done
+timeout --kill-after=2s 5s "$adb" -s emulator-5554 get-state | grep -Fxq device
 echo QA_ANDROID_WAIT_BOOT
 for attempt in {1..36}; do
   kill -0 "$emulator_pid" || { echo QA_ANDROID_EMULATOR_EXITED; exit 1; }
