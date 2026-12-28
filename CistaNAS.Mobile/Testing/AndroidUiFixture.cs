@@ -261,6 +261,7 @@ internal sealed class AndroidUiFixture
     private async Task RunOwnerStreamAsync(ShellView root, AppServices services)
     {
         string stage = "connect";
+        Dictionary<string, string>? privateBefore = null;
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var ct = deadline.Token;
         async Task VerifyOwnerHomeAsync()
@@ -284,6 +285,17 @@ internal sealed class AndroidUiFixture
         }
         try
         {
+            if (IsMixedPg)
+            {
+                stage = "private-storage-baseline";
+                // This opt-in mode runs only in the dedicated hosted synthetic
+                // package; the one-shot configuration has already been removed.
+                // AndroidX ProfileInstaller/Verifier runs shortly after the first
+                // frame. Let the platform initialize before taking the baseline.
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                privateBefore = SnapshotPrivateFiles();
+                stage = "connect";
+            }
             await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
             await FillAsync(root, "接続先の名前（任意）", "Android owner UI fixture", ct);
             await FillAsync(root, "https://nas.example.com", _config.Origin, ct);
@@ -309,6 +321,19 @@ internal sealed class AndroidUiFixture
             await VerifyOwnerHomeAsync();
             if (!IsMixedPg) Log("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME");
             Log("ANDROID_OWNER_LOGIN_TO_VOLUMES");
+            if (IsMixedPg)
+            {
+                stage = "mixed-nonsecret-preference";
+                await ClickAsync(root, "RAMプレビュー設定", ct);
+                await WaitAsync(() => services.Navigation.Current is PreviewSettingsViewModel, ct);
+                var preferences = (PreviewSettingsViewModel)services.Navigation.Current!;
+                await FillNamedAsync(root, "TextSizeInput", "8", ct);
+                await ClickAsync(root, "保存", ct);
+                await WaitAsync(() => preferences.Status == "保存しました。次のプレビューから適用します。", ct);
+                await ClickAsync(root, "<", ct);
+                await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
+                await VerifyOwnerHomeAsync();
+            }
             stage = "owner-pin";
             await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
             await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel { Available: true, IsBusy: false }, ct);
@@ -450,6 +475,14 @@ internal sealed class AndroidUiFixture
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
                 await ClickAsync(root, "ログアウト", ct);
                 await WaitAsync(() => services.Navigation.Current is LoginViewModel or ConnectViewModel, ct);
+                if (IsMixedPg)
+                {
+                    stage = "mixed-private-storage-after-logout";
+                    if (services.Settings.Username is not null || services.PreviewBudget.Limits.TextKiB != 8
+                        || privateBefore is null)
+                        throw new InvalidDataException("Mixed session or numeric preference did not clear/retain as expected.");
+                    VerifyMixedPrivateStorage(privateBefore);
+                }
                 Log(IsMixedPg
                     ? $"ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID={Android.OS.Process.MyPid()} LOGOUT"
                     : $"ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
@@ -482,6 +515,156 @@ internal sealed class AndroidUiFixture
             Android.Util.Log.Error(Tag, $"ANDROID_OWNER_PATH_FAIL STAGE={stage} TYPE={ex.GetType().Name}");
             services.ClearSession();
         }
+    }
+
+    // Bounded hash inventory of the isolated app's own FilesDir, CacheDir
+    // and NoBackupFilesDir. Do not traverse symlinks or external storage.
+    // The explicit synthetic DocumentsUI source files are outside these roots.
+    private static Dictionary<string, string> SnapshotPrivateFiles()
+    {
+        var context = AApplication.Context;
+        string data = context.DataDir?.AbsolutePath ?? throw new InvalidDataException("Private data directory is unavailable.");
+        var roots = new[]
+        {
+            ("files", context.FilesDir?.AbsolutePath),
+            ("cache", context.CacheDir?.AbsolutePath),
+            ("no-backup", context.NoBackupFilesDir?.AbsolutePath),
+            ("other-prefs", Path.Combine(data, "shared_prefs")),
+            ("databases", Path.Combine(data, "databases"))
+        };
+        var snapshot = new Dictionary<string, string>(StringComparer.Ordinal);
+        long total = 0;
+        foreach (var (kind, root) in roots)
+        {
+            if (root is null) throw new InvalidDataException("Private directory is unavailable.");
+            if (!Directory.Exists(root)) continue;
+            var options = new System.IO.EnumerationOptions
+            {
+                RecurseSubdirectories = true, IgnoreInaccessible = false,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            };
+            foreach (string file in Directory.EnumerateFiles(root, "*", options))
+            {
+                // The one expected settings record is independently schema-
+                // checked, including its durable XML after process stop.
+                if (kind == "other-prefs" && Path.GetRelativePath(root, file) == "cistanas_settings.xml") continue;
+                long length = new FileInfo(file).Length;
+                if (kind == "files" && IsVerifiedAndroidRuntimeMetadata(context, root, file, length))
+                    continue;
+                if (snapshot.Count >= 512 || length < 0 || length > 64L * 1024 * 1024 - total)
+                    throw new InvalidDataException("Synthetic private inventory exceeded its bounded inspection budget.");
+                total += length;
+                string digest;
+                if (length == 0) digest = Convert.ToHexString(SHA256.HashData(Array.Empty<byte>()));
+                else
+                {
+                    using var stream = File.OpenRead(file);
+                    if (stream.Length != length) throw new InvalidDataException("Synthetic private file changed during inspection.");
+                    digest = Convert.ToHexString(SHA256.HashData(stream));
+                }
+                snapshot.Add(kind + "/" + Path.GetRelativePath(root, file),
+                    length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + digest);
+            }
+        }
+        return snapshot;
+    }
+
+    // AndroidX persists only APK compilation bookkeeping in these two
+    // exact files. Validate the complete binary record against this package's
+    // installation timestamp; never accept a file merely by its name.
+    // https://github.com/androidx/androidx/tree/androidx-main/profileinstaller/profileinstaller/src/main/java/androidx/profileinstaller
+    private static bool IsVerifiedAndroidRuntimeMetadata(Android.Content.Context context, string root, string file, long length)
+    {
+        string relative = Path.GetRelativePath(root, file);
+        bool skip = relative == "profileinstaller_profileWrittenFor_lastUpdateTime.dat";
+        bool verifier = relative == "profileInstalled";
+        if (!skip && !verifier) return false;
+
+        int expectedLength = skip ? 8 : 24;
+        if (length != expectedLength) throw new InvalidDataException("Unexpected Android runtime metadata length.");
+        var package = context.PackageManager?.GetPackageInfo(context.PackageName!,
+            Android.Content.PM.PackageInfoFlags.MetaData);
+        if (package is null || package.LastUpdateTime <= 0) throw new InvalidDataException("Cannot verify Android runtime metadata installation.");
+
+        Span<byte> record = stackalloc byte[24];
+        using (var stream = File.OpenRead(file))
+        {
+            if (stream.Length != expectedLength) throw new InvalidDataException("Android runtime metadata changed while opening.");
+            stream.ReadExactly(record[..expectedLength]);
+            if (stream.ReadByte() != -1) throw new InvalidDataException("Unexpected trailing Android runtime metadata.");
+        }
+        long updateTime = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(record[(skip ? 0 : 8)..]);
+        if (updateTime != package.LastUpdateTime) throw new InvalidDataException("Android runtime metadata timestamp mismatch.");
+        if (verifier)
+        {
+            int schema = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(record);
+            int result = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(record[4..]);
+            long profileSize = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(record[16..]);
+            if (schema != 1 || (result is not (0 or 1 or 2 or 3 or 327680))
+                || profileSize < 0 || profileSize > 64L * 1024 * 1024)
+                throw new InvalidDataException("Invalid Android runtime metadata schema.");
+        }
+        Android.Util.Log.Info(Tag, skip
+            ? "ANDROID_OWNER_PRIVATE_RUNTIME_METADATA PROFILE_INSTALLER_TIMESTAMP_ONLY"
+            : "ANDROID_OWNER_PRIVATE_RUNTIME_METADATA PROFILE_VERIFIER_FIXED_SCHEMA");
+        return true;
+    }
+
+    private void VerifyMixedPrivateStorage(Dictionary<string, string> before)
+    {
+        if (!IsMixedPg || AApplication.Context.PackageName != "com.cistanas.mobile.smoke")
+            throw new InvalidOperationException("Private inventory is only for the synthetic mixed fixture.");
+        var context = AApplication.Context;
+        string files = context.FilesDir?.AbsolutePath ?? throw new InvalidDataException("Missing private files directory.");
+        if (File.Exists(Path.Combine(files, "android-ui-ready.json"))
+            || Directory.Exists(Path.Combine(files, "secrets"))
+                && Directory.EnumerateFileSystemEntries(Path.Combine(files, "secrets")).Any())
+            throw new InvalidDataException("Synthetic fixture configuration or secret files remain.");
+        using (var ks = Java.Security.KeyStore.GetInstance("AndroidKeyStore")!)
+        {
+            ks.Load(null);
+            if (ks.ContainsAlias("cistanas-storage-key"))
+                throw new InvalidDataException("Unexpected persistent application key-store alias.");
+        }
+        var after = SnapshotPrivateFiles();
+        bool unchanged = before.Count == after.Count && before.All(p =>
+            after.TryGetValue(p.Key, out var digest) && string.Equals(digest, p.Value, StringComparison.Ordinal));
+        if (!unchanged)
+        {
+            // Only categories and counts; never print paths, data or digests.
+            foreach (string kind in new[] { "files", "cache", "no-backup", "other-prefs", "databases" })
+                Log($"ANDROID_OWNER_MIXED_PRIVATE_INVENTORY CATEGORY={kind} BEFORE={before.Keys.Count(k => k.StartsWith(kind + "/", StringComparison.Ordinal))} AFTER={after.Keys.Count(k => k.StartsWith(kind + "/", StringComparison.Ordinal))}");
+            throw new InvalidDataException("Unexpected changes in synthetic app-owned private files.");
+        }
+        var prefs = context.GetSharedPreferences("cistanas_settings", Android.Content.FileCreationMode.Private)
+            ?? throw new InvalidDataException("Missing synthetic preferences.");
+        var all = prefs.All ?? throw new InvalidDataException("Missing synthetic preference keys.");
+        if (!all.Keys.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(
+            new[] { "preview_limits_v1", "server_profiles_v1" }, StringComparer.Ordinal))
+            throw new InvalidDataException("Unexpected persistent preference keys.");
+        using var profiles = JsonDocument.Parse(prefs.GetString("server_profiles_v1", null) ?? throw new InvalidDataException());
+        var saved = profiles.RootElement;
+        string expectedUrl = _origin.GetLeftPart(UriPartial.Authority);
+        if (!saved.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                .SequenceEqual(new[] { "Profiles", "SelectedUrl" }, StringComparer.Ordinal)
+            || saved.GetProperty("SelectedUrl").GetString() != expectedUrl
+            || saved.GetProperty("Profiles").GetArrayLength() != 1)
+            throw new InvalidDataException("Unexpected persisted profile shape.");
+        var profile = saved.GetProperty("Profiles")[0];
+        if (!profile.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                .SequenceEqual(new[] { "Name", "Url" }, StringComparer.Ordinal)
+            || profile.GetProperty("Name").GetString() != "Android owner UI fixture"
+            || profile.GetProperty("Url").GetString() != expectedUrl)
+            throw new InvalidDataException("Unexpected persisted profile fields.");
+        using var preview = JsonDocument.Parse(prefs.GetString("preview_limits_v1", null) ?? throw new InvalidDataException());
+        var limits = preview.RootElement;
+        string[] numeric = ["ImageFileMiB", "ImageDecodedMiB", "TextKiB", "TotalMiB"];
+        if (!numeric.All(k => limits.TryGetProperty(k, out var v) && v.TryGetInt32(out _))
+            || limits.GetProperty("TextKiB").GetInt32() != 8
+            || limits.EnumerateObject().Any(p => !numeric.Contains(p.Name, StringComparer.Ordinal)
+                && !(p.Name == "IsValid" && p.Value.ValueKind == JsonValueKind.True)))
+            throw new InvalidDataException("Unexpected persistent preview preference shape.");
+        Log("ANDROID_OWNER_MIXED_PRIVATE_STORAGE_UNCHANGED NO_SECRET_FILES NO_KEYSTORE_ALIAS ONLY_PROFILE_AND_NUMERIC_PREFS");
     }
 
     // These actions use the same visible controls as a normal owner; no API/VM

@@ -117,28 +117,61 @@ internal static class V8StockPgNativeAndroidQualification
                 Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE" : "ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME", pick, StringComparison.Ordinal);
                 Assert.Contains("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED", pick, StringComparison.Ordinal);
                 // Use actual DocumentsUI; no synthetic stream/selection injection.
-                bool selected = false, openedDrawer = false, openedDownloads = false;
+                bool selected = false, searchTyped = false;
+                int drawerTaps = 0, downloadsTaps = 0, searchTaps = 0, xmlReads = 0, pickerReads = 0;
+                bool lastDownloads = false, lastDrawer = false, lastSearch = false, lastEdit = false;
                 for (int attempt = 0; attempt < 24 && !selected; attempt++)
                 {
                     string? xml = await ReadPickerAsync(token);
                     if (xml is not null)
                     {
-                        var nodes = XDocument.Parse(xml).Descendants("node").ToArray();
-                        if (FindNode(nodes, fileName) is { } target)
+                        xmlReads++;
+                        // Require the actual system DocumentsUI accessibility
+                        // package, not a similarly labelled underlying app view.
+                        var nodes = XDocument.Parse(xml).Descendants("node").Where(n =>
+                            (string?)n.Attribute("package") is "com.android.documentsui" or "com.google.android.documentsui").ToArray();
+                        if (nodes.Length > 0)
                         {
-                            await TapAsync(target, token); selected = true; break;
-                        }
-                        if (!openedDownloads && FindNode(nodes, "Downloads", "ダウンロード") is { } downloads)
-                        {
-                            await TapAsync(downloads, token); openedDownloads = true;
-                        }
-                        else if (!openedDrawer && FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示") is { } drawer)
-                        {
-                            await TapAsync(drawer, token); openedDrawer = true;
+                            pickerReads++;
+                            if (FindNode(nodes.Where(n => (string?)n.Attribute("class") != "android.widget.EditText"), fileName) is { } target)
+                            {
+                                await TapAsync(target, token); selected = true; break;
+                            }
+                            var downloads = FindNode(nodes, "Downloads", "ダウンロード");
+                            var drawer = FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示");
+                            var search = FindNode(nodes, "Search", "Search files", "検索", "ファイルを検索")
+                                ?? nodes.FirstOrDefault(n => ((string?)n.Attribute("resource-id"))?.EndsWith(":id/action_search", StringComparison.Ordinal) == true);
+                            var edit = nodes.FirstOrDefault(n => (string?)n.Attribute("class") == "android.widget.EditText"
+                                && ((string?)n.Attribute("resource-id"))?.EndsWith(":id/search_src_text", StringComparison.Ordinal) == true);
+                            lastDownloads = downloads is not null; lastDrawer = drawer is not null;
+                            lastSearch = search is not null; lastEdit = edit is not null;
+                            if (!searchTyped && edit is not null)
+                            {
+                                // Real search field; only the exact generated ASCII
+                                // name is typed and the actual named result is tapped.
+                                await TapAsync(edit, token);
+                                await AdbAsync(token, "shell", "input", "text", fileName);
+                                await AdbAsync(token, "shell", "input", "keyevent", "66");
+                                searchTyped = true;
+                            }
+                            else if (!searchTyped && downloads is not null && downloadsTaps < 2)
+                            {
+                                await TapAsync(downloads, token); downloadsTaps++;
+                            }
+                            else if (!searchTyped && drawer is not null && drawerTaps < 2 && downloadsTaps == 0)
+                            {
+                                await TapAsync(drawer, token); drawerTaps++;
+                            }
+                            else if (!searchTyped && search is not null && searchTaps < 2)
+                            {
+                                await TapAsync(search, token); searchTaps++;
+                            }
                         }
                     }
                     await Task.Delay(500, token);
                 }
+                if (!selected)
+                    Console.WriteLine($"QA_ANDROID_DOCUMENTSUI_DIAG GENERATION={i + 1} XML_READS={xmlReads} PICKER_READS={pickerReads} DOWNLOADS={lastDownloads} DRAWER={lastDrawer} SEARCH={lastSearch} EDIT={lastEdit} DRAWER_TAPS={drawerTaps} DOWNLOADS_TAPS={downloadsTaps} SEARCH_TAPS={searchTaps} SEARCH_TYPED={searchTyped}");
                 Assert.True(selected, "The actual DocumentsUI did not expose the exact generated file.");
             }
             string terminalMarker = mixed ? "ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=" : "ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=";
@@ -150,6 +183,44 @@ internal static class V8StockPgNativeAndroidQualification
             }
             Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_RELOGIN_SIGNED_SCOPE" : "ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE", evidence, StringComparison.Ordinal);
             Assert.Contains("LOGOUT", evidence, StringComparison.Ordinal);
+            if (mixed)
+            {
+                Assert.Contains("ANDROID_OWNER_MIXED_PRIVATE_STORAGE_UNCHANGED NO_SECRET_FILES NO_KEYSTORE_ALIAS ONLY_PROFILE_AND_NUMERIC_PREFS",
+                    evidence, StringComparison.Ordinal);
+                // The exact synthetic test package is stopped before reading
+                // its own durable preference XML. Never print the XML/values.
+                await AdbAsync(token, "shell", "am", "force-stop", Package);
+                string xml = await AdbAsync(token, "shell", "run-as", Package, "cat", "shared_prefs/cistanas_settings.xml");
+                var map = XDocument.Parse(xml).Root ?? throw new InvalidDataException("Missing persistent preference XML.");
+                var items = map.Elements().ToArray();
+                Assert.True(map.Name.LocalName == "map" && items.Length == 2 && items.All(e => e.Name.LocalName == "string")
+                    && items.Select(e => (string?)e.Attribute("name")).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "preview_limits_v1", "server_profiles_v1" }, StringComparer.Ordinal),
+                    "Only the two known nonsecret preference records may be durable.");
+                using var profile = JsonDocument.Parse(items.Single(e => (string?)e.Attribute("name") == "server_profiles_v1").Value);
+                var root = profile.RootElement;
+                var url = origin.GetLeftPart(UriPartial.Authority);
+                Assert.True(root.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "Profiles", "SelectedUrl" }, StringComparer.Ordinal)
+                    && root.GetProperty("SelectedUrl").GetString() == url
+                    && root.GetProperty("Profiles").GetArrayLength() == 1,
+                    "Unexpected durable profile shape.");
+                var entry = root.GetProperty("Profiles")[0];
+                Assert.True(entry.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "Name", "Url" }, StringComparer.Ordinal)
+                    && entry.GetProperty("Name").GetString() == "Android owner UI fixture"
+                    && entry.GetProperty("Url").GetString() == url, "Unexpected durable profile fields.");
+                using var preview = JsonDocument.Parse(items.Single(e => (string?)e.Attribute("name") == "preview_limits_v1").Value);
+                var numeric = new[] { "ImageFileMiB", "ImageDecodedMiB", "TextKiB", "TotalMiB" };
+                var limits = preview.RootElement;
+                Assert.True(numeric.All(k => limits.TryGetProperty(k, out var v) && v.TryGetInt32(out _))
+                    && limits.GetProperty("TextKiB").GetInt32() == 8
+                    && limits.EnumerateObject().All(p => numeric.Contains(p.Name, StringComparer.Ordinal)
+                        || p.Name == "IsValid" && p.Value.ValueKind == JsonValueKind.True),
+                    "Only numeric preview limits may be persisted.");
+                await AdbAsync(token, "shell", "run-as", Package, "test", "!", "-e", "files/android-ui-ready.json");
+                Console.WriteLine("V8_MIXED_NATIVE_ANDROID_DURABLE_PREFERENCES_ONLY AFTER_PROCESS_STOP NO_FIXTURE_CONFIG");
+            }
             // The parent independently reads and compares the exact ciphertext-backed
             // file in the stopped PostgreSQL/SeaweedFS pair after this child returns.
             Console.WriteLine(mixed
