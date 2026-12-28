@@ -52,7 +52,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
-    internal const int PracticalRoots = 8;
+    // Scope the 4GiB test profile to four roots so its future eight-volume
+    // retained ceiling fits the existing hard verification bound (1 TiB).
+    // All ordinary and prior 1/2GiB tests still use the established eight roots.
+    internal static int PracticalRoots
+    {
+        get
+        {
+#if CISTANAS_PG_BROWSER_QA
+            if (V8StockPgNativeGuiQualification.FourGibBoundaryRequested) return 4;
+#endif
+            return 8;
+        }
+    }
     internal static long PracticalMaxLength
     {
         get
@@ -105,7 +117,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
             // Dedicated >2GiB qualification may run beyond the usual one-hour
             // ephemeral certificate. Only this isolated loopback test changes lifetime.
-            TimeSpan leafLife = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? TimeSpan.FromHours(4) : TimeSpan.FromHours(1);
+            TimeSpan leafLife = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? TimeSpan.FromHours(6)
+                : V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? TimeSpan.FromHours(4) : TimeSpan.FromHours(1);
             using var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.Add(leafLife).AddHours(1));
             req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
             req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
@@ -1405,7 +1418,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? 200 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -1442,12 +1455,13 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         // 2GiB+1 fixture. Qualify size independently from expiry. No product
         // default or validation changes: the dedicated disposable server alone
         // uses its supported explicit duration and still requires normal login.
-        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
+        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested || V8StockPgNativeGuiQualification.FourGibBoundaryRequested)
         {
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
-            env["CistaNas__Jwt__AccessTokenMinutes"] = "180";
-            Console.WriteLine("V8_RISK_GIB_ISOLATED_JWT_MINUTES=180");
+            string minutes = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? "360" : "180";
+            env["CistaNas__Jwt__AccessTokenMinutes"] = minutes;
+            Console.WriteLine($"V8_RISK_GIB_ISOLATED_JWT_MINUTES={minutes}");
         }
 #endif
         env["CistaNas__V7__Enabled"] = "true";
@@ -1494,8 +1508,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 // The strict profile must cover its maximum future eight signed volumes,
                 // not only the single GiB file in this disposable qualification.
-                env[mode + "VerificationMaxCiphertextBytes"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "1099511627776" : "549755813888";
-                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
+                env[mode + "VerificationMaxCiphertextBytes"] = (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested || V8StockPgNativeGuiQualification.FourGibBoundaryRequested) ? "1099511627776" : "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? "7200" : V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
             }
 #endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;

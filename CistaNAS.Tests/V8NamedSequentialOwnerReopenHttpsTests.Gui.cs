@@ -56,7 +56,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.False(dense && !mixed);
         bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
         bool twoGibBoundary = gib && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY") == "1";
-        long size = dense ? (twoGibBoundary ? (1L << 31) + 1 : (gib ? 1024L : 96L) * 1048576) : (mixed ? 17 : 1) * 1048576 + 37;
+        bool fourGibBoundary = gib && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_FOUR_GIB_BOUNDARY") == "1";
+        Assert.False(twoGibBoundary && fourGibBoundary);
+        long size = dense ? (fourGibBoundary ? (1L << 32) + 1 : twoGibBoundary ? (1L << 31) + 1 : (gib ? 1024L : 96L) * 1048576) : (mixed ? 17 : 1) * 1048576 + 37;
         byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
         byte[] initialSha;
         if (dense) initialSha = DenseGuiSha(size, 1);
@@ -68,7 +70,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense ? 10 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(fourGibBoundary ? 150 : twoGibBoundary ? 90 : gib ? 40 : dense ? 10 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),

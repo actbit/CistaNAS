@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-four-gib]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   native-gib:
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -118,6 +118,9 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-four-gib ]]; then
+            export CISTANAS_QA_PG_LINUX_FOUR_GIB_BOUNDARY=1
+            pages=4097 bytes=4294967297 candidates=8192
           fi
           df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
@@ -126,6 +129,8 @@ jobs:
             --results-directory artifacts/test-results
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             grep -F 'V8_RISK_GIB_ISOLATED_JWT_MINUTES=180' artifacts/test-results/pg-stock-gib-native.trx
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-four-gib ]]; then
+            grep -F 'V8_RISK_GIB_ISOLATED_JWT_MINUTES=360' artifacts/test-results/pg-stock-gib-native.trx
           fi
           grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx

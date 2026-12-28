@@ -16,9 +16,12 @@ internal static class V8StockPgNativeGuiQualification
     internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
     internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
-    internal static long DenseLength => TwoGibBoundaryRequested ? (1L << 31) + 1 : (GigabyteLinuxRequested ? 1024L : 96L) * 1048576;
+    internal static bool FourGibBoundaryRequested => GigabyteLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_FOUR_GIB_BOUNDARY") == "1";
+    internal static long DenseLength => FourGibBoundaryRequested ? (1L << 32) + 1
+        : TwoGibBoundaryRequested ? (1L << 31) + 1 : (GigabyteLinuxRequested ? 1024L : 96L) * 1048576;
     internal static int DensePageCount => checked((int)((DenseLength + 1048575) / 1048576));
-    internal static int DenseCandidateLimit => TwoGibBoundaryRequested ? 4096 : GigabyteLinuxRequested ? 2048 : 128;
+    internal static int DenseCandidateLimit => FourGibBoundaryRequested ? 8192 : TwoGibBoundaryRequested ? 4096 : GigabyteLinuxRequested ? 2048 : 128;
     internal static bool GigabyteLinuxRequested => DenseLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_GIB") == "1";
     internal static bool DenseLinuxRequested => MixedLinuxRequested
@@ -109,6 +112,9 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_DENSE");
         if (dense && GigabyteLinuxRequested) Set("GIB", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_GIB");
+        Assert.False(TwoGibBoundaryRequested && FourGibBoundaryRequested);
+        if (dense && FourGibBoundaryRequested) Set("FOUR_GIB_BOUNDARY", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_FOUR_GIB_BOUNDARY");
         if (dense && TwoGibBoundaryRequested) Set("TWO_GIB_BOUNDARY", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
         if (mixed) Set("MIXED_SPARSE", "1");
