@@ -694,7 +694,7 @@ public sealed class V8SequentialCommittedStoreTests
                         await using var prior = Open(phase: "initial_inspection_prior");
                         var priorReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                             prior, inspectionObjects, inspectionCut, pin, login.Token);
-                        var beforeObjects = (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                        var beforeInspectionObjects = (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
                         Task<V8OfflineNamedInitialRecoveryInspection.Result?> Inspect(bool stopped, V8SequentialReservation request,
                             IStorageProvider sourceObjects) => V8OfflineNamedInitialRecoveryInspection.InspectAsync(
                                 db, sourceObjects, prior, inspectionObjects, inspectionCut, pin, request, stopped, login.Token);
@@ -726,7 +726,7 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Null(still.ReadyCommitSha256);
                         Assert.Equal(anchor.ReservedCiphertextBytes, still.ReservedCiphertextBytes);
                         Assert.Empty(await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().ToArrayAsync());
-                        Assert.Equal(beforeObjects, (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray());
+                        Assert.Equal(beforeInspectionObjects, (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray());
                         Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                             prior, inspectionObjects, inspectionCut, pin, login.Token));
                         await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
