@@ -67,9 +67,34 @@ internal static class V8MixedStockBrowserQualification
 
             await page.Locator("#v8-owner-upload-prepared").WaitForAsync(new() { Timeout = timeout });
             Assert.Equal(before, writes());
-            await page.Locator("#v8-owner-upload-confirm").ClickAsync();
-            await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。",
-                new() { Exact = true }).WaitForAsync(new() { Timeout = timeout });
+            // Record only route/status of synthetic V8 requests, never headers,
+            // bodies, passwords, or tokens. Distinguish real refusal from a UI
+            // timeout and preserve the exact case ID in the test failure.
+            var responses = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            void ObserveRiskResponse(object? _, IResponse response)
+            {
+                string route = new Uri(response.Url).AbsolutePath;
+                if (!route.StartsWith("/api/v8/", StringComparison.Ordinal)) return;
+                route = Regex.Replace(route, "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32}", ":id");
+                responses.Enqueue($"{response.Request.Method} {route} {response.Status}");
+            }
+            page.Response += ObserveRiskResponse;
+            var savedStatus = page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true });
+            var errorStatus = page.Locator("#v8-owner-error");
+            try
+            {
+                await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+                await savedStatus.Or(errorStatus).First.WaitForAsync(new() { Timeout = timeout });
+                if (!await savedStatus.IsVisibleAsync())
+                    throw new InvalidDataException($"Risk {item.Id} confirmation refused: {await errorStatus.InnerTextAsync()}");
+            }
+            catch (Exception)
+            {
+                string visibleError = await errorStatus.IsVisibleAsync() ? await errorStatus.InnerTextAsync() : "no visible error";
+                Console.WriteLine($"V8_RISK_NAME_DIAGNOSTIC ID={item.Id} BYTES={item.Utf8Bytes} UI={visibleError} RESPONSES={string.Join(' ', responses)}");
+                throw;
+            }
+            finally { page.Response -= ObserveRiskResponse; }
             Assert.True(writes() > before);
             revision++;
             await fill("#v8-volume-password", pass);

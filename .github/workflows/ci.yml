@@ -1736,6 +1736,7 @@ jobs:
           export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           export CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY=1
+          export CISTANAS_QA_PG_RISK_BOUNDARIES=1
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
@@ -1757,6 +1758,13 @@ jobs:
           grep -F 'V8_MIXED_NAMED_INITIAL_HTTP_RESTART SAME_NAME_NEW_FILE OLD_RETRY_REFUSED RETAINED_CHARGE V7_SHA_PRESERVED' artifacts/test-results/multi-pg-seaweed.trx
           grep -E 'V8_MIXED_NAMED_INITIAL_RECOVERY_INDEPENDENT_G1_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_MIXED_NAMED_INITIAL_RECOVERY_FRESH_PAIR_CLOSED PRIOR_PAIR_RETAINED NO_CREDIT' artifacts/test-results/multi-pg-seaweed.trx
+          for row in 001:0:1 002:1:1 003:1048575:1 004:1048576:1 005:1048577:2 006:2097151:2 007:2097152:2 008:2097153:3 012:33554431:32 013:33554432:32; do
+            IFS=: read -r id bytes stages <<< "$row"
+            grep -E "V8_RISK_BOUNDARY_LIVE ID=R-${id} BYTES=${bytes} SHA=[0-9A-F]{64} STAGES=${stages} RELOGIN" artifacts/test-results/multi-pg-seaweed.trx
+            grep -E "V8_RISK_BOUNDARY_RESTORED ID=R-${id} BYTES=${bytes} SHA=[0-9A-F]{64} OBJECTS=${stages}" artifacts/test-results/multi-pg-seaweed.trx
+          done
+          grep -F 'V8_RISK_BOUNDARY_LIVE ID=R-014 BYTES=33554433 REFUSED_BEFORE_BODY_NO_WRITE_NO_RESERVATION' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_RISK_BOUNDARY_RESTORED ID=R-014 NO_PUBLICATION_EXISTING_SHA_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_ORDINARY_STOCK_REFUSED DB_ONLY STORAGE_ONLY' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_COMPATIBLE_WRITER_EXPLICIT PER_INSTANCE NO_FIXTURE_BYPASS NO_REPLACE CANONICAL_DISABLED ORDINARY_DISABLED' artifacts/test-results/multi-pg-seaweed.trx
