@@ -34,10 +34,21 @@ internal static class V8RetainedInitialStreamProof
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, volume.DeploymentId, owner, ct);
         if (card is null) return false;
         var pin = new V8SlotSignerPin(owner, card.Fingerprint);
+        int terminalCount = 0;
         foreach (var grouped in rows.GroupBy(r => r.FileId))
         {
             var file = new V8FileDekContext(volume.DeploymentId, volume.VolumeId, grouped.Key, volume.KeyEpoch);
             var ordered = grouped.OrderBy(r => r.ExpectedGeneration).ToArray();
+            if (ordered.Length == 1 && ordered[0].NamedInitialAbandonedInventorySha256 is not null)
+            {
+                if (++terminalCount != 1 || ordered[0].OwnerId != owner || ordered[0].KeyEpoch != volume.KeyEpoch
+                    || ordered[0].DeploymentId != volume.DeploymentId || ordered[0].VolumeId != volume.VolumeId
+                    || !await V8OfflineNamedInitialRecoveryInspection.IsVerifiedRuntimeTerminalAsync(db, ordered[0], ct))
+                    return false;
+                // This group is a durable charged tombstone, not a completed
+                // file or a free root. All callers still count its ID and bytes.
+                continue;
+            }
             if (ordered.Length is < 1 or > 2 || ordered[0].ExpectedGeneration != 0
                 || ordered[0].InitialAuthenticatedName is null
                 || ordered.Length == 1 && ordered[0].InitialCommittedCompact is not null

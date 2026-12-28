@@ -38,14 +38,19 @@ internal static class V8SequentialInitialNameBinding
     }
 
     internal static async Task<bool> HasPendingAsync(AppDbContext db, Guid deployment, Guid volume, CancellationToken ct)
-        => await V8InitialOverlayStore.HasOpenDraftAsync(db, deployment, volume, ct) || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == deployment
+    {
+        if (await V8InitialOverlayStore.HasOpenDraftAsync(db, deployment, volume, ct)) return true;
+        var pending = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(a => a.DeploymentId == deployment
             && a.VolumeId == volume && a.InitialAuthenticatedName != null
             && (!db.Set<V8SaveOperationReceipt>().Any(r => r.DeploymentId == a.DeploymentId && r.VolumeId == a.VolumeId
                 && r.FileId == a.FileId && r.SaveId == a.SaveId && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch
                 && r.ExpectedGeneration == 0 && r.CompletedGeneration == 1)
                 || !db.Set<V8FileDescriptorRecord>().Any(f => f.DeploymentId == a.DeploymentId && f.VolumeId == a.VolumeId
                     && f.FileId == a.FileId && f.KeyEpoch == a.KeyEpoch && f.InitialNameSaveId == a.SaveId
-                    && f.InitialNameGeneration == 1 && f.InitialNameSha256 != null)), ct);
+                    && f.InitialNameGeneration == 1 && f.InitialNameSha256 != null))).Take(2).ToArrayAsync(ct);
+        if (pending.Length == 0) return false;
+        return pending.Length != 1 || !await V8OfflineNamedInitialRecoveryInspection.IsVerifiedRuntimeTerminalAsync(db, pending[0], ct);
+    }
 
     internal static Task<bool> HasPendingOrdinaryAsync(AppDbContext db, Guid deployment, Guid volume, CancellationToken ct)
         => db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == deployment && a.VolumeId == volume

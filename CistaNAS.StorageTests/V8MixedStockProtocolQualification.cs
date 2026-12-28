@@ -45,6 +45,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? AndroidVolume { get; private set; }
     internal Guid? WindowsVolume { get; private set; }
     internal Guid? LinuxVolume { get; private set; }
+    internal Guid? RecoveryVolume { get; private set; }
+    internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
+    internal const string RecoveryFileName = "abandoned-before-body.bin";
+    internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal const int PracticalRoots = 8;
@@ -225,6 +229,17 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
         Console.WriteLine("V8_MIXED_SAME_ORIGIN_OLD_JWT V7_RECIPIENT_RETAINED");
         Console.WriteLine("V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN");
+        if (NamedInitialRecoveryRequested)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            Guid recoveryVolume = Guid.NewGuid();
+            var recoveryDraft = secondV8.PrepareSignedOwnerVolume(secondSession, recoveryVolume, volumePassword, phrase);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await secondV8.CreateSignedOwnerVolumeAsync(secondSession, recoveryDraft, ct));
+            var recoveryCreated = await secondV8.ConfirmCreatedSignedOwnerVolumeAsync(secondSession, recoveryDraft, ct);
+            Assert.Equal(recoveryVolume, recoveryCreated.Scope.VolumeId);
+            RecoveryVolume = recoveryVolume;
+        }
 #if CISTANAS_PG_BROWSER_QA
         BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
@@ -282,6 +297,123 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
 #endif
     });
+
+    internal async Task<(Guid FileId, Guid SaveId)> InterruptNamedInitialAsync(
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts, V8SlotSignerPin pin, V8ContactIdentityCard card,
+        byte[] volumePassword, byte[] phrase)
+    {
+        Guid volumeId = RecoveryVolume ?? throw new InvalidOperationException("Recovery fixture volume unavailable.");
+        (Guid FileId, Guid SaveId) result = default;
+        await RunAsync(true, cuts, async (_, token, origin, trust, ct) =>
+        {
+            using var observed = new MixedWriterObserver(trust());
+            using var client = new CistaNasV8SigningIdentityClient(origin, token, observed);
+            var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+            var session = client.BindOwnerVolumes(identity, _deployment, pin);
+            var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volumeId, ct));
+            var before = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+            Assert.Equal(PracticalRoots, before.AvailableInitialRoots);
+            using var draft = await client.PrepareNormalOwnerStreamAsync(session, volume, card, RecoveryFileName, 1,
+                null, null, 0, volumePassword, phrase, ct, ct);
+            int writes = observed.Writes;
+            using var body = new FailBeforeBody();
+            await Assert.ThrowsAsync<IOException>(() => draft.SaveAsync(body, ct));
+            Assert.Equal(1, body.ReadAttempts);
+            Assert.Equal(writes + 1, observed.Writes); // exact begin, no stage or final
+            Assert.Equal(0, observed.Stages);
+            Assert.False(draft.CanConfirmFinal);
+            result = (draft.Target.File.FileId, draft.Operation);
+            var pending = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+            Assert.Equal(0, pending.AvailableInitialRoots);
+            using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+            byte[] key = unlocked.Borrow().ToArray();
+            try
+            {
+                var names = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                    session, card, volumeId, volume.Scope.KeyEpoch, key, ct, 0, ct));
+                Assert.Empty(names.Entries);
+                Assert.Equal(0, names.CatalogRevision);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+            Console.WriteLine("V8_MIXED_NAMED_INITIAL_HTTP_BEGIN_THEN_SOURCE_FAILURE NO_BODY NO_PUBLICATION CAPACITY_FENCED");
+        });
+        Assert.NotEqual(Guid.Empty, result.FileId); Assert.NotEqual(Guid.Empty, result.SaveId);
+        return result;
+    }
+
+    internal async Task<V8PinnedReadScope> VerifyNamedInitialRecoveredAsync(
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts, V8SlotSignerPin pin, V8ContactIdentityCard card,
+        byte[] volumePassword, byte[] phrase, V8SequentialReservation terminal)
+    {
+        Guid volumeId = RecoveryVolume ?? throw new InvalidOperationException("Recovery fixture volume unavailable.");
+        V8PinnedReadScope? result = null;
+        await RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+        {
+            using var client = new CistaNasV8SigningIdentityClient(origin, token, trust());
+            var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+            var session = client.BindOwnerVolumes(identity, _deployment, pin);
+            var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volumeId, ct));
+            var before = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+            Assert.Equal(PracticalRoots - 1, before.AvailableInitialRoots); // terminal root remains charged
+            using (var replay = new HttpClient(trust()) { BaseAddress = origin })
+            {
+                replay.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    V8SequentialReplacementHttp.NormalResolvedInitialPath(terminal.Target.File) + "/begin");
+                request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(terminal, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                using var refusal = await replay.SendAsync(request, ct);
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, refusal.StatusCode);
+            }
+            byte[] expected = RecoveryBytes;
+            using var draft = await client.PrepareNormalOwnerStreamAsync(session, volume, card, RecoveryFileName, expected.Length,
+                null, null, 0, volumePassword, phrase, ct, ct);
+            Assert.NotEqual(terminal.Target.File.FileId, draft.Target.File.FileId);
+            Assert.NotEqual(terminal.SaveId, draft.Operation);
+            using var body = new MemoryStream(expected, writable: false);
+            result = await draft.SaveAsync(body, ct);
+            Assert.Equal(1, result.ContentGeneration);
+            var after = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+            Assert.Equal(PracticalRoots - 2, after.AvailableInitialRoots); // no release on restart/new save
+            using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+            byte[] key = unlocked.Borrow().ToArray();
+            try
+            {
+                var names = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                    session, card, volumeId, volume.Scope.KeyEpoch, key, ct, 1, ct));
+                var entry = Assert.Single(names.Entries);
+                Assert.Equal(RecoveryFileName, entry.RelativePath);
+                Assert.Equal(result, entry.FileScope);
+                using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, result, entry.VerifiedMetadata!, key, ct, ct);
+                byte[] read = new byte[expected.Length];
+                int offset = 0;
+                while (offset < read.Length)
+                {
+                    int count = await reader.ReadAsync(offset, read.AsMemory(offset), ct);
+                    Assert.InRange(count, 1, read.Length - offset); offset += count;
+                }
+                Assert.Equal(expected, read);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+            Assert.Contains(await api.ListVolumesAsync(ct), v => v.Name == VolumeName);
+            await api.MountV7GroupAsync(GroupName, ct);
+            await VerifyLegacyAsync(api, _firstId!, "old-before-v8.bin", _firstUpdated!, ct);
+            await VerifyLegacyAsync(api, _secondId!, "old-after-v8.bin", _second, ct);
+            await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
+            Console.WriteLine("V8_MIXED_NAMED_INITIAL_HTTP_RESTART SAME_NAME_NEW_FILE OLD_RETRY_REFUSED RETAINED_CHARGE V7_SHA_PRESERVED");
+        });
+        return result ?? throw new InvalidDataException("Missing exact recovered G1 scope.");
+    }
+
+    private sealed class FailBeforeBody() : MemoryStream(new byte[] { 1 }, writable: false)
+    {
+        internal int ReadAttempts;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadAttempts++;
+            return ValueTask.FromException<int>(new IOException("Synthetic source interruption before body."));
+        }
+    }
 
     // An explicitly admitted mixed production profile, not a change to
     // legacy or strict writer defaults. Exercise more roots than the old
