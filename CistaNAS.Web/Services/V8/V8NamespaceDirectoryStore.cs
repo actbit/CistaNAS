@@ -25,7 +25,7 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
         string owner, V8AuthenticatedNamespaceRecord? supplied, int parentMode, CancellationToken ct)
     {
         if (deployment == Guid.Empty || volume == Guid.Empty || epoch < 1 || string.IsNullOrWhiteSpace(owner) || owner.Length > 256
-            || supplied is not { Mutation: { } m, EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309,
+            || supplied is not { Mutation: { } m, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength, Signature.Length: 3309,
                 NameLookupToken.Length: 64 } || supplied.OwnerId != owner
             || m.DeploymentId != deployment || m.VolumeId != volume || m.KeyEpoch != epoch
             || (parentMode != 0 ? m.ParentNodeId is null || m.ParentNodeId == Guid.Empty : m.ParentNodeId is not null)
