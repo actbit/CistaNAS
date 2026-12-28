@@ -40,6 +40,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid NewVolume { get; } = Guid.NewGuid();
     internal Guid? BrowserVolume { get; private set; }
     internal Guid? AndroidVolume { get; private set; }
+    internal Guid? WindowsVolume { get; private set; }
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal const int PracticalRoots = 8;
@@ -71,9 +72,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         X509Certificate2? nativeLeaf = null;
 #if CISTANAS_PG_NATIVE_QA
         byte[]? nativeRoot = null;
-        if (V8StockPgNativeAndroidQualification.MixedSparseRequested)
+        if (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested)
         {
-            // The dedicated Android smoke package trusts only this ephemeral CA
+            // The dedicated native fixture trusts only this ephemeral CA
             // and exact loopback leaf, never modifying device or OS trust.
             using var caRsa = RSA.Create(2048);
             var caRequest = new CertificateRequest("CN=CistaNAS mixed Android fixture CA", caRsa,
@@ -231,6 +232,25 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             AndroidVolume = androidVolume;
             await V8StockPgNativeAndroidQualification.RunAsync(origin, _nativeCert, _nativeRoot,
                 _deployment, androidVolume, pin, _login, phrase, volumePassword, ct, mixed: true);
+        }
+        if (V8StockPgNativeGuiQualification.MixedWindowsRequested)
+        {
+            Assert.True(!V8StockPgNativeAndroidQualification.MixedSparseRequested);
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            Guid windowsVolume = Guid.NewGuid();
+            var windowsDraft = secondV8.PrepareSignedOwnerVolume(secondSession, windowsVolume, volumePassword, phrase);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await secondV8.CreateSignedOwnerVolumeAsync(secondSession, windowsDraft, ct));
+            var windowsCreated = await secondV8.ConfirmCreatedSignedOwnerVolumeAsync(secondSession, windowsDraft, ct);
+            Assert.Equal(windowsVolume, windowsCreated.Scope.VolumeId);
+            WindowsVolume = windowsVolume;
+            using var rootCert = X509CertificateLoader.LoadCertificate(_nativeRoot);
+            string caPath = Path.Combine(_runtime, "fixture-native-mixed-ca.pem");
+            File.WriteAllText(caPath, rootCert.ExportCertificatePem());
+            string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
+                ?? throw new InvalidOperationException("Missing isolated Windows GUI fixture project.");
+            await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
+                _deployment, windowsVolume, pin, _login, phrase, volumePassword, ct, mixedWindows: true);
         }
 #endif
     });
@@ -593,7 +613,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeAndroidQualification.MixedSparseRequested ? 12 : 4));
+            mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
 #endif
