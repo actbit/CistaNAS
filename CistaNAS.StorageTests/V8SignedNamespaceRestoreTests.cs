@@ -1030,9 +1030,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             {
                                 byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
                                 body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
-                            }, default);
+                            }, liveRead.Token);
                             byte[] read = new byte[protocol.NewV8Bytes.Length]; int offset = 0;
-                            while (offset < read.Length) { int count = await reader.ReadAsync(offset, read.AsMemory(offset)); Assert.InRange(count, 1, read.Length - offset); offset += count; }
+                            while (offset < read.Length) { int count = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token); Assert.InRange(count, 1, read.Length - offset); offset += count; }
                             Assert.Equal(protocol.NewV8Bytes, read);
                             Console.WriteLine("V8_MIXED_RETAINED_V8_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
                         }
