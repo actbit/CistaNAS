@@ -12,12 +12,13 @@ internal static class V8NormalBrowserHosting
             || request.Path == "/app.css" || request.Path == "/appsettings.json"
             || request.Path == "/favicon.png" || request.Path == "/CistaNAS.Wasm.styles.css");
 
-    internal static void MapV8NormalBrowserPages(this WebApplication app, bool existingControls = false, bool commissioningOnly = false)
+    internal static void MapV8NormalBrowserPages(this WebApplication app, bool existingControls = false, bool commissioningOnly = false,
+        bool mixedLegacy = false)
     {
         app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
-            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "prepared-normal-v1";
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = mixedLegacy ? "prepared-mixed-strict-v1" : "prepared-normal-v1";
             if (existingControls) ctx.Response.Headers["X-CistaNAS-V8-Control-Plane"] = "existing-volume-control-v1";
             return Results.NoContent();
         });
@@ -32,6 +33,22 @@ internal static class V8NormalBrowserHosting
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.File(index.PhysicalPath, "text/html; charset=utf-8");
             });
+    }
+
+    internal static void MapV8MixedBrowserFallback(this WebApplication app)
+    {
+        app.MapFallback(async ctx =>
+        {
+            // Legacy SPA pages are available but unknown APIs are never HTML.
+            if (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/dav")
+                || !HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method))
+            { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+            var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
+            if (!index.Exists || index.PhysicalPath is null) { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.ContentType = "text/html; charset=utf-8";
+            if (HttpMethods.IsGet(ctx.Request.Method)) await ctx.Response.SendFileAsync(index.PhysicalPath, ctx.RequestAborted);
+        });
     }
 
     internal static void UseCistaBrowserSecurityHeaders(this WebApplication app)

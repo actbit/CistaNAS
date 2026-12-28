@@ -904,23 +904,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         }
                         await using var liveV8 = OpenMultiSeaweedFixture("-mixed", false, v8Bucket);
                         await using var liveLegacy = OpenMultiSeaweedFixture("-mixed", false, oldBucket);
-                        var retainedLegacy = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-legacy-retained"));
-                        var freshLegacy = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-legacy-fresh"));
                         foreach (string key in await publishedObjects.ListAsync(null))
                             await liveV8.WriteAsync(key, new MemoryStream(Assert.IsType<byte[]>(await publishedObjects.ReadAsync(key)), writable: false));
                         const string legacyName = "legacy-v7/chunks/existing.bin";
                         byte[] original = Enumerable.Range(0, 65537).Select(i => (byte)(i * 23 + 5)).ToArray();
                         byte[] newer = original.ToArray(); newer[17] ^= 0x42;
                         await liveLegacy.WriteAsync(legacyName, new MemoryStream(original, writable: false));
-                        await retainedLegacy.WriteAsync(legacyName, new MemoryStream(original, writable: false));
-                        await freshLegacy.WriteAsync(legacyName, new MemoryStream(newer, writable: false));
                         await using var input = File.OpenRead(publishedDump);
                         await using var candidate = await RestoreMulti(input, "mixed_candidate", default);
                         var cuts = new[] { first, second };
                         var budget = new V8PairVerificationBudget(64L * 1024 * 1024, TimeSpan.FromMinutes(2));
+                        using var protocol = new V8MixedStockProtocolQualification(
+                            Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
+                            "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
+                        await protocol.SeedExistingV7Async();
+                        // Establish independent retained legacy DB and objects from the
+                        // ordinary stopped V7 server, before any mixed writer claim.
+                        string seedDump = Path.Combine(root.FullName, "mixed-seeded-v7.dump");
+                        await using (var output = File.Create(seedDump))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                        await using var seedInput = File.OpenRead(seedDump);
+                        await using var seededDb = await RestoreMulti(seedInput, "mixed_seed_independent", default);
+                        string retainedRoot = Path.Combine(root.FullName, "mixed-legacy-retained");
+                        await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(liveLegacy, retainedRoot, budget);
+                        var retainedLegacy = new LocalStorageProvider(retainedRoot);
                         var mixed = new V8MixedLegacyStorageSet(liveLegacy, retainedLegacy, budget);
                         Assert.Throws<InvalidDataException>(() => new V8MixedLegacyStorageSet(liveV8, retainedLegacy, budget).ValidateLive(liveV8));
-                        await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(recoveredDb, publishedObjects, candidate, liveV8,
+                        await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(seededDb, publishedObjects, candidate, liveV8,
                             cuts, true, budget, explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed);
                         var closed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
                         Assert.True(closed.Matches); Assert.Null(closed.State.WriterId);
@@ -959,17 +969,79 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             cuts, active.Active.WriterId!.Value, active.Active.Revision, true, budget,
                             explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed));
                         Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(candidate, liveV8, active.Active, mixed: mixed));
-                        var exact = mixed with { Retained = freshLegacy };
+                        // Capture the actual joined stopped dump and both live
+                        // object namespaces atomically in one private pair.
+                        string joinedPair = Path.Combine(root.FullName, "mixed-joined-fresh");
+                        V8PostgreSqlMultiPairCapture joined;
+                        await using (var backup = File.OpenRead(dump))
+                            joined = await V8QuiescedPostgreSqlPair.CaptureManyAsync(backup, liveV8, joinedPair,
+                                (archive, ct) => RestoreMulti(archive, "mixed_joined_restore", ct),
+                                cuts, budget: budget, mixed: new(candidate, liveLegacy, budget));
+                        Assert.Equal(64, joined.DumpSha256.Length);
+                        var joinedLegacy = new LocalStorageProvider(Path.Combine(joinedPair, "legacy-objects"));
+                        Assert.Equal(newer, await joinedLegacy.ReadAsync(legacyName));
+                        Assert.False(await joinedLegacy.ExistsAsync(V8WriterStorageAdmission.Key));
+                        var exact = mixed with { Retained = joinedLegacy };
                         Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, fresh, publishedObjects,
                             cuts, active.Active.WriterId!.Value, active.Active.Revision, true, budget,
                             explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: exact));
                         var after = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, exact))!.Value;
                         Assert.True(after.Matches); Assert.Null(after.State.WriterId);
                         Assert.Equal(newer, await liveLegacy.ReadAsync(legacyName));
-                        Assert.Equal(newer, await freshLegacy.ReadAsync(legacyName));
+                        Assert.Equal(newer, await joinedLegacy.ReadAsync(legacyName));
                         Assert.Equal(original, await retainedLegacy.ReadAsync(legacyName));
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(fresh));
                         Console.WriteLine("V8_MIXED_TRIPLE_CLAIM DISTINCT_BUCKETS SHARED_PG TORN_MARKER_REFUSED ORDINARY_EXCLUSIVE_REFUSED ACTIVE_RESTART_REFUSED STALE_LEGACY_REFUSED FRESH_JOINT_CLOSE");
+                        await protocol.VerifyMixedAsync(cuts, pin, enrollment, stockVolumePassword, phrase);
+                        var actualActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                        Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
+                        var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
+                            allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
+                        Assert.Equal(3, actualCuts.Length);
+                        string actualDump = Path.Combine(root.FullName, "mixed-actual-active.dump");
+                        await using (var output = File.Create(actualDump))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                        string actualPair = Path.Combine(root.FullName, "mixed-actual-retained-pair");
+                        await using (var archive = File.OpenRead(actualDump))
+                            await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, actualPair,
+                                (staged, ct) => RestoreMulti(staged, "mixed_actual_captured", ct), actualCuts, budget: budget,
+                                mixed: new(candidate, liveLegacy, budget));
+                        await using var independentDump = File.OpenRead(Path.Combine(actualPair, V8QuiescedPostgreSqlPair.DumpFile));
+                        await using var independent = await RestoreMulti(independentDump, "mixed_actual_independent", default);
+                        var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
+                        var actualV8 = new LocalStorageProvider(Path.Combine(actualPair, V8QuiescedLocalPair.ObjectsDirectory));
+                        await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
+                        var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
+                            .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, default));
+                        using var actualKey = V8OwnerPasswordBootstrap.Open(actualProof.Proof.Scope, actualProof.PasswordWrap, stockVolumePassword);
+                        byte[] restoredGroup = actualKey.Borrow().ToArray();
+                        try
+                        {
+                            var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
+                                .ListAsync(deployment, protocol.NewVolume, 1, owner, null, default));
+                            var projection = V8NamespaceProjection.Open(snapshot, deployment, protocol.NewVolume, 1, pin, enrollment.Card, restoredGroup);
+                            var entry = Assert.Single(projection.Entries, e => e.RelativePath == V8MixedStockProtocolQualification.NewV8Name);
+                            var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                            var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
+                                .DescribeNamedOwnForAccountAsync(scope, owner, default));
+                            var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek, restoredGroup,
+                                descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                            using var reader = V8PinnedFileReader.Open(scope, layout, restoredGroup, async (request, dst, ct) =>
+                            {
+                                byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
+                                body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                            }, liveRead.Token);
+                            byte[] read = new byte[protocol.NewV8Bytes.Length]; int offset = 0;
+                            while (offset < read.Length) { int count = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token); Assert.InRange(count, 1, read.Length - offset); offset += count; }
+                            Assert.Equal(protocol.NewV8Bytes, read);
+                            Console.WriteLine("V8_MIXED_RETAINED_V8_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
+                        }
+                        finally { CryptographicOperations.ZeroMemory(restoredGroup); }
+                        Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
+                            actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
+                            explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                            mixed: mixed with { Retained = actualLegacy }));
+                        Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
                     }
                     try
                     {

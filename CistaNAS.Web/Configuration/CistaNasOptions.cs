@@ -127,6 +127,9 @@ public sealed class V8NormalLocalWriteServingOptions
     public bool RequireSignedVolumeCreationProofs { get; set; }
     // Separate prepared PostgreSQL capability; consent remains explicit and per account.
     public bool PasswordVaultControlPlaneEnabled { get; set; }
+    // Separate old storage and V8 storage in one verified PostgreSQL host.
+    // Disabled until the operator has prepared an exact joint stopped cut.
+    public V8MixedLegacyServingOptions MixedLegacy { get; set; } = new();
     public int LoopbackPort { get; set; }
     public string ListenAddress { get; set; } = "";
     public int ListenPort { get; set; }
@@ -147,6 +150,19 @@ public sealed class V8NormalLocalWriteServingOptions
     // The current verified revision is read from the durable closed pair.
     public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];
     public long? VerificationMaxCiphertextBytes { get; set; }
+    public int VerificationTimeoutSeconds { get; set; } = 60;
+}
+
+public sealed class V8MixedLegacyServingOptions
+{
+    public bool Enabled { get; set; }
+    // Storage:BucketOrContainer/PathPrefix remain the existing legacy location.
+    public string? V8BucketOrContainer { get; set; }
+    public string? V8PathPrefix { get; set; }
+    public long? VerificationMaxBytes { get; set; }
+    // Existing persisted legacy settings are deployment configuration, not
+    // objects. Pin the file explicitly before loading it; mixed HTTP cannot edit it.
+    public string? LegacySettingsSha256 { get; set; }
     public int VerificationTimeoutSeconds { get; set; } = 60;
 }
 

@@ -77,13 +77,36 @@ public sealed class EncryptionSettingsService
         lock (_settingsGate) LoadFromDiskIfExistsCore();
     }
 
-    private void LoadFromDiskIfExistsCore()
+    internal void LoadPinnedSettings(string expectedSha256)
     {
-        if (!File.Exists(SettingsPath)) return;
+        lock (_settingsGate) LoadFromDiskIfExistsCore(expectedSha256);
+    }
+
+    private void LoadFromDiskIfExistsCore(string? expectedSha256 = null)
+    {
+        if (!File.Exists(SettingsPath))
+        {
+            if (expectedSha256 is not null) throw new InvalidDataException("Pinned settings are absent.");
+            return;
+        }
         try
         {
-            string json = File.ReadAllText(SettingsPath);
-            var persisted = JsonSerializer.Deserialize<PersistedSettings>(json, JsonOptions);
+            PersistedSettings? persisted;
+            if (expectedSha256 is null)
+                persisted = JsonSerializer.Deserialize<PersistedSettings>(File.ReadAllText(SettingsPath), JsonOptions);
+            else
+            {
+                using var stream = File.OpenRead(SettingsPath);
+                if (stream.Length is <= 0 or > 1024 * 1024)
+                    throw new InvalidDataException("Pinned settings length is invalid.");
+                byte[] bytes = new byte[checked((int)stream.Length)];
+                stream.ReadExactly(bytes);
+                if (stream.ReadByte() != -1 ||
+                    !string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Pinned settings differ.");
+                persisted = JsonSerializer.Deserialize<PersistedSettings>(bytes, JsonOptions)
+                    ?? throw new InvalidDataException("Pinned settings are empty.");
+            }
             if (persisted?.Volume is not null)
             {
                 if (persisted.Volume.MaxFileSizeBytes is long limit)
@@ -114,7 +137,7 @@ public sealed class EncryptionSettingsService
                 _options.Sharing.Enabled = persisted.Sharing.Enabled;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (expectedSha256 is null)
         {
             _logger.LogError(ex, "cista-settings.json の読み込みに失敗しました。");
         }

@@ -173,6 +173,14 @@ internal static class V8PostgreSqlWriterAdmission
         return Bind(current, storage, mixed);
     }
 
+    internal static async Task RequireIndependentDatabaseAsync(AppDbContext source, AppDbContext restored, CancellationToken ct)
+    {
+        var a = await IdentityAsync(source, ct);
+        var b = await IdentityAsync(restored, ct);
+        if (ReferenceEquals(source, restored) || a.Name == b.Name || a.Oid == b.Oid)
+            throw new InvalidDataException("Separate PostgreSQL database names and OIDs are required.");
+    }
+
     private static async Task<DbIdentity> IdentityAsync(AppDbContext db, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null

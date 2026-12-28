@@ -23,7 +23,8 @@ namespace CistaNAS.Web.Configuration;
 /// </summary>
 public static class ServiceCollectionExtensions
 {
-    public static IServiceCollection AddCistaNasServices(this IServiceCollection services, CistaNasOptions cista)
+    public static IServiceCollection AddCistaNasServices(this IServiceCollection services, CistaNasOptions cista,
+        IStorageProvider? admittedLegacyStorage = null)
     {
         services.AddDataProtection()
             .SetApplicationName("CistaNAS");
@@ -79,7 +80,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<JwtSecurityStampCache>();
 
         // ストレージプロバイダ（直接インスタンス化。DI ラムダ外で生成するため ServiceProvider 構築不要）
-        var storage = CreateStorageProvider(cista);
+        var storage = admittedLegacyStorage ?? CreateStorageProvider(cista);
         services.AddSingleton<IStorageProvider>(storage);
 
         // チャンクストレージ（常に登録。ローカルモードでもテストや将来の拡張で使用可能）
@@ -177,6 +178,18 @@ public static class ServiceCollectionExtensions
         CistaNasOptions options, IStorageProvider storage)
     {
         services.AddDedicatedV8OwnerReads(options, storage);
+        services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeSlotRegistry>();
+        services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();
+        return services;
+    }
+
+    internal static IServiceCollection AddMixedV8ControlServices(this IServiceCollection services)
+    {
+        // Identity, auth, and the unkeyed storage provider are already the
+        // admitted legacy services. All V8 object routes receive the separate
+        // qualified provider explicitly; never register it unkeyed here.
+        services.AddScoped<CistaNAS.Web.Services.V8.V8SigningIdentityRegistry>();
+        services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();
         services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeSlotRegistry>();
         services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();
         return services;
