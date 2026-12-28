@@ -42,7 +42,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] communicationPassword = Convert.FromBase64String(Required("COMMUNICATION_PASSWORD"));
         bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
         bool riskBoundaries = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES") == "1";
-        Assert.False(riskBoundaries && !mixed);
+        bool riskRandom = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_RANDOM") == "1";
+        Assert.False(riskRandom && riskBoundaries);
+        Assert.False((riskBoundaries || riskRandom) && !mixed);
         // Only the separate hosted synthetic mixed case expands the oracle.
         if (mixed) Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
             && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
@@ -52,14 +54,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         patch.CopyTo(oracle, 0);
         patch.CopyTo(oracle, size - patch.Length);
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries ? 10 : mixed ? 6 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries || riskRandom ? 15 : mixed ? 6 : 3));
         try
         {
             await UseWindowsStockPgGuiAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), mixed ? "pg-mixed-windows-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                SHA256.HashData(oracle), size, stop.Token), ca, mixed, riskBoundaries);
+                SHA256.HashData(oracle), size, stop.Token), ca, mixed, riskBoundaries, riskRandom);
         }
         finally
         {
@@ -68,7 +70,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries)
+    private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries, bool riskRandom)
     {
         // Refuse every already-assigned drive, including not-ready and protected
         // drives. Only an otherwise unused T-Z drive can be touched.
@@ -171,6 +173,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         ? $"V8_MIXED_WINDOWS_NATIVE_G{iteration + 1}_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}"
                         : $"V8_PG_NORMAL_GUI_NATIVE_G1_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
+                if (riskRandom) ExerciseNativeRandomRisks(mount, iteration);
                 if (riskBoundaries)
                 {
                     int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];

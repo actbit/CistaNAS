@@ -939,6 +939,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         else if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
+                        if (V8StockPgNativeGuiQualification.NativeRandomRequested)
+                            budget = new V8PairVerificationBudget(512L * 1024 * 1024, TimeSpan.FromMinutes(8));
+#endif
                         using var protocol = new V8MixedStockProtocolQualification(
                             Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
                             "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
@@ -1092,7 +1096,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
                             env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            env[mode + "VerificationTimeoutSeconds"] = "120";
+                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? "480" : "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
                             env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
@@ -1106,7 +1110,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
                                 env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
                             }
-                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? 10 : 3));
                             using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
                             try
                             {
@@ -1162,6 +1166,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         bool includeRetainedDeltaHistory = false;
 #if CISTANAS_PG_BROWSER_QA
                         includeRetainedDeltaHistory = V8StockPgNativeGuiQualification.DenseLinuxRequested;
+#endif
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
+                        includeRetainedDeltaHistory |= V8StockPgNativeGuiQualification.NativeRandomRequested;
 #endif
                         await using (var archive = File.OpenRead(actualDump))
                             await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, actualPair,
@@ -1270,7 +1277,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     .ListAsync(deployment, nativeVolume, 1, owner, null, liveRead.Token));
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
                                 bool boundaries = (linux || windows) && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
-                                Assert.Equal(boundaries ? 9 : 1, names.Entries.Count);
+                                bool random = (linux || windows) && V8StockPgNativeGuiQualification.NativeRandomRequested;
+                                Assert.Equal(random ? V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 : boundaries ? 9 : 1, names.Entries.Count);
                                 var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
                                 if (boundaries)
                                 {
@@ -1307,6 +1315,90 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         }
                                         Assert.Equal(oracle, actual);
                                         Console.WriteLine($"V8_RISK_NATIVE_SIZE_RESTORED ID=R-{i + 1:D3} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+                                    }
+                                }
+                                if (random)
+                                {
+                                    Assert.True(includeRetainedDeltaHistory);
+                                    var historyObjects = new LocalStorageProvider(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
+                                    var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects,
+                                        actualCuts, budget, liveRead.Token);
+                                    Assert.True(history.Report.Objects >= 1);
+                                    Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
+                                    foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
+                                    {
+                                        var item = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
+                                        var target = Assert.IsType<V8PinnedReadScope>(item.FileScope);
+                                        Assert.Equal(risk == 26 ? 2 : 3, target.ContentGeneration);
+                                        var canonical = await independent.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                            .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId, liveRead.Token);
+                                        Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
+                                        var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(
+                                            independent, target.File, initial!, pin, enrollment.Card, liveRead.Token));
+                                        await VerifyRandomSequential(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, risk, 1);
+                                        if (risk == 26)
+                                        {
+                                            var current = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
+                                                .DescribeNamedOwnForAccountAsync(target, owner, liveRead.Token));
+                                            Assert.Empty(await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+                                                .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId).ToArrayAsync(liveRead.Token));
+                                            await VerifyRandomSequential(current.Reservation, current.EncryptedMetadata, current.Dek, current.Objects, risk, 2);
+                                            Console.WriteLine("V8_RISK_RANDOM_NOOP ID=R-026 GENERATION=2 NO_DELTA_ADMISSION");
+                                            continue;
+                                        }
+                                        var currentDelta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
+                                            .DescribeNamedOwnForAccountAsync(independent, target, owner, liveRead.Token));
+                                        int[] changed = currentDelta.Intent.Chunks.Where(c => c.Changed).Select(c => c.Ordinal).ToArray();
+                                        Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomChangedOrdinals(risk), changed);
+                                        var anchor = await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+                                            .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId && r.Committed, liveRead.Token);
+                                        var prior = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                            .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId && r.SaveId == anchor.BaselineSaveId, liveRead.Token);
+                                        Assert.Equal(1, prior.ExpectedGeneration);
+                                        var g2 = new V8SequentialReservation(new(target.File, 2), prior.SaveId, prior.ExpectedPlaintextLength, 1048576);
+                                        var ordinals = await independent.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                                            .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId && r.SaveId == prior.SaveId)
+                                            .OrderBy(r => r.Ordinal).ToArrayAsync(liveRead.Token);
+                                        await VerifyRandomSequential(g2, anchor.BaselineEncryptedMetadata, currentDelta.Intent.Dek,
+                                            ordinals.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), risk, 2);
+                                        var latestLayout = V8ReadManifestCommitment.OpenVerifiedLayout(target, item.VerifiedMetadata!, currentDelta.Intent.Dek, group,
+                                            currentDelta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                                        using var latest = V8PinnedFileReader.Open(target, latestLayout, group, async (request, dst, ct) =>
+                                        {
+                                            byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(currentDelta.Objects[request.Ordinal].Key, ct));
+                                            body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                        }, liveRead.Token);
+                                        await VerifyRandomReader(latest, risk, 3);
+                                        Console.WriteLine($"V8_RISK_RANDOM_CHANGED ID=R-{risk:D3} ORDINALS={string.Join(",", changed)}");
+                                    }
+                                    async Task VerifyRandomSequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
+                                        IReadOnlyList<V8SequentialObject> objects, int risk, int generation)
+                                    {
+                                        var layout = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, group,
+                                            objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                        using var reader = V8PinnedFileReader.Open(reservation.Target, layout, group, async (request, dst, ct) =>
+                                        {
+                                            string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                                            IStorageProvider provider = history.Keys.Contains(key) ? historyObjects : actualV8;
+                                            byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+                                            body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                        }, liveRead.Token);
+                                        await VerifyRandomReader(reader, risk, generation);
+                                    }
+                                    async Task VerifyRandomReader(V8PinnedFileReader reader, int risk, int generation)
+                                    {
+                                        byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, generation);
+                                        Assert.Equal(oracle.LongLength, reader.Length);
+                                        if (oracle.Length == 0)
+                                            Assert.True(await reader.MatchesVerifiedChunkAsync(0, ReadOnlyMemory<byte>.Empty, liveRead.Token));
+                                        byte[] read = new byte[oracle.Length];
+                                        for (int at = 0; at < read.Length;)
+                                        {
+                                            int n = await reader.ReadAsync(at, read.AsMemory(at), liveRead.Token);
+                                            Assert.InRange(n, 1, read.Length - at); at += n;
+                                        }
+                                        Assert.Equal(oracle, read);
+                                        Console.WriteLine($"V8_RISK_RANDOM_RESTORED ID=R-{risk:D3} GENERATION={generation} BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))}");
                                     }
                                 }
                                 var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
