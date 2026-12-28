@@ -923,6 +923,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         if (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested)
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
+#if CISTANAS_PG_BROWSER_QA
+                        if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
+                            budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
+#endif
                         using var protocol = new V8MixedStockProtocolQualification(
                             Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
                             "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
@@ -1006,7 +1010,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0), actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0), actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1184,12 +1188,25 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             finally { CryptographicOperations.ZeroMemory(groupKey); }
                         }
 #endif
-#if CISTANAS_PG_NATIVE_QA
-                        if (protocol.AndroidVolume.HasValue || protocol.WindowsVolume.HasValue)
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
+                        if (protocol.AndroidVolume.HasValue || protocol.WindowsVolume.HasValue || protocol.LinuxVolume.HasValue)
                         {
-                            bool windows = protocol.WindowsVolume.HasValue;
-                            Assert.False(windows && protocol.AndroidVolume.HasValue);
-                            Guid nativeVolume = protocol.WindowsVolume ?? protocol.AndroidVolume!.Value;
+                            bool windows = protocol.WindowsVolume.HasValue, linux = protocol.LinuxVolume.HasValue;
+                            Assert.Single(new[] { protocol.WindowsVolume, protocol.LinuxVolume, protocol.AndroidVolume }.Where(v => v.HasValue));
+                            Guid nativeVolume = protocol.WindowsVolume ?? protocol.LinuxVolume ?? protocol.AndroidVolume!.Value;
+                            string nativeName = linux ? V8StockPgNativeGuiQualification.MixedLinuxFileName : V8StockPgNativeGuiQualification.MixedFileName;
+                            byte[] expected = V8StockPgNativeGuiQualification.MixedWindowsOracle(3);
+                            string expectedSha = V8StockPgNativeGuiQualification.MixedWindowsFinalSha;
+                            string platform = linux ? "LINUX" : "WINDOWS";
+#if CISTANAS_PG_NATIVE_QA
+                            if (!windows && !linux)
+                            {
+                                nativeName = V8StockPgNativeAndroidQualification.MixedFileName;
+                                expected = V8StockPgNativeAndroidQualification.MixedOracle(3);
+                                expectedSha = V8StockPgNativeAndroidQualification.MixedFinalSha;
+                                platform = "ANDROID";
+                            }
+#endif
                             var proof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
                                 .ReadVerifiedCreationAsync(deployment, nativeVolume, pin, liveRead.Token));
                             using var unlocked = V8OwnerPasswordBootstrap.Open(proof.Proof.Scope, proof.PasswordWrap, stockVolumePassword);
@@ -1200,7 +1217,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     .ListAsync(deployment, nativeVolume, 1, owner, null, liveRead.Token));
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
                                 var entry = Assert.Single(names.Entries);
-                                Assert.Equal(windows ? V8StockPgNativeGuiQualification.MixedFileName : V8StockPgNativeAndroidQualification.MixedFileName, entry.RelativePath);
+                                Assert.Equal(nativeName, entry.RelativePath);
                                 var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
                                 Assert.Equal(3, scope.ContentGeneration);
                                 var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
@@ -1213,7 +1230,6 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(delta.Objects[request.Ordinal].Key, ct));
                                     body.AsSpan().CopyTo(target.Span); return new(request, body.Length);
                                 }, liveRead.Token);
-                                byte[] expected = windows ? V8StockPgNativeGuiQualification.MixedWindowsOracle(3) : V8StockPgNativeAndroidQualification.MixedOracle(3);
                                 Assert.Equal(expected.LongLength, reader.Length);
                                 for (int offset = 0, ordinal = 0; offset < expected.Length; ordinal++)
                                 {
@@ -1222,8 +1238,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     offset += length;
                                 }
                                 string sha = Convert.ToHexString(SHA256.HashData(expected));
-                                Assert.Equal(windows ? V8StockPgNativeGuiQualification.MixedWindowsFinalSha : V8StockPgNativeAndroidQualification.MixedFinalSha, sha);
-                                Console.WriteLine(windows ? $"V8_MIXED_NATIVE_WINDOWS_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}" : $"V8_MIXED_NATIVE_ANDROID_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}");
+                                Assert.Equal(expectedSha, sha);
+                                Console.WriteLine($"V8_MIXED_NATIVE_{platform}_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}");
                             }
                             finally { CryptographicOperations.ZeroMemory(group); }
                         }

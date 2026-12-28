@@ -12,6 +12,9 @@ internal static class V8StockPgNativeGuiQualification
 {
     internal const string FileName = "pg-native-gui-sparse.bin";
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
+    internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
+    internal static bool MixedLinuxRequested => OperatingSystem.IsLinux()
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_MIXED") == "1";
     internal const string MixedWindowsFinalSha = "C25D5EA444B5192BEEBACCC7F4E8CB485A86572DD8D68A42353EA2F9B16C9851";
     internal static bool MixedWindowsRequested => OperatingSystem.IsWindows()
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_MIXED") == "1";
@@ -37,16 +40,20 @@ internal static class V8StockPgNativeGuiQualification
 
     internal static async Task RunAsync(string project, Uri origin, string caPath, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
-        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false)
+        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false)
     {
         bool windows = OperatingSystem.IsWindows();
         Assert.True(!mixedWindows || MixedWindowsRequested);
+        Assert.True(!mixedLinux || MixedLinuxRequested);
+        Assert.False(mixedLinux && mixedWindows);
+        bool mixed = mixedWindows || mixedLinux;
+        string platform = mixedWindows ? "WINDOWS" : "LINUX";
         Assert.True((windows || OperatingSystem.IsLinux()) && origin.IsLoopback && origin.Scheme == "https");
         Assert.True(File.Exists(project) && File.Exists(caPath) && (windows || File.Exists("/dev/fuse")));
         string results = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")
             ?? throw new InvalidOperationException("Missing isolated GUI results directory."));
         Directory.CreateDirectory(results);
-        string reportName = mixedWindows ? "pg-mixed-windows-native-gui.trx" : "pg-stock-native-gui.trx";
+        string reportName = mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
         string report = Path.Combine(results, reportName);
         Assert.False(File.Exists(report));
         var start = new ProcessStartInfo(windows ? "dotnet" : "xvfb-run")
@@ -71,7 +78,7 @@ internal static class V8StockPgNativeGuiQualification
             || k.StartsWith("AWS_", StringComparison.Ordinal)).ToArray())
             start.Environment.Remove(key);
         void Set(string suffix, string value) => start.Environment["CISTANAS_QA_PG_GUI_" + suffix] = value;
-        if (mixedWindows) Set("MIXED_SPARSE", "1");
+        if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
         Set("DEPLOYMENT", deployment.ToString("D"));
@@ -95,15 +102,15 @@ internal static class V8StockPgNativeGuiQualification
             Assert.Equal("Passed", (string?)result.Attribute("outcome"));
             Assert.EndsWith("." + method, (string?)result.Attribute("testName"));
             string evidence = await File.ReadAllTextAsync(report, ct);
-            string sha = Convert.ToHexString(SHA256.HashData(mixedWindows ? MixedWindowsOracle(3) : Oracle()));
-            if (mixedWindows) Assert.Equal(MixedWindowsFinalSha, sha);
+            string sha = Convert.ToHexString(SHA256.HashData(mixed ? MixedWindowsOracle(3) : Oracle()));
+            if (mixed) Assert.Equal(MixedWindowsFinalSha, sha);
             for (int i = 0; i < 3; i++)
             {
-                if (mixedWindows)
+                if (mixed)
                 {
                     var expected = MixedWindowsOracle(i + 1);
-                    Assert.Contains($"V8_MIXED_WINDOWS_NATIVE_G{i + 1}_SHA {Convert.ToHexString(SHA256.HashData(expected))} ITERATION={i} BYTES={expected.Length}", evidence, StringComparison.Ordinal);
-                    Assert.Contains($"V8_MIXED_WINDOWS_NATIVE_DETACHED {i}", evidence, StringComparison.Ordinal);
+                    Assert.Contains($"V8_MIXED_{platform}_NATIVE_G{i + 1}_SHA {Convert.ToHexString(SHA256.HashData(expected))} ITERATION={i} BYTES={expected.Length}", evidence, StringComparison.Ordinal);
+                    Assert.Contains($"V8_MIXED_{platform}_NATIVE_DETACHED {i}", evidence, StringComparison.Ordinal);
                 }
                 else
                 {
@@ -119,6 +126,12 @@ internal static class V8StockPgNativeGuiQualification
                 Assert.Contains("V8_MIXED_WINDOWS_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
                 Assert.Contains("V8_MIXED_WINDOWS_DOKAN_G1_G2_G3", evidence, StringComparison.Ordinal);
                 Console.WriteLine($"V8_MIXED_NATIVE_WINDOWS_DOKAN_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
+            }
+            else if (mixedLinux)
+            {
+                Assert.Contains("V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
+                Assert.Contains("V8_MIXED_LINUX_FUSE_G1_G2_G3", evidence, StringComparison.Ordinal);
+                Console.WriteLine($"V8_MIXED_NATIVE_LINUX_FUSE_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
             }
             else
             {

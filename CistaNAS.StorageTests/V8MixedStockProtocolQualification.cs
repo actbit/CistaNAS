@@ -23,7 +23,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private readonly string _spki;
 #endif
 #if CISTANAS_PG_NATIVE_QA
-    private readonly byte[] _nativeCert, _nativeRoot;
+    private readonly byte[] _nativeCert;
+#endif
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
+    private readonly byte[] _nativeRoot;
 #endif
     private readonly Uri _origin;
     private string? _seedJwt;
@@ -41,6 +44,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? BrowserVolume { get; private set; }
     internal Guid? AndroidVolume { get; private set; }
     internal Guid? WindowsVolume { get; private set; }
+    internal Guid? LinuxVolume { get; private set; }
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal const int PracticalRoots = 8;
@@ -70,14 +74,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         var san = new SubjectAlternativeNameBuilder(); san.AddIpAddress(System.Net.IPAddress.Loopback);
         req.CertificateExtensions.Add(san.Build());
         X509Certificate2? nativeLeaf = null;
-#if CISTANAS_PG_NATIVE_QA
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
         byte[]? nativeRoot = null;
-        if (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested)
+        bool useNativeCa = V8StockPgNativeGuiQualification.MixedLinuxRequested;
+#if CISTANAS_PG_NATIVE_QA
+        useNativeCa |= V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested;
+#endif
+        if (useNativeCa)
         {
             // The dedicated native fixture trusts only this ephemeral CA
             // and exact loopback leaf, never modifying device or OS trust.
             using var caRsa = RSA.Create(2048);
-            var caRequest = new CertificateRequest("CN=CistaNAS mixed Android fixture CA", caRsa,
+            var caRequest = new CertificateRequest("CN=CistaNAS mixed native fixture CA", caRsa,
                 HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
@@ -93,6 +101,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         using var cert = nativeLeaf ?? req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
 #if CISTANAS_PG_NATIVE_QA
         _nativeCert = cert.RawData;
+#endif
+#if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
         _nativeRoot = nativeRoot ?? cert.RawData;
 #endif
         File.WriteAllBytes(_pfx, cert.Export(X509ContentType.Pfx, _pfxPassword));
@@ -218,6 +228,24 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA
         BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
+        if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            Guid linuxVolume = Guid.NewGuid();
+            var linuxDraft = secondV8.PrepareSignedOwnerVolume(secondSession, linuxVolume, volumePassword, phrase);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await secondV8.CreateSignedOwnerVolumeAsync(secondSession, linuxDraft, ct));
+            var linuxCreated = await secondV8.ConfirmCreatedSignedOwnerVolumeAsync(secondSession, linuxDraft, ct);
+            Assert.Equal(linuxVolume, linuxCreated.Scope.VolumeId);
+            LinuxVolume = linuxVolume;
+            using var rootCert = X509CertificateLoader.LoadCertificate(_nativeRoot);
+            string caPath = Path.Combine(_runtime, "fixture-native-mixed-linux-ca.pem");
+            File.WriteAllText(caPath, rootCert.ExportCertificatePem());
+            string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
+                ?? throw new InvalidOperationException("Missing isolated Linux GUI fixture project.");
+            await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
+                _deployment, linuxVolume, pin, _login, phrase, volumePassword, ct, mixedLinux: true);
+        }
 #endif
 #if CISTANAS_PG_NATIVE_QA
         if (V8StockPgNativeAndroidQualification.MixedSparseRequested)
@@ -614,6 +642,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+#elif CISTANAS_PG_BROWSER_QA
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
+            mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
 #endif

@@ -5,6 +5,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Automation.Peers;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Client.Views;
 using CistaNAS.FileSystem.Fuse;
@@ -50,20 +51,21 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.True(origin.IsLoopback && origin.Scheme == "https");
         byte[] volumePassword = Convert.FromBase64String(Required("VOLUME_PASSWORD"));
         byte[] communicationPassword = Convert.FromBase64String(Required("COMMUNICATION_PASSWORD"));
-        const int size = 1048576 + 37;
+        bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
+        int size = (mixed ? 17 : 1) * 1048576 + 37;
         byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
         byte[] oracle = new byte[size];
         patch.CopyTo(oracle, 0);
         patch.CopyTo(oracle, size - patch.Length);
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
-                new V8SlotSignerPin(user, Required("FINGERPRINT")), "pg-native-gui-sparse.bin",
+                new V8SlotSignerPin(user, Required("FINGERPRINT")), mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                SHA256.HashData(oracle), size, stop.Token), createNew: true);
+                SHA256.HashData(oracle), size, stop.Token), createNew: true, mixed: mixed);
         }
         finally
         {
@@ -83,7 +85,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             fixture.VolumePassword, fixture.CommunicationPassword, fixture.Patch, fixture.Offset,
             fixture.ExpectedSha, fixture.Size, fixture.Stop), createNew: false);
 
-    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew)
+    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
@@ -151,12 +153,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
                     RandomAccess.FlushToDisk(file);
                 }
+                else if (mixed)
+                {
+                    using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
+                        iteration == 1 ? 12345 : 16 * 1048576 + 7);
+                    RandomAccess.FlushToDisk(file);
+                }
                 await using (var file = File.OpenRead(local))
                 {
                     Assert.Equal(fixture.Size, file.Length);
                     byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
-                    Assert.Equal(fixture.ExpectedSha, sha);
-                    Console.WriteLine($"{(createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA")} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
+                    byte[] expected = fixture.ExpectedSha;
+                    if (mixed)
+                    {
+                        byte[] oracle = new byte[fixture.Size];
+                        fixture.Patch.CopyTo(oracle, 0);
+                        fixture.Patch.CopyTo(oracle, fixture.Offset);
+                        if (iteration >= 1) oracle[12345] = 0x55;
+                        if (iteration >= 2) oracle[16 * 1048576 + 7] = 0x77;
+                        expected = SHA256.HashData(oracle);
+                    }
+                    Assert.Equal(expected, sha);
+                    string marker = mixed ? $"V8_MIXED_LINUX_NATIVE_G{iteration + 1}_SHA"
+                        : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
+                    Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
                 if (iteration == 0)
                 {
@@ -190,8 +211,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH");
                 }
                 while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
-                Console.WriteLine($"{(createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED" : "V8_NORMAL_GUI_NATIVE_G4_DETACHED")} {iteration}");
+                Console.WriteLine($"{(mixed ? "V8_MIXED_LINUX_NATIVE_DETACHED" : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED" : "V8_NORMAL_GUI_NATIVE_G4_DETACHED")} {iteration}");
             }
+            if (mixed) Console.WriteLine("V8_MIXED_LINUX_FUSE_G1_G2_G3");
         }
         finally
         {
@@ -222,12 +244,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             });
             await WaitAsync("main verified login", () => model!.IsLoggedIn && !model.IsBusy && model.CanManageV8OwnerVolumes
                 && model.CurrentV8OwnerSession is { Client.IsVerifiedNormalWriterSession: true, LinuxMount.IsWritable: true });
+            if (mixed)
+                await WaitAsync("mixed V8 default and actual old V7 row", () => model!.V8CreationProfileResolved
+                    && model.IsV8DefaultCreation && !model.IsV8LimitedControlPlane
+                    && model.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")
+                    && main!.FindControl<ListBox>("MainLegacyVolumes")!.IsEffectivelyVisible
+                    && main.FindControl<ListBox>("MainLegacyVolumes")!.GetVisualDescendants().OfType<TextBlock>()
+                        .Any(t => t.IsEffectivelyVisible && t.Text == "group__qa-old-v7-mixed" && t.Bounds.Width > 0 && t.Bounds.Height > 0));
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                Assert.True(model!.IsV8LimitedControlPlane);
+                Assert.Equal(!mixed, model!.IsV8LimitedControlPlane);
                 Assert.False(model.IsV8NormalReadOnly);
-                Assert.True(main!.FindControl<TextBlock>("MainV8VolumeHome")!.IsVisible);
-                Assert.False(main.FindControl<ListBox>("MainLegacyVolumes")!.IsVisible);
+                Assert.Equal(!mixed, main!.FindControl<TextBlock>("MainV8VolumeHome")!.IsVisible);
+                Assert.Equal(mixed, main.FindControl<ListBox>("MainLegacyVolumes")!.IsVisible);
+                if (mixed)
+                {
+                    Assert.True(model.IsV8DefaultCreation);
+                    Assert.False(model.LegacyCreationVisible);
+                    var choice = Assert.Single(main.GetVisualDescendants().OfType<CheckBox>(),
+                        x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で新規作成（任意）"));
+                    Assert.True(choice.IsChecked == false);
+                    Console.WriteLine("V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT");
+                }
                 Invoke(main!, "MainV8OwnerVolumes");
             });
             await WaitAsync("main opens actual owner dialog", () => (window = main!.OwnedWindows.OfType<V8OwnerVolumesWindow>().SingleOrDefault())?.IsVisible == true);

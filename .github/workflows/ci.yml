@@ -1092,6 +1092,7 @@ jobs:
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           export CISTANAS_QA_PG_GUI_PROJECT="$GITHUB_WORKSPACE/QaV8PgGui/QaV8PgGui.csproj"
           export CISTANAS_QA_PG_GUI_RESULTS="$GITHUB_WORKSPACE/artifacts/test-results"
+          export CISTANAS_QA_PG_LINUX_MIXED=1
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-browser-signed-controls.trx" \
@@ -1106,6 +1107,10 @@ jobs:
           grep -E 'V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           test -f artifacts/test-results/pg-stock-native-gui.trx
+          grep -E 'V8_MIXED_NATIVE_LINUX_FUSE_G1_G2_G3_RELOGIN EXPECTED_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_MIXED_NATIVE_LINUX_RESTORED_G3_ONE_CHANGED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT' artifacts/test-results/pg-mixed-linux-native-gui.trx
+          grep -F 'V8_MIXED_LINUX_FUSE_G1_G2_G3' artifacts/test-results/pg-mixed-linux-native-gui.trx
           grep -F 'V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/pg-stock-browser-signed-controls.trx
