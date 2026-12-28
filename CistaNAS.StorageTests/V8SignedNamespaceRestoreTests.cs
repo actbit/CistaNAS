@@ -2901,7 +2901,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
 
-    private static async Task StopStockPgProcessAsync(Process process, CancellationToken ct)
+    internal static async Task StopStockPgProcessAsync(Process process, CancellationToken ct)
     {
         Assert.False(process.HasExited);
         if (OperatingSystem.IsWindows())
