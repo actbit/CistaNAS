@@ -492,17 +492,20 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
     internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
 
-    internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter);
+    internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter, singleThreaded: true);
 
     internal static void RunV8OwnerForeground(V8FuseNamedProjection adapter)
     {
         if (!adapter.Options.ReadOnly)
         {
-            RunWritable(adapter);
+            RunWritable(adapter, singleThreaded: true);
             return;
         }
+        // V8's qualified packaged lifecycle also dispatches a single callback
+        // loop. Avoid the raw libfuse multithread worker join on external detach.
+        // Legacy E2EE and ordinary foreground mounts retain their worker pools.
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
-        operations.Mount(["cistanas-v8-owner", "-f", "-o", "ro,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
+        operations.Mount(["cistanas-v8-owner", "-f", "-s", "-o", "ro,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
     }
 
     internal static void RunKnownLengthFixtureForeground(ILinuxFuseBackend adapter)
@@ -513,10 +516,16 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
         RunWritable(adapter);
     }
 
-    private static void RunWritable(ILinuxFuseBackend adapter)
+    private static void RunWritable(ILinuxFuseBackend adapter, bool singleThreaded = false)
     {
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
-        operations.Mount(["cistanas-e2ee", "-f", "-o", "rw,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
+        // The V8 foreground path must terminate reliably after fusermount3 -u.
+        // Use the supported libfuse single-loop mode, matching the existing
+        // packaged V8 session, without altering legacy mount concurrency.
+        string[] arguments = singleThreaded
+            ? ["cistanas-e2ee", "-f", "-s", "-o", "rw,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]
+            : ["cistanas-e2ee", "-f", "-o", "rw,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint];
+        operations.Mount(arguments);
     }
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,

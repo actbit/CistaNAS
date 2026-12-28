@@ -318,6 +318,20 @@ public sealed class V8FuseNamedProjectionTests
                 Assert.Single(source.WrittenIds);
                 Console.WriteLine("V8 named fixture remount: two separately bound file IDs, 4 byte SHA matches each; synthetic trusted name map and data.");
             });
+            // Repeated attachment/teardown must not leave a native loop alive.
+            // Every remount reads both independently bound files in full.
+            for (int repeat = 0; repeat < 4; repeat++)
+            {
+                await WithMount(async adapter =>
+                {
+                    Assert.Equal(leftExpected, await File.ReadAllBytesAsync(left));
+                    await WaitRelease(adapter);
+                    Assert.Equal(rightExpected, await File.ReadAllBytesAsync(right));
+                    await WaitRelease(adapter);
+                });
+                Assert.Equal(32, await ExecAsync("mountpoint", "-q", mount.FullName));
+            }
+            Console.WriteLine("V8_NAMED_NATIVE_REPEATED_DETACH_6");
         }
         finally
         {
@@ -345,11 +359,10 @@ public sealed class V8FuseNamedProjectionTests
             }
             finally
             {
-                if (!loop.IsCompleted)
-                {
+                if (await ExecAsync("mountpoint", "-q", mount.FullName) == 0)
                     Assert.Equal(0, await ExecAsync("fusermount3", "-u", mount.FullName));
-                    await loop.WaitAsync(TimeSpan.FromSeconds(10));
-                }
+                await loop.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(32, await ExecAsync("mountpoint", "-q", mount.FullName));
             }
         }
 
