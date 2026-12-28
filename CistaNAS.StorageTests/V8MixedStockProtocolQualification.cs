@@ -18,6 +18,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 {
     private readonly string _program, _root, _connection, _prefix, _legacyBucket, _v8Bucket, _owner, _login;
     private readonly Guid _deployment;
+    private readonly string _runtime, _pfx, _pfxPassword, _certSha, _jwt;
+    private readonly Uri _origin;
+    private string? _seedJwt;
+    private byte[]? _recipientSeed;
+    private const string Recipient = "qa-snapshot-recipient", RecipientLogin = "synthetic-PG-recipient9!",
+        RecipientCommunication = "synthetic-old-v7-recipient-communication";
     private readonly string _legacyPassword = "synthetic-old-v7-volume-pass";
     private readonly byte[] _legacyMaster = E2eeCrypto.GenerateMasterKey();
     private readonly byte[] _first = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 13 + 11)).ToArray();
@@ -39,9 +45,25 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
         Assert.Equal("127.0.0.1", new Npgsql.NpgsqlConnectionStringBuilder(_connection).Host);
         Assert.StartsWith("backup_mixed", new Npgsql.NpgsqlConnectionStringBuilder(_connection).Database);
+        // The exact pre-upgrade URL, trust, storage and JWT issuer remain the
+        // same when the original V7 server is restarted in mixed mode.
+        _runtime = Directory.CreateDirectory(Path.Combine(root, "mixed-existing-https")).FullName;
+        _pfx = Path.Combine(_runtime, "fixture.pfx");
+        _pfxPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        _jwt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder(); san.AddIpAddress(System.Net.IPAddress.Loopback);
+        req.CertificateExtensions.Add(san.Build());
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        File.WriteAllBytes(_pfx, cert.Export(X509ContentType.Pfx, _pfxPassword));
+        _certSha = cert.GetCertHashString(HashAlgorithmName.SHA256);
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        _origin = new Uri($"https://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}");
     }
 
-    internal Task SeedExistingV7Async() => RunAsync(false, [], async (api, _, _, _, ct) =>
+    internal Task SeedExistingV7Async() => RunAsync(false, [], async (api, token, origin, trust, ct) =>
     {
         await api.CreateGroupAsync(GroupName);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
@@ -56,6 +78,25 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         await api.MountV7GroupAsync(GroupName, ct);
         _firstId = await WriteLegacyAsync(api, "old-before-v8.bin", _first, ct);
         await VerifyLegacyAsync(api, _firstId, "old-before-v8.bin", _first, ct);
+        _seedJwt = token;
+        using (var receiverHttp = new HttpClient(trust()) { BaseAddress = origin })
+        {
+            var receiver = new CistaNasApiClient(receiverHttp);
+            receiver.SetToken(await receiver.LoginAsync(Recipient, RecipientLogin, ct));
+            var setup = Assert.IsType<EcdhIdentitySetupInfo>(await receiver.GetIdentitySetupAsync());
+            Assert.Equal(V7IdentityKey.Algorithm, setup.Algorithm);
+            var identity = V7IdentityKey.DeriveKeyPair(Recipient, RecipientCommunication, setup.IdentitySalt,
+                new KdfSpec(setup.Kdf.Algorithm, setup.Kdf.Iterations, setup.Kdf.MemoryKiB, setup.Kdf.Parallelism, setup.Kdf.TimeCost));
+            _recipientSeed = identity.PrivateSeed;
+            Assert.Null(setup.PublicKey);
+            await receiver.SetMyPublicKeyAsync(identity.PublicKey);
+            await api.AddGroupMemberAsync(GroupName, Recipient);
+            byte[] publicKey = Convert.FromBase64String((await api.GetPublicKeyAsync(Recipient))!);
+            Assert.Equal(identity.PublicKey, publicKey);
+            var share = E2eeCrypto.MlKemWrap(_legacyMaster, publicKey);
+            await api.AddMlKemWrappedKeyAsync(VolumeName, Recipient, share.Nonce, share.Ciphertext, share.Tag, share.KemCiphertext);
+        }
+        await VerifyRecipientAsync(origin, trust, _first, ct);
         Console.WriteLine("V8_MIXED_EXISTING_V7_ORDINARY_HTTPS_SEEDED");
     });
 
@@ -63,6 +104,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] volumePassword, byte[] phrase)
         => RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
     {
+        api.SetToken(_seedJwt!);
+        Assert.Contains(await api.ListVolumesAsync(ct), v => v.Name == VolumeName);
+        api.SetToken(token);
         Assert.Contains(await api.ListVolumesAsync(ct), v => v.Name == VolumeName);
         await api.MountV7GroupAsync(GroupName, ct);
         var wrapped = await api.GetV7GroupE2eeKeyAsync(GroupName, ct);
@@ -124,8 +168,25 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         await api.MountV7GroupAsync(GroupName, ct);
         await VerifyLegacyAsync(api, _firstId!, "old-before-v8.bin", _firstUpdated!, ct);
         await VerifyLegacyAsync(api, _secondId!, "old-after-v8.bin", _second, ct);
+        await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
+        Console.WriteLine("V8_MIXED_SAME_ORIGIN_OLD_JWT V7_RECIPIENT_RETAINED");
         Console.WriteLine("V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN");
     });
+
+    private async Task VerifyRecipientAsync(Uri origin, Func<HttpClientHandler> trust, byte[] expected, CancellationToken ct)
+    {
+        using var http = new HttpClient(trust()) { BaseAddress = origin };
+        var receiver = new CistaNasApiClient(http);
+        receiver.SetToken(await receiver.LoginAsync(Recipient, RecipientLogin, ct));
+        Assert.Contains(await receiver.ListVolumesAsync(ct), v => v.Name == VolumeName);
+        await receiver.MountV7GroupAsync(GroupName, ct);
+        var wrapped = await receiver.GetV7GroupE2eeKeyAsync(GroupName, ct);
+        byte[] receiverKey = E2eeCrypto.MlKemUnwrap(wrapped.WrappedNonce, wrapped.WrappedCiphertext, wrapped.WrappedTag,
+            Assert.IsType<byte[]>(wrapped.KemCiphertext), _recipientSeed!);
+        try { Assert.Equal(_legacyMaster, receiverKey); }
+        finally { CryptographicOperations.ZeroMemory(receiverKey); }
+        await VerifyLegacyAsync(receiver, _firstId!, "old-before-v8.bin", expected, ct);
+    }
 
     private async Task<string> WriteLegacyAsync(CistaNasApiClient api, string name, byte[] data, CancellationToken ct)
     {
@@ -196,8 +257,17 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
     }
 
-    internal async Task VerifyRetainedLegacyAsync(IStorageProvider copy)
+    internal async Task VerifyRetainedLegacyAsync(IStorageProvider copy, AppDbContext restored)
     {
+        Assert.True(await restored.Groups.AsNoTracking().AnyAsync(g => g.GroupName == GroupName && g.OwnerUser == _owner
+            && g.Members.Any(m => m.Username == Recipient)));
+        var header = Assert.IsType<CistaNAS.Web.Volume.VolumeHeader>(await new VolumeMetadataStore(copy).LoadAsync(VolumeName));
+        Assert.True(header.RequiresV7GroupTransport);
+        var wrap = header.UserKeys[Recipient];
+        byte[] recipientKey = E2eeCrypto.MlKemUnwrap(wrap.WrappedMasterKey.Nonce, wrap.WrappedMasterKey.Ciphertext,
+            wrap.WrappedMasterKey.Tag, Assert.IsType<byte[]>(wrap.KemCiphertext), _recipientSeed!);
+        try { Assert.Equal(_legacyMaster, recipientKey); }
+        finally { CryptographicOperations.ZeroMemory(recipientKey); }
         byte[] data = Assert.IsType<byte[]>(await copy.ReadAsync(VolumeName + "/catalog-e2ee.json"));
         var catalog = Assert.IsType<CistaNAS.Web.Models.E2eeCatalog>(JsonSerializer.Deserialize<CistaNAS.Web.Models.E2eeCatalog>(data,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }));
@@ -230,19 +300,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var ct = timeout.Token;
-        var runtime = Directory.CreateDirectory(Path.Combine(_root, mixed ? "mixed-actual-https" : "v7-before-mixed-https")).FullName;
-        string pfx = Path.Combine(runtime, "fixture.pfx"), pfxPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        using var rsa = RSA.Create(2048);
-        var req = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        var san = new SubjectAlternativeNameBuilder(); san.AddIpAddress(System.Net.IPAddress.Loopback);
-        req.CertificateExtensions.Add(san.Build());
-        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
-        await File.WriteAllBytesAsync(pfx, cert.Export(X509ContentType.Pfx, pfxPassword), ct);
-        string sha = cert.GetCertHashString(HashAlgorithmName.SHA256);
-        int port;
-        using (var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
-        { listener.Start(); port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port; }
-        var origin = new Uri($"https://127.0.0.1:{port}");
+        string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;
+        var origin = _origin;
+        int port = origin.Port;
         var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
             RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(_program)! };
         if (OperatingSystem.IsWindows()) spec.CreateNewProcessGroup = true;
@@ -266,7 +326,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         env.Remove("AWS_SESSION_TOKEN");
         env["CistaNas__Volume__ChunkStorage"] = "auto";
         env["CistaNas__Backup__Enabled"] = "false";
-        env["CistaNas__Jwt__SigningKey"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+        env["CistaNas__Jwt__SigningKey"] = _jwt;
         env["CistaNas__V7__Enabled"] = "true";
         if (!mixed)
         {
@@ -289,6 +349,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             env[mode + "MixedLegacy__V8PathPrefix"] = _prefix;
             env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";
             env[mode + "MixedLegacy__VerificationTimeoutSeconds"] = "120";
+            string settings = Path.Combine(runtime, "cista-settings.json");
+            if (File.Exists(settings))
+                env[mode + "MixedLegacy__LegacySettingsSha256"] = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(settings, ct)));
             for (int i = 0; i < cuts.Count; i++)
             {
                 var cut = cuts[i]; string p = mode + "Volumes__" + i + "__";
@@ -329,5 +392,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
-    public void Dispose() => CryptographicOperations.ZeroMemory(_legacyMaster);
+    public void Dispose()
+    {
+        CryptographicOperations.ZeroMemory(_legacyMaster);
+        if (_recipientSeed is not null) CryptographicOperations.ZeroMemory(_recipientSeed);
+    }
 }

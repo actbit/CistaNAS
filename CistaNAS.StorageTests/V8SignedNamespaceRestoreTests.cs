@@ -1010,7 +1010,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using var independent = await RestoreMulti(independentDump, "mixed_actual_independent", default);
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
                         var actualV8 = new LocalStorageProvider(Path.Combine(actualPair, V8QuiescedLocalPair.ObjectsDirectory));
-                        await protocol.VerifyRetainedLegacyAsync(actualLegacy);
+                        await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
                         var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
                             .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, default));
                         using var actualKey = V8OwnerPasswordBootstrap.Open(actualProof.Proof.Scope, actualProof.PasswordWrap, stockVolumePassword);
