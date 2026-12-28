@@ -1,0 +1,37 @@
+name: QA strict V8 Windows native mount
+on:
+  push:
+    branches: [qa/v8-stock-pg-hosted-windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qa-v8-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-pg-dokan:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Compile actual Windows app and opt-in PG qualification
+        shell: pwsh
+        run: |
+          dotnet build CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false -p:V8PgNativeQualification=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch verified dependencies and qualify real signed HTTPS Dokan drive
+        shell: pwsh
+        run: ./.github/qa/v8-stock-pg-hosted-windows.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: v8-stock-pg-windows-native-results
+          path: artifacts/native-pg-windows/*.trx
+          retention-days: 14

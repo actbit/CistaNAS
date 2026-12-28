@@ -1,0 +1,135 @@
+# Ephemeral GitHub-hosted runner only. Do not run this driver-install step on a personal PC.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/qa/v8-stock-pg-hosted-windows' -or -not $env:RUNNER_TEMP) {
+    throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
+}
+$root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $root | Out-Null
+$results = Join-Path $env:GITHUB_WORKSPACE 'artifacts/native-pg-windows'
+New-Item -ItemType Directory -Path $results -Force | Out-Null
+$pgbin = $env:PGBIN
+if (-not $pgbin -or -not (Test-Path (Join-Path $pgbin 'initdb.exe'))) {
+    throw 'The runner preinstalled PostgreSQL 17 binaries are unavailable.'
+}
+function Run-Native([string]$exe, [string[]]$arguments) {
+    & $exe @arguments
+    if ($LASTEXITCODE -ne 0) { throw "Native command failed: $([IO.Path]::GetFileName($exe)), exit $LASTEXITCODE" }
+}
+$pgversion = & (Join-Path $pgbin 'postgres.exe') --version
+if ($LASTEXITCODE -ne 0 -or $pgversion -notmatch 'PostgreSQL\) 17\.') { throw 'Expected runner PostgreSQL 17.' }
+Write-Output $pgversion
+function Download-Verified([string]$url, [string]$file, [string]$sha256) {
+    Invoke-WebRequest -Uri $url -OutFile $file
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $sha256) {
+        throw 'Official release SHA-256 mismatch.'
+    }
+}
+$msi = Join-Path $root 'Dokan_x64.msi'
+Download-Verified 'https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi' $msi '69FF8CB37BFEC3A75921C85FFD1C6370B50A9EC4ECEF2CF3A009D488DCBF5465'
+if ((Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'Valid') { throw 'Dokan MSI signature invalid.' }
+$installer = Start-Process -FilePath "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/quiet', '/norestart') -Wait -PassThru
+if ($installer.ExitCode -ne 0) { throw "Dokan installer exited $($installer.ExitCode); no reboot or signature bypass attempted." }
+if (-not (Test-Path "$env:WINDIR\System32\drivers\dokan2.sys")) { throw 'Dokan driver missing.' }
+Write-Output 'QA_HOSTED_DOKAN_SIGNED_INSTALL'
+$zip = Join-Path $root 'seaweed.zip'
+Download-Verified 'https://github.com/seaweedfs/seaweedfs/releases/download/4.58/windows_amd64.zip' $zip 'BADE11E36F4431227C091F10095384FC095C58A6D8BCDB5F7824B08EE31AD039'
+$seaweed = Join-Path $root 'seaweed'
+Expand-Archive -LiteralPath $zip -DestinationPath $seaweed
+$weed = Join-Path $seaweed 'weed.exe'
+if (-not (Test-Path $weed -PathType Leaf)) { throw 'Verified SeaweedFS archive lacks weed.exe.' }
+$ports = [System.Collections.Generic.List[System.Net.Sockets.TcpListener]]::new()
+try {
+    $chosen = @(1..9 | ForEach-Object {
+        do {
+            $p = Get-Random -Minimum 49152 -Maximum 65536
+            $listener = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $p)
+            try { $listener.Start(); $ok = $true } catch { $ok = $false }
+        } until ($ok)
+        $ports.Add($listener)
+        $p
+    })
+}
+finally { foreach ($listener in $ports) { $listener.Stop() } }
+$pgPort,$master,$masterGrpc,$filer,$filerGrpc,$volume,$volumeGrpc,$s3,$s3Grpc = $chosen
+$pgdata = Join-Path $root 'pgdata'
+$weeddata = Join-Path $root 'weeddata'
+New-Item -ItemType Directory -Path $weeddata | Out-Null
+$password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+$access = 'fixture-' + [Guid]::NewGuid().ToString('N')
+$secret = 'fixture-' + [Guid]::NewGuid().ToString('N')
+foreach ($value in @($password,$access,$secret)) { Write-Output "::add-mask::$value" }
+$pwfile = Join-Path $root 'pg-password.txt'
+[IO.File]::WriteAllText($pwfile,$password + [Environment]::NewLine,[Text.UTF8Encoding]::new($false))
+# Only a fresh cluster is used; no existing PostgreSQL service or data path touched.
+foreach ($key in @(Get-ChildItem Env:PG* | Select-Object -ExpandProperty Name)) {
+    if ($key -ne 'PGBIN') { Remove-Item "Env:$key" }
+}
+$pgStarted = $false
+$weedProcess = $null
+try {
+    Run-Native (Join-Path $pgbin 'initdb.exe') @('-D',$pgdata,'-U','fixture','--auth-host=scram-sha-256','--auth-local=scram-sha-256',("--pwfile=$pwfile"))
+    Remove-Item -LiteralPath $pwfile
+    Run-Native (Join-Path $pgbin 'pg_ctl.exe') @('start','-D',$pgdata,'-l',(Join-Path $root 'postgres.log'),'-o',"-h 127.0.0.1 -p $pgPort",'-w','-t','45')
+    $pgStarted = $true
+    $env:PGPASSWORD = $password
+    Run-Native (Join-Path $pgbin 'createdb.exe') @('-h','127.0.0.1','-p',"$pgPort",'-U','fixture','backup_src')
+    Remove-Item Env:PGPASSWORD
+    $env:AWS_ACCESS_KEY_ID = $access
+    $env:AWS_SECRET_ACCESS_KEY = $secret
+    $env:AWS_SESSION_TOKEN = $null
+    $weedArgs = @('mini',('-dir="' + $weeddata + '"'),'-ip=127.0.0.1','-ip.bind=127.0.0.1',
+        "-master.port=$master","-master.port.grpc=$masterGrpc","-filer.port=$filer","-filer.port.grpc=$filerGrpc",
+        "-volume.port=$volume","-volume.port.grpc=$volumeGrpc","-s3.port=$s3","-s3.port.grpc=$s3Grpc",
+        '-master.telemetry=false','-webdav=false','-admin.ui=false','-vector=false','-mq.broker=false',
+        '-s3.port.iceberg=0','-s3.port.lance=0','-s3.autoCreateBucket=false','-bucket=paired-multi-fixture')
+    $weedProcess = Start-Process -FilePath $weed -ArgumentList $weedArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $root 'weed-out.log') -RedirectStandardError (Join-Path $root 'weed-error.log')
+    $ready = $false
+    for ($i=0; $i -lt 30; $i++) {
+        if ($weedProcess.HasExited) { throw 'SeaweedFS fixture exited prematurely.' }
+        & curl.exe --silent --fail --max-time 2 --aws-sigv4 'aws:amz:us-east-1:s3' --user "$($access):$secret" "http://127.0.0.1:$s3/paired-multi-fixture" --output NUL
+        if ($LASTEXITCODE -eq 0) { $ready=$true; break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $ready) { throw 'SeaweedFS isolated bucket not ready.' }
+    $env:CISTANAS_QA_PAIRED_PG = "Host=127.0.0.1;Port=$pgPort;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+    $env:CISTANAS_QA_PAIRED_PG_NATIVE_BIN = $pgbin
+    $env:CISTANAS_QA_PAIRED_PG_NATIVE_DATADIR = $pgdata
+    $env:CISTANAS_QA_PAIRED_PG_CONTAINER = $null
+    $env:CISTANAS_QA_PAIRED_SEAWEED = "http://127.0.0.1:$s3/"
+    $env:CISTANAS_QA_PAIRED_SEAWEED_ACCESS = $access
+    $env:CISTANAS_QA_PAIRED_SEAWEED_SECRET = $secret
+    $env:CISTANAS_QA_V8_PAIR_PROGRAM_DLL = Join-Path $env:GITHUB_WORKSPACE 'CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll'
+    $env:CISTANAS_QA_PG_GUI_PROJECT = Join-Path $env:GITHUB_WORKSPACE 'CistaNAS.Tests/CistaNAS.Tests.csproj'
+    $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
+    $env:CISTANAS_QA_PG_GUI_RESULTS = $results
+    $testArgs = @('test','CistaNAS.StorageTests/CistaNAS.StorageTests.csproj','--no-build','-c','Release','-p:V8PgNativeQualification=true',
+        '--filter','FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume',
+        '--logger','"console;verbosity=normal"','--logger','"trx;LogFileName=pg-stock-windows.trx"','--results-directory',('"' + $results + '"'))
+    # Dedicated child console is required for target process-group Ctrl+Break.
+    $test = Start-Process -FilePath (Get-Command dotnet).Source -ArgumentList $testArgs -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'test-out.log') -RedirectStandardError (Join-Path $root 'test-error.log')
+    Get-Content -LiteralPath (Join-Path $root 'test-out.log')
+    Get-Content -LiteralPath (Join-Path $root 'test-error.log')
+    if ($test.ExitCode -ne 0) { throw "Native PG qualification exited $($test.ExitCode)." }
+    $report = Get-Content (Join-Path $results 'pg-stock-windows.trx') -Raw
+    $gui = Get-Content (Join-Path $results 'pg-stock-native-gui.trx') -Raw
+    foreach ($marker in @('V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED','V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT','V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE')) {
+        if (-not $report.Contains($marker)) { throw "Missing $marker" }
+    }
+    if (-not $gui.Contains('V8_PG_NORMAL_GUI_WINDOWS_DOKAN_STRICT')) { throw 'No native Dokan proof.' }
+    Write-Output 'QA_HOSTED_WINDOWS_NATIVE_PG_DOKAN_PASS'
+}
+finally {
+    try {
+        if ($pgStarted) {
+            Run-Native (Join-Path $pgbin 'pg_ctl.exe') @('stop','-D',$pgdata,'-m','fast','-w','-t','45')
+        }
+    } finally {
+        if ($null -ne $weedProcess -and -not $weedProcess.HasExited) { Stop-Process -Id $weedProcess.Id -ErrorAction Stop }
+        if (Test-Path -LiteralPath $pwfile) { Remove-Item -LiteralPath $pwfile }
+        foreach ($key in @('AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','PGPASSWORD')) {
+            Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+        }
+    }
+}
