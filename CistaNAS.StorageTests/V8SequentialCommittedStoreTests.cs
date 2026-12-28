@@ -1067,7 +1067,7 @@ public sealed class V8SequentialCommittedStoreTests
                         await historyObjects.DeleteAsync("v8/fixture-extra", login.Token);
                         Assert.Equal(historyReport, (await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
                             g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token)).Report);
-                        Assert.Empty((await g3Objects.ListAsync()).Intersect(verifiedHistory.Keys, StringComparer.Ordinal));
+                        Assert.Empty((await g3Objects.ListAsync(null, login.Token)).Intersect(verifiedHistory.Keys, StringComparer.Ordinal));
                         // The v1 verifier is a reference verifier and can coexist with
                         // unrelated source objects. A staged supplement pair, however,
                         // must have exactly its independently verified inventory.
@@ -1079,7 +1079,7 @@ public sealed class V8SequentialCommittedStoreTests
                         var rejectedHistory = new LocalStorageProvider(Path.Combine(root.FullName, "rejected-delta-history"), enableImmutableCreate: true);
                         await Assert.ThrowsAsync<InvalidDataException>(() => V8RetainedDeltaHistorySupplement.CopyAsync(g3Pair,
                             storage, g3Objects, rejectedHistory, historyCuts, [new(g3Cut, g3Report)], V8PairVerificationBudget.Default, login.Token));
-                        Assert.Empty(await rejectedHistory.ListAsync());
+                        Assert.Empty(await rejectedHistory.ListAsync(null, login.Token));
                         await g3Objects.DeleteAsync("v8/foreign-current-pair", login.Token);
                         Assert.Equal(historyReport, (await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
                             g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token)).Report);
