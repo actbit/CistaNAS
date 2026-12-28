@@ -122,8 +122,10 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             new(options.V8.DeploymentId, v.VolumeId, v.Epoch, 0), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
         var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
             TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
-        var admission = V8NormalWriterAdmissionLimits.Create(mode,
-            mode.DynamicSignedVolumeCreationEnabled ? V8QuiescedLocalPair.MaxPairedVolumes : pins.Length, budget);
+        int maximumVolumes = mode.DynamicSignedVolumeCreationEnabled ? V8QuiescedLocalPair.MaxPairedVolumes : pins.Length;
+        var admission = V8NormalWriterAdmissionLimits.Create(mode, maximumVolumes, budget);
+        long futureCiphertextHeadroom = mode.RequireSignedVolumeCreationProofs
+            ? admission.RequiredFutureCiphertextHeadroom(maximumVolumes) : 0;
         if (string.IsNullOrWhiteSpace(options.Database.ConnectionString)) throw new InvalidDataException("Explicit PostgreSQL connection required.");
         var pg = new NpgsqlConnectionStringBuilder(options.Database.ConnectionString) { Pooling = false };
         if (string.IsNullOrWhiteSpace(pg.Database) || string.IsNullOrWhiteSpace(pg.Host)) throw new InvalidDataException("Explicit PostgreSQL database and host required.");
@@ -136,7 +138,7 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             // Do not initialize, migrate, qualify or touch an unprepared pair.
             await using var db = OpenPg();
             var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct, allowSignedExtensions: mode.DynamicSignedVolumeCreationEnabled, requireSignedVolumeCreationProofs: mode.RequireSignedVolumeCreationProofs);
-            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn, mode.RequireSignedVolumeCreationProofs)
+            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn, mode.RequireSignedVolumeCreationProofs, futureCiphertextHeadroom)
                 ?? throw new InvalidOperationException("The matching closed PostgreSQL V8 writer admission was refused.");
             async Task RetainActiveAfterDrain(CancellationToken stop)
             {
