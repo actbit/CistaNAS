@@ -150,6 +150,44 @@ internal static class V8StockPgNativeAndroidQualification
             }
             Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_RELOGIN_SIGNED_SCOPE" : "ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE", evidence, StringComparison.Ordinal);
             Assert.Contains("LOGOUT", evidence, StringComparison.Ordinal);
+            if (mixed)
+            {
+                Assert.Contains("ANDROID_OWNER_MIXED_PRIVATE_STORAGE_UNCHANGED NO_SECRET_FILES NO_KEYSTORE_ALIAS ONLY_PROFILE_AND_NUMERIC_PREFS",
+                    evidence, StringComparison.Ordinal);
+                // The exact synthetic test package is stopped before reading
+                // its own durable preference XML. Never print the XML/values.
+                await AdbAsync(token, "shell", "am", "force-stop", Package);
+                string xml = await AdbAsync(token, "shell", "run-as", Package, "cat", "shared_prefs/cistanas_settings.xml");
+                var map = XDocument.Parse(xml).Root ?? throw new InvalidDataException("Missing persistent preference XML.");
+                var items = map.Elements().ToArray();
+                Assert.True(map.Name.LocalName == "map" && items.Length == 2 && items.All(e => e.Name.LocalName == "string")
+                    && items.Select(e => (string?)e.Attribute("name")).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "preview_limits_v1", "server_profiles_v1" }, StringComparer.Ordinal),
+                    "Only the two known nonsecret preference records may be durable.");
+                using var profile = JsonDocument.Parse(items.Single(e => (string?)e.Attribute("name") == "server_profiles_v1").Value);
+                var root = profile.RootElement;
+                var url = origin.GetLeftPart(UriPartial.Authority);
+                Assert.True(root.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "Profiles", "SelectedUrl" }, StringComparer.Ordinal)
+                    && root.GetProperty("SelectedUrl").GetString() == url
+                    && root.GetProperty("Profiles").GetArrayLength() == 1,
+                    "Unexpected durable profile shape.");
+                var entry = root.GetProperty("Profiles")[0];
+                Assert.True(entry.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal)
+                        .SequenceEqual(new[] { "Name", "Url" }, StringComparer.Ordinal)
+                    && entry.GetProperty("Name").GetString() == "Android owner UI fixture"
+                    && entry.GetProperty("Url").GetString() == url, "Unexpected durable profile fields.");
+                using var preview = JsonDocument.Parse(items.Single(e => (string?)e.Attribute("name") == "preview_limits_v1").Value);
+                var numeric = new[] { "ImageFileMiB", "ImageDecodedMiB", "TextKiB", "TotalMiB" };
+                var limits = preview.RootElement;
+                Assert.True(numeric.All(k => limits.TryGetProperty(k, out var v) && v.TryGetInt32(out _))
+                    && limits.GetProperty("TextKiB").GetInt32() == 8
+                    && limits.EnumerateObject().All(p => numeric.Contains(p.Name, StringComparer.Ordinal)
+                        || p.Name == "IsValid" && p.Value.ValueKind == JsonValueKind.True),
+                    "Only numeric preview limits may be persisted.");
+                await AdbAsync(token, "shell", "run-as", Package, "test", "!", "-e", "files/android-ui-ready.json");
+                Console.WriteLine("V8_MIXED_NATIVE_ANDROID_DURABLE_PREFERENCES_ONLY AFTER_PROCESS_STOP NO_FIXTURE_CONFIG");
+            }
             // The parent independently reads and compares the exact ciphertext-backed
             // file in the stopped PostgreSQL/SeaweedFS pair after this child returns.
             Console.WriteLine(mixed

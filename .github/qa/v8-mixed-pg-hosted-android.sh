@@ -2,7 +2,7 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-[[ "${GITHUB_REF:-}" == refs/heads/qa/v8-mixed-pg-hosted-android || ( "${GITHUB_REF:-}" == refs/heads/master && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ) ]]
+[[ "${GITHUB_REF:-}" == refs/heads/qa/v8-mixed-pg-hosted-android || "${GITHUB_REF:-}" == refs/heads/qa/v8-android-private-storage-audit || ( "${GITHUB_REF:-}" == refs/heads/master && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ) ]]
 test "${RUNNER_OS:-}" = Linux
 test -r /dev/kvm && test -w /dev/kvm
 adb="$ANDROID_HOME/platform-tools/adb"
@@ -103,5 +103,7 @@ grep -F 'ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=' "$results/pg-stock-nati
 grep -F 'V8_MIXED_NATIVE_ANDROID_DEFAULT_V7_VISIBLE_G1_G2_G3_RELOGIN EXPECTED_SHA=85FA598FBA3749E24E49E19CAAD6FD882B10B04A034B92F4E4280A79D7E757B9' "$results/pg-stock-android.trx"
 grep -F 'V8_MIXED_NATIVE_ANDROID_RESTORED_G3_ONE_CHANGED FULL_SHA=85FA598FBA3749E24E49E19CAAD6FD882B10B04A034B92F4E4280A79D7E757B9' "$results/pg-stock-android.trx"
 grep -F 'ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=' "$results/pg-mixed-native-android.log"
+grep -F 'ANDROID_OWNER_MIXED_PRIVATE_STORAGE_UNCHANGED NO_SECRET_FILES NO_KEYSTORE_ALIAS ONLY_PROFILE_AND_NUMERIC_PREFS' "$results/pg-mixed-native-android.log"
+grep -F 'V8_MIXED_NATIVE_ANDROID_DURABLE_PREFERENCES_ONLY AFTER_PROCESS_STOP NO_FIXTURE_CONFIG' "$results/pg-stock-android.trx"
 echo QA_HOSTED_ANDROID_NATIVE_MIXED_AND_STRICT_PG_PASS
 
