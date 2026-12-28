@@ -15,6 +15,7 @@ public sealed class V8NormalWriterAdmissionLimitTests
         Assert.Equal(V8NormalWriterAdmissionLimits.Default, limits);
         Assert.Equal(4, limits.Sequential.MaxStreamedInitialRoots);
         Assert.Equal(4, limits.Overlay.MaxDrafts);
+        Assert.Equal(16, limits.Overlay.MaxCandidates);
         Assert.Equal(16L * 1024 * 1024, limits.Sequential.MaxPlainLength);
         Assert.Equal(4 * V8SequentialStagingService.MaxReservedBytesPerVolume, limits.Sequential.MaxRetainedCiphertextBytes);
     }
@@ -37,6 +38,55 @@ public sealed class V8NormalWriterAdmissionLimitTests
         long onePin = policy.Sequential.MaxRetainedCiphertextBytes + policy.Overlay.MaxRetainedBytes;
         mode.VerificationMaxCiphertextBytes = onePin;
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 2, new(onePin, TimeSpan.FromMinutes(2))));
+    }
+
+    [Fact]
+    public void ExpandedInitialSpillCountIsSeparateStrictAndFullyCharged()
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            MaxRetainedInitialRoots = 4, MaxInitialFileBytes = 96L * 1024 * 1024,
+            MaxInitialOverlayCandidates = 128, VerificationMaxCiphertextBytes = 16L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(10));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, budget));
+        mode.RequireSignedVolumeCreationProofs = true;
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 1, budget);
+        Assert.Equal(128, policy.Overlay.MaxCandidates);
+        Assert.Equal(mode.MaxInitialFileBytes, policy.Overlay.MaxPlainLength);
+        Assert.Equal(4 * V8InitialOverlayWriteLimits.Charge(mode.MaxInitialFileBytes, 128), policy.Overlay.MaxRetainedBytes);
+        Assert.Equal(16, policy.Delta.MaxChangedChunks);
+        mode.VerificationMaxCiphertextBytes = policy.RequiredFutureCiphertextHeadroom(1) - 1;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1,
+            new(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(10))));
+        mode.VerificationMaxCiphertextBytes = budget.MaxCiphertextBytes;
+        mode.MaxInitialOverlayCandidates = 8193;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, budget));
+        mode.MaxInitialOverlayCandidates = 0;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, budget));
+    }
+
+    [Theory]
+    [InlineData(1L * 1024 * 1024 * 1024, 2048)]
+    [InlineData(4L * 1024 * 1024 * 1024, 8192)]
+    public void GigabyteInitialSpillBudgetsAreIndependentAndChecked(long length, int candidates)
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            RequireSignedVolumeCreationProofs = true, MaxRetainedInitialRoots = 2,
+            MaxInitialFileBytes = length, MaxInitialOverlayCandidates = candidates,
+            VerificationMaxCiphertextBytes = 256L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(30));
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 1, budget);
+        Assert.Equal(length, policy.Sequential.MaxPlainLength);
+        Assert.Equal(length, policy.Overlay.MaxPlainLength);
+        Assert.Equal(candidates, policy.Overlay.MaxCandidates);
+        Assert.Equal(2 * V8InitialOverlayWriteLimits.Charge(length, candidates), policy.Overlay.MaxRetainedBytes);
+        Assert.Equal(16, policy.Delta.MaxChangedChunks);
+        mode.VerificationMaxCiphertextBytes = policy.RequiredFutureCiphertextHeadroom(1) - 1;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1,
+            new(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(30))));
     }
 
     [Fact]

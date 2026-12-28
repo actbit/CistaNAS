@@ -928,7 +928,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
 #if CISTANAS_PG_BROWSER_QA
-                        if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
+                        if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
+                            budget = new V8PairVerificationBudget(8L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(25));
+                        else if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
+                            budget = new V8PairVerificationBudget(1024L * 1024 * 1024, TimeSpan.FromMinutes(8));
+                        else if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
                         using var protocol = new V8MixedStockProtocolQualification(
@@ -1045,7 +1049,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, mixedStartCuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount, actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1151,10 +1155,14 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var output = File.Create(actualDump))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
                         string actualPair = Path.Combine(root.FullName, "mixed-actual-retained-pair");
+                        bool includeRetainedDeltaHistory = false;
+#if CISTANAS_PG_BROWSER_QA
+                        includeRetainedDeltaHistory = V8StockPgNativeGuiQualification.DenseLinuxRequested;
+#endif
                         await using (var archive = File.OpenRead(actualDump))
                             await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, actualPair,
                                 (staged, ct) => RestoreMulti(staged, "mixed_actual_captured", ct), actualCuts, budget: budget,
-                                mixed: new(candidate, liveLegacy, legacyBudget));
+                                mixed: new(candidate, liveLegacy, legacyBudget), includeRetainedDeltaHistory: includeRetainedDeltaHistory);
                         await using var independentDump = File.OpenRead(Path.Combine(actualPair, V8QuiescedPostgreSqlPair.DumpFile));
                         await using var independent = await RestoreMulti(independentDump, "mixed_actual_independent", default);
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
@@ -1283,6 +1291,121 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Console.WriteLine($"V8_MIXED_NATIVE_{platform}_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}");
                             }
                             finally { CryptographicOperations.ZeroMemory(group); }
+                        }
+#endif
+#if CISTANAS_PG_BROWSER_QA
+                        if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
+                        {
+                            Assert.True(includeRetainedDeltaHistory);
+                            string historyPath = Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory);
+                            Assert.True(Directory.Exists(historyPath));
+                            var historyObjects = new LocalStorageProvider(historyPath);
+                            var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects,
+                                actualCuts, budget, liveRead.Token);
+                            Assert.True(history.Report.Objects >= 1);
+                            Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
+                            var historyReceipt = JsonSerializer.Deserialize<V8RetainedDeltaHistorySupplement.Report>(
+                                await File.ReadAllTextAsync(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ReceiptFile), liveRead.Token));
+                            Assert.Equal(history.Report, historyReceipt);
+                            Console.WriteLine($"V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS={history.Report.Objects} BYTES={history.Report.CiphertextBytes} SHA={history.Report.Sha256}");
+                            Guid denseVolume = Assert.IsType<Guid>(protocol.DenseLinuxVolume);
+                            var denseProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
+                                .ReadVerifiedCreationAsync(deployment, denseVolume, pin, liveRead.Token));
+                            using var denseKey = V8OwnerPasswordBootstrap.Open(denseProof.Proof.Scope, denseProof.PasswordWrap, stockVolumePassword);
+                            byte[] denseGroup = denseKey.Borrow().ToArray();
+                            try
+                            {
+                                var denseSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
+                                    .ListAsync(deployment, denseVolume, 1, owner, null, liveRead.Token));
+                                var denseNames = V8NamespaceProjection.Open(denseSnapshot, deployment, denseVolume, 1, pin, enrollment.Card, denseGroup);
+                                var denseEntry = Assert.Single(denseNames.Entries);
+                                Assert.Equal(V8StockPgNativeGuiQualification.DenseLinuxFileName, denseEntry.RelativePath);
+                                var denseScope = Assert.IsType<V8PinnedReadScope>(denseEntry.FileScope);
+                                Assert.Equal(3, denseScope.ContentGeneration);
+                                var retainedDraft = await independent.Set<V8InitialOverlayDraftRecord>().AsNoTracking()
+                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
+                                Assert.True(retainedDraft.Completed);
+                                Assert.Equal(V8StockPgNativeGuiQualification.DenseCandidateLimit, retainedDraft.MaxCandidates);
+                                Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, retainedDraft.FrozenPlaintextLength);
+                                int candidates = await independent.Set<V8InitialOverlayCandidateRecord>().AsNoTracking()
+                                    .CountAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
+                                Assert.InRange(candidates, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 4,
+                                    V8StockPgNativeGuiQualification.DenseCandidateLimit);
+                                Console.WriteLine($"V8_DENSE_RESTORED_OVERLAY_CANDIDATES={candidates} LIMIT={V8StockPgNativeGuiQualification.DenseCandidateLimit}");
+                                var denseDelta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
+                                    .DescribeNamedOwnForAccountAsync(independent, denseScope, owner, liveRead.Token));
+                                Assert.Single(denseDelta.Intent.Chunks.Where(c => c.Changed));
+                                var canonical = await independent.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
+                                Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
+                                var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(
+                                    independent, denseScope.File, initial!, pin, enrollment.Card, liveRead.Token));
+                                await VerifySequential(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, 1);
+                                // DescribeNamedOwnForAccountAsync above validates the complete historical baseline
+                                // receipt with the signed G2 metadata and exact immutable ordinals.
+                                var anchor = await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId && r.Committed, liveRead.Token);
+                                var prior = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId && r.SaveId == anchor.BaselineSaveId, liveRead.Token);
+                                Assert.Equal(1, prior.ExpectedGeneration);
+                                var g2 = new V8SequentialReservation(new(denseScope.File, 2), prior.SaveId, prior.ExpectedPlaintextLength, 1048576);
+                                var ordinals = await independent.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                                    .Where(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId && r.SaveId == prior.SaveId)
+                                    .OrderBy(r => r.Ordinal).ToArrayAsync(liveRead.Token);
+                                await VerifySequential(g2, anchor.BaselineEncryptedMetadata, denseDelta.Intent.Dek,
+                                    ordinals.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), 2);
+                                string overwritten = V8SequentialStagingService.ObjectKey(g2, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 1);
+                                Assert.Contains(overwritten, history.Keys);
+                                Assert.False(await actualV8.ExistsAsync(overwritten, liveRead.Token));
+                                Assert.True(await historyObjects.ExistsAsync(overwritten, liveRead.Token));
+                                var latestLayout = V8ReadManifestCommitment.OpenVerifiedLayout(denseScope, denseEntry.VerifiedMetadata!, denseDelta.Intent.Dek, denseGroup,
+                                    denseDelta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                                using var latestReader = V8PinnedFileReader.Open(denseScope, latestLayout, denseGroup, async (request, dst, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(denseDelta.Objects[request.Ordinal].Key, ct));
+                                    body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                }, liveRead.Token);
+                                await VerifyDense(latestReader, 3);
+                                async Task VerifySequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
+                                    IReadOnlyList<V8SequentialObject> objects, int generation)
+                                {
+                                    var layout = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, denseGroup,
+                                        objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                    using var reader = V8PinnedFileReader.Open(reservation.Target, layout, denseGroup, async (request, dst, ct) =>
+                                    {
+                                        string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                                        // G2's overwritten ordinal is deliberately absent from the old
+                                        // current-pair format; the independently verified explicit supplement
+                                        // contains only the missing authenticated historical references.
+                                        IStorageProvider provider = history.Keys.Contains(key) ? historyObjects : actualV8;
+                                        byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+                                        body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                    }, liveRead.Token);
+                                    await VerifyDense(reader, generation);
+                                }
+                                async Task VerifyDense(V8PinnedFileReader reader, int generation)
+                                {
+                                    Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, reader.Length);
+                                    byte[] expected = new byte[1048576], read = new byte[1048576];
+                                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                    for (int ordinal = 0; ordinal < V8StockPgNativeGuiQualification.DenseLength / read.Length; ordinal++)
+                                    {
+                                        V8StockPgNativeGuiQualification.FillDensePage(expected, ordinal, generation);
+                                        int offset = 0;
+                                        while (offset < read.Length)
+                                        {
+                                            int n = await reader.ReadAsync((long)ordinal * read.Length + offset, read.AsMemory(offset), liveRead.Token);
+                                            Assert.InRange(n, 1, read.Length - offset); offset += n;
+                                        }
+                                        Assert.True(expected.AsSpan().SequenceEqual(read));
+                                        sha.AppendData(read);
+                                    }
+                                    string digest = Convert.ToHexString(sha.GetHashAndReset());
+                                    Assert.Equal(V8StockPgNativeGuiQualification.DenseSha(generation), digest);
+                                    Console.WriteLine($"V8_DENSE_INDEPENDENT_RESTORED_G{generation} SHA={digest} BYTES={reader.Length}");
+                                }
+                            }
+                            finally { CryptographicOperations.ZeroMemory(denseGroup); }
                         }
 #endif
                         if (nativeConnection is not null)

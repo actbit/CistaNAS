@@ -268,7 +268,10 @@ internal static class V8MixedStockBrowserQualification
             await Fill("#v8-owner-upload-signing-password", signing);
             int beforeOversized = Volatile.Read(ref signedWrites);
             await page.Locator("#v8-owner-upload-root").ClickAsync();
-            await page.GetByText("選択したファイルは 33,554,433 バイトですが、新規1ファイルの上限は 33,554,432 バイトです（予約枠 残り 8/8 件）。保存予約は開始していません。",
+            long maxLength = V8MixedStockProtocolQualification.PracticalMaxLength;
+            string expectedCapacity = FormattableString.Invariant(
+                $"選択したファイルは {maxLength + 1:N0} バイトですが、新規1ファイルの上限は {maxLength:N0} バイトです（予約枠 残り {V8MixedStockProtocolQualification.PracticalRoots}/{V8MixedStockProtocolQualification.PracticalRoots} 件）。保存予約は開始していません。");
+            await page.GetByText(expectedCapacity,
                 new() { Exact = true }).WaitForAsync(new() { Timeout = timeout });
             await Assertions.Expect(page.Locator("#v8-owner-upload-prepared")).ToHaveCountAsync(0);
             Assert.Equal(beforeOversized, Volatile.Read(ref signedWrites));

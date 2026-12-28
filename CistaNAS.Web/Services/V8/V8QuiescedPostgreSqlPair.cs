@@ -38,7 +38,7 @@ internal static class V8QuiescedPostgreSqlPair
         Stream officialCustomDump, IStorageProvider quiescedSource, string newPairDirectory,
         Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null,
-        V8MixedPairSource? mixed = null)
+        V8MixedPairSource? mixed = null, bool includeRetainedDeltaHistory = false)
     {
         ArgumentNullException.ThrowIfNull(officialCustomDump);
         ArgumentNullException.ThrowIfNull(quiescedSource);
@@ -114,6 +114,15 @@ internal static class V8QuiescedPostgreSqlPair
                     enableImmutableCreate: true);
                 verified = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(
                     db, quiescedSource, objects, cuts, ct, budget);
+                if (includeRetainedDeltaHistory)
+                {
+                    var history = new LocalStorageProvider(Path.Combine(stage, V8RetainedDeltaHistorySupplement.ObjectsDirectory),
+                        enableImmutableCreate: true);
+                    var historyReport = await V8RetainedDeltaHistorySupplement.CopyAsync(db, quiescedSource, objects,
+                        history, cuts, verified, budget ?? V8PairVerificationBudget.Default, ct);
+                    await File.WriteAllTextAsync(Path.Combine(stage, V8RetainedDeltaHistorySupplement.ReceiptFile),
+                        JsonSerializer.Serialize(historyReport), ct);
+                }
                 if (mixed is not null)
                 {
                     await V8PostgreSqlWriterAdmission.RequireIndependentDatabaseAsync(mixed.StoppedDatabase, db, ct);

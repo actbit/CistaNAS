@@ -139,6 +139,9 @@ public sealed class V8NormalLocalWriteServingOptions
     // They do not grant storage reclamation or change the per-client RAM budget.
     public int MaxRetainedInitialRoots { get; set; } = 4;
     public long MaxInitialFileBytes { get; set; } = 16L * 1024 * 1024;
+    // Independent retained encrypted spill-page count for unknown-length G1.
+    // This does not raise the mount's dirty plaintext RAM budget.
+    public int MaxInitialOverlayCandidates { get; set; } = 16;
     // Strict signed normal writer only; lower historical compatibility defaults stay unchanged.
     public int MaxRetainedDifferentialSaves { get; set; } = 32;
     public int MaxDifferentialChangedChunks { get; set; } = 16;

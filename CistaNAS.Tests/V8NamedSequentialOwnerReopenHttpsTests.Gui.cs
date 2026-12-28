@@ -52,26 +52,51 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] volumePassword = Convert.FromBase64String(Required("VOLUME_PASSWORD"));
         byte[] communicationPassword = Convert.FromBase64String(Required("COMMUNICATION_PASSWORD"));
         bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
-        int size = (mixed ? 17 : 1) * 1048576 + 37;
+        bool dense = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_DENSE") == "1";
+        Assert.False(dense && !mixed);
+        bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
+        int size = dense ? (gib ? 1024 : 96) * 1048576 : (mixed ? 17 : 1) * 1048576 + 37;
         byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
-        byte[] oracle = new byte[size];
-        patch.CopyTo(oracle, 0);
-        patch.CopyTo(oracle, size - patch.Length);
+        byte[] initialSha;
+        if (dense) initialSha = DenseGuiSha(size, 1);
+        else
+        {
+            byte[] oracle = new byte[size];
+            patch.CopyTo(oracle, 0);
+            patch.CopyTo(oracle, size - patch.Length);
+            initialSha = SHA256.HashData(oracle);
+        }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(gib ? 40 : dense ? 10 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
-                new V8SlotSignerPin(user, Required("FINGERPRINT")), mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
+                new V8SlotSignerPin(user, Required("FINGERPRINT")), dense ? "pg-mixed-linux-dense.bin" : mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                SHA256.HashData(oracle), size, stop.Token), createNew: true, mixed: mixed);
+                initialSha, size, stop.Token), createNew: true, mixed: mixed, dense: dense);
         }
         finally
         {
             CryptographicOperations.ZeroMemory(volumePassword);
             CryptographicOperations.ZeroMemory(communicationPassword);
         }
+    }
+
+    private static byte[] DenseGuiSha(int size, int generation)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] page = new byte[1048576];
+        for (int offset = 0; offset < size; offset += page.Length)
+        {
+            int bytes = Math.Min(page.Length, size - offset);
+            for (int i = 0; i < bytes; i++)
+                page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
+            if (generation >= 2 && offset == 0) page[12345] = 0x55;
+            if (generation >= 3 && offset == size - page.Length) page[7] = 0x77;
+            hash.AppendData(page, 0, bytes);
+        }
+        return hash.GetHashAndReset();
     }
 
     private sealed record GuiMountFixture(Uri Origin, string UserName, string LoginPassword,
@@ -85,7 +110,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             fixture.VolumePassword, fixture.CommunicationPassword, fixture.Patch, fixture.Offset,
             fixture.ExpectedSha, fixture.Size, fixture.Stop), createNew: false);
 
-    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false)
+    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false, bool dense = false)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
@@ -149,15 +174,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     using var file = File.OpenHandle(local, createNew ? FileMode.CreateNew : FileMode.Open,
                         FileAccess.ReadWrite, FileShare.ReadWrite);
-                    RandomAccess.Write(file, fixture.Patch, fixture.Offset);
-                    if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
+                    if (dense)
+                    {
+                        byte[] page = new byte[1048576];
+                        // A genuine mounted file, each full page generated independently; no full-file RAM buffer.
+                        for (int offset = 0; offset < fixture.Size; offset += page.Length)
+                        {
+                            fixture.Stop.ThrowIfCancellationRequested();
+                            for (int i = 0; i < page.Length; i++)
+                                page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
+                            RandomAccess.Write(file, page, offset);
+                        }
+                        Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={fixture.Size / page.Length} PAGE_BYTES=1048576");
+                    }
+                    else
+                    {
+                        RandomAccess.Write(file, fixture.Patch, fixture.Offset);
+                        if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
+                    }
                     RandomAccess.FlushToDisk(file);
                 }
                 else if (mixed)
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
                     RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
-                        iteration == 1 ? 12345 : 16 * 1048576 + 7);
+                        iteration == 1 ? 12345 : (dense ? fixture.Size / 1048576 - 1 : 16) * 1048576 + 7);
                     RandomAccess.FlushToDisk(file);
                 }
                 await using (var file = File.OpenRead(local))
@@ -165,7 +206,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(fixture.Size, file.Length);
                     byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
                     byte[] expected = fixture.ExpectedSha;
-                    if (mixed)
+                    if (dense) expected = DenseGuiSha(fixture.Size, iteration + 1);
+                    else if (mixed)
                     {
                         byte[] oracle = new byte[fixture.Size];
                         fixture.Patch.CopyTo(oracle, 0);
@@ -175,7 +217,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         expected = SHA256.HashData(oracle);
                     }
                     Assert.Equal(expected, sha);
-                    string marker = mixed ? $"V8_MIXED_LINUX_NATIVE_G{iteration + 1}_SHA"
+                    string marker = dense ? $"V8_DENSE_LINUX_NATIVE_G{iteration + 1}_SHA" : mixed ? $"V8_MIXED_LINUX_NATIVE_G{iteration + 1}_SHA"
                         : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
@@ -211,7 +253,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH");
                 }
                 while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
-                Console.WriteLine($"{(mixed ? "V8_MIXED_LINUX_NATIVE_DETACHED" : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED" : "V8_NORMAL_GUI_NATIVE_G4_DETACHED")} {iteration}");
+                Console.WriteLine($"{(dense ? "V8_DENSE_LINUX_NATIVE_DETACHED" : mixed ? "V8_MIXED_LINUX_NATIVE_DETACHED" : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED" : "V8_NORMAL_GUI_NATIVE_G4_DETACHED")} {iteration}");
             }
             if (mixed) Console.WriteLine("V8_MIXED_LINUX_FUSE_G1_G2_G3");
         }

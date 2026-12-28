@@ -45,6 +45,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? AndroidVolume { get; private set; }
     internal Guid? WindowsVolume { get; private set; }
     internal Guid? LinuxVolume { get; private set; }
+    internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -52,7 +53,16 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal const int PracticalRoots = 8;
-    internal const long PracticalMaxLength = 32L * 1024 * 1024;
+    internal static long PracticalMaxLength
+    {
+        get
+        {
+#if CISTANAS_PG_BROWSER_QA
+            if (V8StockPgNativeGuiQualification.DenseLinuxRequested) return V8StockPgNativeGuiQualification.DenseLength;
+#endif
+            return 32L * 1024 * 1024;
+        }
+    }
     private const int LargeLength = 17 * 1024 * 1024 + 37;
     private const string LargeName = "mixed-ordinary-large.bin";
     private string? practicalSha;
@@ -262,6 +272,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 ?? throw new InvalidOperationException("Missing isolated Linux GUI fixture project.");
             await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
                 _deployment, linuxVolume, pin, _login, phrase, volumePassword, ct, mixedLinux: true);
+            if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
+            {
+                Assert.False(BoundaryQualificationRequested);
+                Guid denseVolume = Guid.NewGuid();
+                var denseDraft = secondV8.PrepareSignedOwnerVolume(secondSession, denseVolume, volumePassword, phrase);
+                Assert.Equal(V8OwnerVolumeCreation.Created, await secondV8.CreateSignedOwnerVolumeAsync(secondSession, denseDraft, ct));
+                var denseCreated = await secondV8.ConfirmCreatedSignedOwnerVolumeAsync(secondSession, denseDraft, ct);
+                Assert.Equal(denseVolume, denseCreated.Scope.VolumeId);
+                DenseLinuxVolume = denseVolume;
+                await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
+                    _deployment, denseVolume, pin, _login, phrase, volumePassword, ct, mixedLinux: true, dense: true);
+            }
         }
 #endif
 #if CISTANAS_PG_NATIVE_QA
@@ -1249,7 +1271,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -1307,14 +1329,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 env.Remove(mode + "MaxRetainedInitialRoots");
                 env.Remove(mode + "MaxInitialFileBytes");
+                env.Remove(mode + "MaxInitialOverlayCandidates");
             }
             else
             {
                 env[mode + "MaxRetainedInitialRoots"] = PracticalRoots.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 env[mode + "MaxInitialFileBytes"] = PracticalMaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+#if CISTANAS_PG_BROWSER_QA
+                if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
+                    env[mode + "MaxInitialOverlayCandidates"] = V8StockPgNativeGuiQualification.DenseCandidateLimit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+#endif
             }
             env[mode + "VerificationMaxCiphertextBytes"] = "68719476736";
             env[mode + "VerificationTimeoutSeconds"] = "120";
+#if CISTANAS_PG_BROWSER_QA
+            if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
+            {
+                // The strict profile must cover its maximum future eight signed volumes,
+                // not only the single GiB file in this disposable qualification.
+                env[mode + "VerificationMaxCiphertextBytes"] = "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = "1800";
+            }
+#endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;
             env[mode + "MixedLegacy__V8PathPrefix"] = _prefix;
             env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";
