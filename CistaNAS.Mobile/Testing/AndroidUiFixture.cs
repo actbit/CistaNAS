@@ -115,14 +115,20 @@ internal sealed class AndroidUiFixture
             if (!SameOrigin(request.RequestUri) || peer is null ||
                 (errors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0 ||
                 !CryptographicOperations.FixedTimeEquals(peer.RawData, _certificate))
+            {
+                if (IsMixedPg) Log($"ANDROID_OWNER_MIXED_TLS_REJECT SAME_ORIGIN={SameOrigin(request.RequestUri)} PEER={peer is not null} ERRORS={errors}");
                 return false;
+            }
             using var trust = X509CertificateLoader.LoadCertificate(_trustCertificate);
             using var chain = new X509Chain();
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trust);
             chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            return chain.Build(peer);
+            bool built = chain.Build(peer);
+            if (IsMixedPg && !built)
+                Log("ANDROID_OWNER_MIXED_TLS_CHAIN_REJECT FLAGS=" + string.Join(",", chain.ChainStatus.Select(status => status.Status)));
+            return built;
         };
         return new LoopbackOnlyHandler(this, handler);
     }
@@ -130,11 +136,31 @@ internal sealed class AndroidUiFixture
     private sealed class LoopbackOnlyHandler(AndroidUiFixture fixture, HttpMessageHandler transport)
         : DelegatingHandler(transport)
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (!fixture.SameOrigin(request.RequestUri))
                 throw new InvalidOperationException("Fixture transport refuses other origins.");
-            return base.SendAsync(request, ct);
+            if (!fixture.IsMixedPg) return await base.SendAsync(request, ct).ConfigureAwait(false);
+            // Fixed route categories and status/type only. Never log a URL,
+            // body, credential, pin, token, header, filename or exception message.
+            string path = request.RequestUri!.AbsolutePath;
+            string route = path == "/api/v1/auth/login" ? "LOGIN"
+                : path == "/api/v1/volumes" ? "LEGACY_LIST"
+                : path == "/api/v8/signing-identity" ? "SIGNING"
+                : path.StartsWith("/api/v8/", StringComparison.Ordinal) ? "V8_OTHER" : "OTHER";
+            try
+            {
+                var response = await base.SendAsync(request, ct).ConfigureAwait(false);
+                if (route is "LOGIN" or "LEGACY_LIST" or "SIGNING"
+                    || request.Method == HttpMethod.Head || !response.IsSuccessStatusCode)
+                    Log($"ANDROID_OWNER_MIXED_HTTP ROUTE={route} METHOD={request.Method} STATUS={(int)response.StatusCode}");
+                return response;
+            }
+            catch (Exception ex)
+            {
+                Log($"ANDROID_OWNER_MIXED_HTTP_FAIL ROUTE={route} METHOD={request.Method} TYPE={ex.GetType().Name}");
+                throw;
+            }
         }
     }
 
@@ -268,7 +294,18 @@ internal sealed class AndroidUiFixture
             await FillAsync(root, "ユーザー名", _config.Username, ct);
             await FillAsync(root, "パスワード", _config.LoginPassword, ct);
             await ClickAsync(root, "ログイン", ct);
+            if (IsMixedPg)
+            {
+                await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
+                Log("ANDROID_OWNER_MIXED_LOGIN_NAVIGATED");
+                stage = "mixed-capability";
+            }
             await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
+            if (IsMixedPg)
+            {
+                Log("ANDROID_OWNER_MIXED_CAPABILITY_READY");
+                stage = "mixed-home";
+            }
             await VerifyOwnerHomeAsync();
             if (!IsMixedPg) Log("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME");
             Log("ANDROID_OWNER_LOGIN_TO_VOLUMES");
@@ -385,8 +422,13 @@ internal sealed class AndroidUiFixture
                 await FillAsync(root, "ユーザー名", _config.Username, ct);
                 await FillAsync(root, "パスワード", _config.LoginPassword, ct);
                 await ClickAsync(root, "ログイン", ct);
+                if (IsMixedPg)
+                {
+                    await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
+                    stage = "mixed-relogin-capability";
+                }
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
-                if (IsMixedPg) await VerifyOwnerHomeAsync();
+                if (IsMixedPg) { stage = "mixed-relogin-home"; await VerifyOwnerHomeAsync(); }
                 await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
                 await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel
                     { Available: true, IsBusy: false, UsesSignedCreation: true, IsControlReadOnly: false, IsReadOnly: false }, ct);
@@ -416,6 +458,27 @@ internal sealed class AndroidUiFixture
         }
         catch (Exception ex)
         {
+            if (IsMixedPg)
+            {
+                // Diagnose auth/capability/layout independently on this synthetic
+                // screen. Do not emit error messages, actual labels or data.
+                try
+                {
+                    var current = services.Navigation.Current;
+                    if (current is VolumesViewModel home)
+                    {
+                        var list = root.GetVisualDescendants().OfType<ListBox>().FirstOrDefault(x => x.Name == "VolumesList");
+                        bool oldText = root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed");
+                        bool create = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."));
+                        bool legacy = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）"));
+                        Log($"ANDROID_OWNER_MIXED_DIAGNOSTICS NAV=VOLUMES BUSY={home.IsBusy} ERROR={home.Error is not null} PROFILE={home.V8CreationProfileResolved} DEFAULT={home.IsV8DefaultCreation} OWNER={home.HasV8OwnerVolumes} TOTAL={home.Volumes.Count} LEGACY_MODEL={home.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")} LIST_VISIBLE={list?.IsEffectivelyVisible == true} LIST_WIDTH={list?.Bounds.Width ?? 0:F0} LIST_HEIGHT={list?.Bounds.Height ?? 0:F0} LEGACY_TEXT={oldText} CREATE={create} LEGACY_BUTTON={legacy}");
+                    }
+                    else if (current is BusyViewModelBase busy)
+                        Log($"ANDROID_OWNER_MIXED_DIAGNOSTICS NAV={current.GetType().Name} BUSY={busy.IsBusy} ERROR={busy.Error is not null}");
+                    else Log("ANDROID_OWNER_MIXED_DIAGNOSTICS NAV=" + (current?.GetType().Name ?? "none"));
+                }
+                catch (Exception diagnostic) { Log("ANDROID_OWNER_MIXED_DIAGNOSTICS_FAILED TYPE=" + diagnostic.GetType().Name); }
+            }
             Android.Util.Log.Error(Tag, $"ANDROID_OWNER_PATH_FAIL STAGE={stage} TYPE={ex.GetType().Name}");
             services.ClearSession();
         }
