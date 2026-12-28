@@ -203,6 +203,47 @@ public sealed class V8PinnedFileReader : IDisposable
         }
     }
 
+    // Save-side comparison only. Authenticate one exact predecessor chunk,
+    // compare it while owned, and wipe it without widening public read windows
+    // or returning a cached/plaintext buffer to the uploader.
+    internal async ValueTask<bool> MatchesVerifiedChunkAsync(int ordinal, ReadOnlyMemory<byte> candidate,
+        CancellationToken ct)
+    {
+        if (ordinal < 0 || ordinal >= _revisions.Length || _chunkSize > ChunkCacheMaxBytes)
+            throw new ArgumentOutOfRangeException(nameof(ordinal));
+        int expected = (int)Math.Max(0L, Math.Min(_chunkSize, Length - (long)ordinal * _chunkSize));
+        if (candidate.Length != expected)
+            throw new ArgumentException("Comparison needs the exact predecessor chunk length.", nameof(candidate));
+        lock (_sync) ObjectDisposedException.ThrowIf(_disposed, this);
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(_stopped, ct);
+        var token = operation.Token;
+        await _singleRead.WaitAsync(token).ConfigureAwait(false);
+        byte[]? scratch = null;
+        try
+        {
+            lock (_sync)
+            {
+                CheckActive(token);
+                _staging = scratch = new byte[expected];
+            }
+            await CopyVerifiedChunkAsync(ordinal, expected, 0, scratch, token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                CheckActive(token);
+                return CryptographicOperations.FixedTimeEquals(scratch, candidate.Span);
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (scratch is not null) CryptographicOperations.ZeroMemory(scratch);
+                _staging = null;
+            }
+            _singleRead.Release();
+        }
+    }
+
     private async Task CopyVerifiedChunkAsync(int ordinal, int plaintextLength, int offset, Memory<byte> target,
         CancellationToken ct)
     {
@@ -222,7 +263,7 @@ public sealed class V8PinnedFileReader : IDisposable
             }
         }
         int bodyLength = plaintextLength + E2eeCrypto.ChunkOverhead + (ordinal == 0 ? E2eeCrypto.SaltSize : 0);
-        int cost = (bodyLength * 5 + MaxReadBytes + BudgetUnitBytes - 1) / BudgetUnitBytes;
+        int cost = (bodyLength * 5 + Math.Max(MaxReadBytes, target.Length) + BudgetUnitBytes - 1) / BudgetUnitBytes;
         using var reservation = await Budget.ReserveAsync(cost, ct).ConfigureAwait(false);
         var request = new V8PinnedChunkRequest(Scope, ordinal, _revisions[ordinal], bodyLength);
         byte[] downloaded = new byte[bodyLength];

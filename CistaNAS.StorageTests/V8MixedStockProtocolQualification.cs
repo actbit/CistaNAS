@@ -38,6 +38,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? BrowserVolume { get; private set; }
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
+    internal const int PracticalRoots = 8;
+    internal const long PracticalMaxLength = 32L * 1024 * 1024;
+    private const int LargeLength = 17 * 1024 * 1024 + 37;
+    private const string LargeName = "mixed-ordinary-large.bin";
+    private string? practicalSha;
 
     internal V8MixedStockProtocolQualification(string program, string root, AppDbContext db,
         Guid deployment, string prefix, string legacyBucket, string v8Bucket, string owner, string login)
@@ -124,7 +129,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         try { Assert.Equal(_legacyMaster, oldKey); }
         finally { CryptographicOperations.ZeroMemory(oldKey); }
         await VerifyLegacyAsync(api, _firstId!, "old-before-v8.bin", _first, ct);
-        using var v8 = new CistaNasV8SigningIdentityClient(origin, token, trust());
+        using var observed = new MixedWriterObserver(trust());
+        using var v8 = new CistaNasV8SigningIdentityClient(origin, token, observed);
         var identity = Assert.IsType<V8OwnSigningIdentity>(await v8.GetOwnAsync(ct));
         Assert.True(v8.IsVerifiedMixedV8WriterSession && !v8.IsExclusiveV8VolumeHome
             && v8.CanCreateSignedOwnerVolume && v8.RequiresSignedOwnerVolumeProof);
@@ -160,6 +166,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.InRange(count, 1, read.Length - offset); offset += count;
             }
             Assert.Equal(NewV8Bytes, read);
+            await VerifyPracticalCapacityAsync(v8, session, created, enrollment, key, phrase, observed, ct);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
         // Both protocols remain readable after issuing a separate ordinary login.
@@ -183,6 +190,237 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
 #endif
     });
+
+    // An explicitly admitted mixed production profile, not a change to
+    // legacy or strict writer defaults. Exercise more roots than the old
+    // default and a forward-only G3 replacement whose file has more ordinals
+    // than the changed-chunk budget.
+    private async Task VerifyPracticalCapacityAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession session, V8OwnOwnerVolume volume, V8IdentityEnrollment enrollment,
+        byte[] key, byte[] phrase, MixedWriterObserver observed, CancellationToken ct)
+    {
+        var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(
+            await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+        Assert.Equal(PracticalRoots, capacity.InitialRootLimit);
+        Assert.Equal(PracticalRoots - 1, capacity.AvailableInitialRoots);
+        Assert.Equal(PracticalMaxLength, capacity.MaxNewPlainLength);
+        byte[] basis = Argon2idKdf.Derive(phrase, enrollment.Salt, timeCost: 4,
+            memoryKiB: 65536, parallelism: 4, length: 32);
+        try
+        {
+            using (var tooLarge = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                enrollment.Salt, 1, _deployment, session.Pin))
+            {
+                int before = observed.Writes;
+                await Assert.ThrowsAsync<InvalidDataException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                    session, volume, enrollment.Card, "oversized.bin", PracticalMaxLength + 1, null, null, 0,
+                    key, tooLarge, ct, ct));
+                Assert.Equal(before, observed.Writes);
+            }
+            V8PinnedReadScope? last = null;
+            for (int generation = 1; generation <= 3; generation++)
+            {
+                using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                    enrollment.Salt, 1, _deployment, session.Pin);
+                using var draft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
+                    enrollment.Card, LargeName, LargeLength, last is null ? null : LargeName, last, 0,
+                    key, signer, ct, ct);
+                using var body = new PatternSource(LargeLength, 73, generation);
+                int stages = observed.Stages;
+                last = await draft.SaveAsync(body, ct);
+                Assert.Equal(generation, last.ContentGeneration);
+                Assert.Equal(LargeLength, body.BytesRead);
+                Assert.InRange(body.MaxRead, 1, 1024 * 1024);
+                if (generation == 3)
+                    Assert.Equal(1, observed.Stages - stages);
+                var current = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                    session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));
+                var exact = Assert.Single(current.Entries, x => x.RelativePath == LargeName);
+                Assert.Equal(last, exact.FileScope);
+                using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, last,
+                    exact.VerifiedMetadata!, key, ct, ct);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                await VerifyPatternAsync(reader, LargeLength, 73, generation, hash, ct);
+                Console.WriteLine($"V8_MIXED_LARGE_FORWARD G{generation} BYTES={LargeLength} MAX_READ={body.MaxRead} SHA={Convert.ToHexString(hash.GetHashAndReset())}");
+            }
+            // Five changed full pages exceed the four MiB retained comparison
+            // budget. The rejected forward source must not reserve/stage any
+            // write and its previous generation stays visible.
+            int writes = observed.Writes;
+            using (var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                enrollment.Salt, 1, _deployment, session.Pin))
+            using (var draft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
+                enrollment.Card, LargeName, LargeLength, LargeName, last, 0, key, signer, ct, ct))
+            using (var body = new PatternSource(LargeLength, 73, 4))
+                await Assert.ThrowsAsync<V8SparseForwardChangeBudgetException>(() => draft.SaveAsync(body, ct));
+            Assert.Equal(writes, observed.Writes);
+            for (int n = 0; n < PracticalRoots - 2; n++)
+            {
+                var (name, length, seed, generation) = SmallFile(n);
+                using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                    enrollment.Salt, 1, _deployment, session.Pin);
+                using var draft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
+                    enrollment.Card, name, length, null, null, 0, key, signer, ct, ct);
+                using var body = new PatternSource(length, seed, generation);
+                Assert.Equal(1, (await draft.SaveAsync(body, ct)).ContentGeneration);
+                Assert.Equal(length, body.BytesRead);
+            }
+            var full = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+            Assert.Equal(0, full.AvailableInitialRoots);
+            writes = observed.Writes;
+            using (var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                enrollment.Salt, 1, _deployment, session.Pin))
+                await Assert.ThrowsAsync<InvalidDataException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                    session, volume, enrollment.Card, "extra-root.bin", 1, null, null, 0, key, signer, ct, ct));
+            Assert.Equal(writes, observed.Writes);
+            var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));
+            Assert.Equal(PracticalRoots, listing.Entries.Count);
+            using var aggregate = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (var (name, length, seed, generation) in PracticalFiles())
+            {
+                var exact = Assert.Single(listing.Entries, x => x.RelativePath == name);
+                Assert.Equal(generation, exact.FileScope!.ContentGeneration);
+                using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, exact.FileScope,
+                    exact.VerifiedMetadata!, key, ct, ct);
+                await VerifyPatternAsync(reader, length, seed, generation, aggregate, ct);
+            }
+            practicalSha = Convert.ToHexString(aggregate.GetHashAndReset());
+            Console.WriteLine($"V8_MIXED_PRACTICAL_ROOTS COUNT={PracticalRoots} SPARSE_G3_ONE_STAGE OVERFLOW_NO_WRITE FULL_SHA={practicalSha}");
+        }
+        finally { CryptographicOperations.ZeroMemory(basis); }
+    }
+
+    internal async Task VerifyRetainedPracticalAsync(AppDbContext restored, IStorageProvider objects,
+        V8VerifiedNamespace projection, string owner, byte[] groupKey, CancellationToken ct)
+    {
+        Assert.Equal(PracticalRoots, projection.Entries.Count);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var (name, length, seed, generation) in PracticalFiles())
+        {
+            var entry = Assert.Single(projection.Entries, x => x.RelativePath == name);
+            var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+            Assert.Equal(generation, scope.ContentGeneration);
+            if (generation == 3)
+            {
+                var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
+                    .DescribeNamedOwnForAccountAsync(restored, scope, owner, ct));
+                Assert.Single(delta.Intent.Chunks.Where(c => c.Changed));
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!,
+                    delta.Intent.Dek, groupKey, delta.Objects.Select(c =>
+                        new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, layout, groupKey, async (request, target, token) =>
+                {
+                    byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(delta.Objects[request.Ordinal].Key, token));
+                    bytes.AsSpan().CopyTo(target.Span); return new(request, bytes.Length);
+                }, ct);
+                await VerifyPatternAsync(reader, length, seed, generation, hash, ct);
+            }
+            else
+            {
+                var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored)
+                    .DescribeNamedOwnForAccountAsync(scope, owner, ct));
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!,
+                    descriptor.Dek, groupKey, descriptor.Objects.Select(c =>
+                        new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, layout, groupKey, async (request, target, token) =>
+                {
+                    byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(
+                        V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), token));
+                    bytes.AsSpan().CopyTo(target.Span); return new(request, bytes.Length);
+                }, ct);
+                await VerifyPatternAsync(reader, length, seed, generation, hash, ct);
+            }
+        }
+        string restoredSha = Convert.ToHexString(hash.GetHashAndReset());
+        Assert.Equal(practicalSha, restoredSha);
+        Console.WriteLine($"V8_MIXED_PRACTICAL_RETAINED COUNT={PracticalRoots} SPARSE_G3_ONE_CHANGED FULL_SHA={restoredSha}");
+    }
+
+    private static (string Name, int Length, int Seed, int Generation) SmallFile(int n)
+        => ($"mixed-practical-{n:D2}.bin", 4096 + n, 103 + n, 1);
+
+    private static IEnumerable<(string Name, int Length, int Seed, int Generation)> PracticalFiles()
+    {
+        yield return (LargeName, LargeLength, 73, 3);
+        for (int n = 0; n < PracticalRoots - 2; n++) yield return SmallFile(n);
+    }
+
+    private static async Task VerifyPatternAsync(V8PinnedFileReader reader, int length, int seed,
+        int generation, IncrementalHash hash, CancellationToken ct)
+    {
+        Assert.Equal(length, reader.Length);
+        for (int offset = 0, ordinal = 0; offset < length; ordinal++)
+        {
+            int size = Math.Min(1024 * 1024, length - offset);
+            byte[] expected = new byte[size];
+            try
+            {
+                PatternSource.Fill(expected, offset, seed, generation);
+                // The actual authenticated ciphertext must decrypt to every
+                // expected byte; the verified equality makes this full hash
+                // identical to hashing the returned plaintext itself.
+                Assert.True(await reader.MatchesVerifiedChunkAsync(ordinal, expected, ct));
+                hash.AppendData(expected);
+            }
+            finally { CryptographicOperations.ZeroMemory(expected); }
+            offset += size;
+        }
+    }
+
+    private sealed class PatternSource(int length, int seed, int generation) : Stream
+    {
+        private int offset;
+        internal int BytesRead => offset;
+        internal int MaxRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        internal static void Fill(Span<byte> bytes, int start, int seed, int generation)
+        {
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                int position = start + i;
+                int value = position * 17 + (position >> 10) + (position >> 20) * 31 + seed;
+                if (generation >= 2 && position == 12345) value ^= 0x55;
+                if (generation >= 3 && position == 16 * 1024 * 1024 + 7) value ^= 0x77;
+                if (generation == 4 && (position >> 20) < 5 && (position & 0xfffff) == 17) value ^= 0xa1;
+                bytes[i] = unchecked((byte)value);
+            }
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            MaxRead = Math.Max(MaxRead, buffer.Length);
+            int count = Math.Min(buffer.Length, length - offset);
+            Fill(buffer.Span[..count], offset, seed, generation);
+            offset += count;
+            return ValueTask.FromResult(count);
+        }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("Forward async provider only.");
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        internal int Writes, Stages;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Post
+                && request.RequestUri!.AbsolutePath.StartsWith("/api/v8/owner/resolved-", StringComparison.Ordinal))
+            {
+                Writes++;
+                if (request.RequestUri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal)) Stages++;
+            }
+            return base.SendAsync(request, ct);
+        }
+    }
 
     private async Task VerifyRecipientAsync(Uri origin, Func<HttpClientHandler> trust, byte[] expected, CancellationToken ct)
     {
@@ -360,6 +598,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             env[mode + "ListenAddress"] = "127.0.0.1";
             env[mode + "ListenPort"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             env[mode + "CertificatePath"] = pfx; env[mode + "CertificatePassword"] = pfxPassword;
+            env[mode + "MaxRetainedInitialRoots"] = PracticalRoots.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            env[mode + "MaxInitialFileBytes"] = PracticalMaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
             env[mode + "VerificationMaxCiphertextBytes"] = "68719476736";
             env[mode + "VerificationTimeoutSeconds"] = "120";
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;

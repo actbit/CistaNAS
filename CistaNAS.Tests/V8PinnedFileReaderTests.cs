@@ -36,6 +36,38 @@ public sealed class V8PinnedFileReaderTests
         });
     }
 
+    [Fact]
+    public async Task SaveComparisonAuthenticatesOneExactChunkWithoutPublicReadOrCacheExpansion()
+    {
+        using var f = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        List<V8PinnedChunkRequest> requests = [];
+        using var reader = f.Open((r, m, _) => { requests.Add(r); return f.Fetch(r, m); }, login.Token);
+        byte[] exact = f.Plain.AsSpan(0, f.ChunkSize).ToArray();
+        Assert.True(await reader.MatchesVerifiedChunkAsync(0, exact, login.Token));
+        Assert.Equal(0, Assert.Single(requests).Ordinal);
+        exact[17] ^= 0x80;
+        Assert.False(await reader.MatchesVerifiedChunkAsync(0, exact, login.Token));
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.MatchesVerifiedChunkAsync(0, exact.AsMemory(1), login.Token).AsTask());
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(V8PinnedFileReader.MaxReadBytes, await reader.ReadAsync(0, exact, login.Token));
+        Assert.Equal(3, requests.Count);
+
+        using var damaged = f.Open((r, target, _) =>
+        {
+            f.Bodies[r.Ordinal].AsMemory().CopyTo(target);
+            target.Span[^1] ^= 1;
+            return ValueTask.FromResult(new V8PinnedChunkReceipt(r, target.Length));
+        }, login.Token);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            damaged.MatchesVerifiedChunkAsync(0, f.Plain.AsMemory(0, f.ChunkSize), login.Token).AsTask());
+        login.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.MatchesVerifiedChunkAsync(0, f.Plain.AsMemory(0, f.ChunkSize), login.Token).AsTask());
+    }
+
     [Theory]
     [InlineData("generation")]
     [InlineData("file")]

@@ -878,11 +878,13 @@ else
             ClosePreview();
             _namespaceStatus = "ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。";
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             if (IsCurrent(stop, version))
             {
-                _error = draft.CanConfirmFinal
+                _error = ex is V8SparseForwardChangeBudgetException
+                    ? "変更量が一時RAM上限（4MiB）またはサーバーの差分上限を超えました。保存予約を開始しておらず、元のファイルは変更されていません。マウント先での範囲編集、または別名保存を選べます。"
+                    : draft.CanConfirmFinal
                     ? "確定結果が不明です。同じ署名済み確定内容を再確認できます。"
                     : "送信を完了できませんでした。確定済みの一覧を確認してから再度準備してください。";
                 if (!draft.CanConfirmFinal) ClearUploadDraft();

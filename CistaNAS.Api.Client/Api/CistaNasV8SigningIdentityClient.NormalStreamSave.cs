@@ -1,8 +1,14 @@
 using System.Net;
 using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Api;
+
+// Only raised during the read-only comparison, before any new save
+// reservation or ciphertext write is requested.
+internal sealed class V8SparseForwardChangeBudgetException()
+    : IOException("The sparse forward replacement exceeds its bounded change budget. The previous file remains unchanged.");
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
@@ -130,6 +136,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     internal sealed class NormalOwnerStreamDraft : IDisposable
     {
+        // Forward-only sparse comparison retains at most four MiB of changed
+        // plaintext, one no-change sentinel and one transient input page.
+        // Reserve the whole working set up front across concurrent saves.
+        private const int SparseRetainedBytes = 4 * 1024 * 1024;
+        private static readonly TransferMemoryBudget SparseCompareBudget = new(48);
         private readonly CistaNasV8SigningIdentityClient client;
         private readonly V8OwnerVolumesSession login;
         private readonly V8OwnOwnerVolume volume;
@@ -223,8 +234,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     int count = V8DeltaSavePreparation.ChunkCount(Length);
                     var capability = await client.ReadPrivateDifferentialWriteCapabilityAsync(login, Target.File.VolumeId, stop,
                         Target.File, resolvedScope: true).ConfigureAwait(false);
-                    if (capability?.Target != Target || Length > capability.MaxPlainLength || count > capability.MaxChangedChunks)
-                        throw new InvalidDataException("The exact replacement exceeds the scoped changed-chunk budget.");
+                    if (capability?.Target != Target || Length > capability.MaxPlainLength)
+                        throw new InvalidDataException("The exact replacement exceeds the scoped length budget.");
+                    if (count > capability.MaxChangedChunks)
+                        return await SaveSparseForwardAsync(source, entry!, capability, key, phrase, scopedSigner, stop).ConfigureAwait(false);
                     int next = 0;
                     return await client.ReplacePrivateDifferentialOwnerFileAsync(login, entry!, Target, Operation, Length,
                         Enumerable.Range(0, count).ToArray(), async (ordinal, required, token) =>
@@ -250,6 +263,101 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(phrase); }
             }
             finally { Volatile.Write(ref active, 0); }
+        }
+
+        // For a source larger than the changed-ordinal cap, scan it once
+        // against the authenticated exact predecessor without opening a write
+        // draft. Keep only a small bounded sparse change set in RAM. If it
+        // cannot fit, fail before reserving or staging any new ciphertext.
+        private async Task<V8PinnedReadScope> SaveSparseForwardAsync(Stream source,
+            V8VerifiedNamespaceEntry entry, V8PrivateDifferentialWriteCapability capability,
+            byte[] key, byte[] phrase, V8CommunicationIdentity.ScopedSigner? scopedSigner, CancellationToken stop)
+        {
+            using var budget = await SparseCompareBudget.ReserveAsync(6, stop).ConfigureAwait(false);
+            var changed = new Dictionary<int, byte[]>();
+            byte[]? unchangedFirst = null;
+            int retained = 0;
+            try
+            {
+                using (var baseline = await client.OpenVerifiedOwnerPinnedFileAsync(login, prior!,
+                    entry.VerifiedMetadata!, key, lifetime, stop).ConfigureAwait(false))
+                {
+                    if (baseline.Scope != prior || baseline.Length > capability.MaxPlainLength)
+                        throw new InvalidDataException("The exact verified replacement predecessor is unavailable.");
+                    int oldCount = V8DeltaSavePreparation.ChunkCount(baseline.Length);
+                    int count = V8DeltaSavePreparation.ChunkCount(Length);
+                    for (int ordinal = 0; ordinal < count; ordinal++)
+                    {
+                        stop.ThrowIfCancellationRequested();
+                        int required = V8DeltaSavePreparation.PlainLength(Length, ordinal);
+                        byte[]? page = new byte[required];
+                        try
+                        {
+                            await source.ReadExactlyAsync(page, stop).ConfigureAwait(false);
+                            bool differs = ordinal >= oldCount
+                                || required != V8DeltaSavePreparation.PlainLength(baseline.Length, ordinal)
+                                || !await baseline.MatchesVerifiedChunkAsync(ordinal, page, stop).ConfigureAwait(false);
+                            if (differs)
+                            {
+                                if (unchangedFirst is not null)
+                                {
+                                    CryptographicOperations.ZeroMemory(unchangedFirst);
+                                    unchangedFirst = null;
+                                }
+                                if (changed.Count >= capability.MaxChangedChunks || retained > SparseRetainedBytes - required)
+                                    throw new V8SparseForwardChangeBudgetException();
+                                changed.Add(ordinal, page);
+                                retained += required;
+                                page = null;
+                            }
+                            else if (ordinal == 0 && baseline.Length == Length)
+                            {
+                                // An explicit identical replacement still records
+                                // one fresh ordinal, matching the existing save
+                                // contract rather than claiming a new generation
+                                // without publishing it.
+                                unchangedFirst = page;
+                                page = null;
+                            }
+                        }
+                        finally { if (page is not null) CryptographicOperations.ZeroMemory(page); }
+                    }
+                    byte[] end = new byte[1];
+                    try
+                    {
+                        if (await source.ReadAsync(end, stop).ConfigureAwait(false) != 0)
+                            throw new InvalidDataException("The provider length changed during the transfer.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(end); }
+                    if (changed.Count == 0 && baseline.Length == Length)
+                    {
+                        changed.Add(0, unchangedFirst ?? throw new InvalidDataException("Missing verified first ordinal."));
+                        unchangedFirst = null;
+                    }
+                }
+                stop.ThrowIfCancellationRequested();
+                return await client.ReplacePrivateDifferentialOwnerFileAsync(login, entry, Target, Operation, Length,
+                    changed.Keys.Order().ToArray(), (ordinal, required, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (!changed.Remove(ordinal, out var page))
+                            throw new InvalidDataException("The frozen sparse replacement ordinal is unavailable.");
+                        if (page.Length != required)
+                        {
+                            CryptographicOperations.ZeroMemory(page);
+                            throw new InvalidDataException("The frozen sparse replacement geometry changed.");
+                        }
+                        // The shared differential publisher owns and wipes the
+                        // returned page exactly once, including on failure.
+                        return ValueTask.FromResult(page);
+                    }, key, phrase, lifetime, stop, fileScoped: true, resolvedScope: true,
+                    captureFinal: intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref differentialFinal, intent); }, signer: scopedSigner).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (unchangedFirst is not null) CryptographicOperations.ZeroMemory(unchangedFirst);
+                foreach (var page in changed.Values) CryptographicOperations.ZeroMemory(page);
+            }
         }
 
         private async Task<HttpResponseMessage> SendSequential(HttpRequestMessage message, CancellationToken ct)
