@@ -241,8 +241,12 @@ internal static class V8PairedSnapshotVerifier
             && !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
                 && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
+        if (pinnedOwner is null && await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(r =>
+            r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId
+            && r.NamedInitialAbandonedInventorySha256 != null, ct))
+            throw new SnapshotRejection("V8 named initial terminal proof requires independent owner verification.");
         if (pinnedOwner is not null && !await V8OfflineSequentialAbandonment.VerifySequentialStateAsync(
-                db, expected, pinnedOwner.UserId, receipts, ct, prospectiveNamedInitial, pinnedOwner))
+                db, expected, pinnedOwner.UserId, receipts, ct, prospectiveNamedInitial, pinnedOwner, storage))
             throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
         // Retain all charged drafts, including exact certified terminal rows.

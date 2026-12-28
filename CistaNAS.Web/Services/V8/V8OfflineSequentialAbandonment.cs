@@ -425,7 +425,8 @@ internal static class V8OfflineSequentialAbandonment
 
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
         string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct,
-        V8OfflineNamedInitialRecoveryInspection.Proposal? prospectiveNamedInitial = null, V8SlotSignerPin? pin = null)
+        V8OfflineNamedInitialRecoveryInspection.Proposal? prospectiveNamedInitial = null, V8SlotSignerPin? pin = null,
+        IStorageProvider? source = null)
     {
         // One stopped admission-only credit tombstone OR the exact bounded
         // named lineage. These allowances cannot be combined.
@@ -443,9 +444,17 @@ internal static class V8OfflineSequentialAbandonment
             // Ephemeral only: the original database row, quota, and ordinary verifier stay unchanged.
             rows.Remove(candidate);
         }
-        int credits = 0;
+        int credits = 0, namedTerminals = 0;
         foreach (var row in rows)
         {
+            if (row.NamedInitialAbandonedInventorySha256 is not null)
+            {
+                if (++namedTerminals > 1 || source is null || pin is null || pin.UserId != owner
+                    || await V8OfflineNamedInitialRecoveryInspection.VerifyTerminalAsync(db, row, expected, pin, ct) is not { } terminal
+                    || !await V8OfflineNamedInitialRecoveryInspection.VerifyAbsentAsync(source, terminal, ct))
+                    return false;
+                continue;
+            }
             if (!ValidAnchor(row, owner, expected, allowExtendedCompleted: true)) return false;
             if (row.AbsenceObservedCatalogRevision is not null || row.AbsenceObservedReferenceSetSha256 is not null)
             {
@@ -469,6 +478,15 @@ internal static class V8OfflineSequentialAbandonment
                 || receipt.ExpectedGeneration != row.ExpectedGeneration
                 || receipt.CompletedGeneration != row.ExpectedGeneration + 1)
                 return false;
+        }
+        // The one named-terminal marker remains in the durable charged row set.
+        // A stopped pair can validate it alongside only exact completed named roots.
+        if (namedTerminals != 0)
+        {
+            if (credits != 0) return false;
+            var completed = rows.Where(r => r.NamedInitialAbandonedInventorySha256 is null).ToArray();
+            return await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(db,
+                new(expected.DeploymentId, expected.VolumeId, Guid.Empty, expected.KeyEpoch), owner, completed, ct);
         }
         // The streamed-root allowance groups complete signed lineages by
         // exact file, rather than conflating different roots' G1/G2 rows.
