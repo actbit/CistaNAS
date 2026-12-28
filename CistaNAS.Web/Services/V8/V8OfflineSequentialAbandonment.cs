@@ -415,7 +415,7 @@ internal static class V8OfflineSequentialAbandonment
     // A list or existence observation alone is not sufficient; attempt the
     // exact read as well. A zero-capacity sink cannot consume a present body.
     // Provider errors or nonempty bodies never become an absence certificate.
-    private static async Task<bool> ObserveAbsentAsync(IStorageProvider storage, string key, CancellationToken ct)
+    internal static async Task<bool> ObserveAbsentAsync(IStorageProvider storage, string key, CancellationToken ct)
     {
         if (await storage.ExistsAsync(key, ct)) return false;
         using var noBody = new MemoryStream(Array.Empty<byte>(), writable: true);
@@ -424,7 +424,8 @@ internal static class V8OfflineSequentialAbandonment
     }
 
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
-        string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct)
+        string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct,
+        V8OfflineNamedInitialRecoveryInspection.Proposal? prospectiveNamedInitial = null, V8SlotSignerPin? pin = null)
     {
         // One stopped admission-only credit tombstone OR the exact bounded
         // named lineage. These allowances cannot be combined.
@@ -432,6 +433,16 @@ internal static class V8OfflineSequentialAbandonment
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToListAsync(ct);
         if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots) return false;
+        if (prospectiveNamedInitial is not null)
+        {
+            var request = prospectiveNamedInitial.Request;
+            var candidate = rows.SingleOrDefault(r => r.FileId == request.Target.File.FileId && r.SaveId == request.SaveId);
+            if (pin is null || pin.UserId != owner || candidate is null
+                || !await V8OfflineNamedInitialRecoveryInspection.MatchesUnstagedAsync(db, candidate, expected, pin, request, ct))
+                return false;
+            // Ephemeral only: the original database row, quota, and ordinary verifier stay unchanged.
+            rows.Remove(candidate);
+        }
         int credits = 0;
         foreach (var row in rows)
         {

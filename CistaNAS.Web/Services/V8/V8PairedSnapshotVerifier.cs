@@ -88,12 +88,22 @@ internal static class V8PairedSnapshotVerifier
         V8OfflineOverlayAbandonment.Proposal proposal, CancellationToken ct, V8PairVerificationBudget? budget)
         => VerifyCoreBoundaryAsync(db, source, expected, pin, null, budget ?? V8PairVerificationBudget.Default, ct, proposal);
 
+    // Read-only stopped candidate inspection; never creates a verified pair.
+    internal static Task<V8PairedSnapshotReport> VerifyProspectiveNamedInitialAbandonmentAsync(AppDbContext db,
+        IStorageProvider source, V8ExpectedSnapshot expected, V8SlotSignerPin pin,
+        V8OfflineNamedInitialRecoveryInspection.Proposal proposal, CancellationToken ct, V8PairVerificationBudget? budget)
+        => VerifyCoreBoundaryAsync(db, source, expected, pin, null, budget ?? V8PairVerificationBudget.Default, ct,
+            prospectiveNamedInitial: proposal);
+
     private static async Task<V8PairedSnapshotReport> VerifyCoreBoundaryAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null,
+        V8OfflineNamedInitialRecoveryInspection.Proposal? prospectiveNamedInitial = null)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(expected);
+        if (prospectiveNamedInitial is not null && (pinnedOwner is null || staging is not null || prospectiveOverlay is not null))
+            throw new InvalidOperationException("Prospective named initial verification is read-only and exclusive.");
         if (expected.DeploymentId == Guid.Empty || expected.VolumeId == Guid.Empty || expected.KeyEpoch != 1
             || expected.CatalogRevision is < 0 or > MaxReceipts)
             throw new ArgumentException("An exact supported V8 deployment, volume, epoch and revision are required.", nameof(expected));
@@ -105,7 +115,7 @@ internal static class V8PairedSnapshotVerifier
         timeout.CancelAfter(budget.PerVerificationTimeout);
         try
         {
-            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, budget, timeout.Token, prospectiveOverlay);
+            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, budget, timeout.Token, prospectiveOverlay, prospectiveNamedInitial);
         }
         catch (SnapshotRejection rejected)
         {
@@ -128,7 +138,8 @@ internal static class V8PairedSnapshotVerifier
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null,
+        V8OfflineNamedInitialRecoveryInspection.Proposal? prospectiveNamedInitial = null)
     {
         ct.ThrowIfCancellationRequested();
         var authority = await db.V8VolumeAuthorities.AsNoTracking().Where(a =>
@@ -231,7 +242,7 @@ internal static class V8PairedSnapshotVerifier
                 && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
         if (pinnedOwner is not null && !await V8OfflineSequentialAbandonment.VerifySequentialStateAsync(
-                db, expected, pinnedOwner.UserId, receipts, ct))
+                db, expected, pinnedOwner.UserId, receipts, ct, prospectiveNamedInitial, pinnedOwner))
             throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
         // Retain all charged drafts, including exact certified terminal rows.
@@ -529,6 +540,8 @@ internal static class V8PairedSnapshotVerifier
         if (referenceSetDigest is not null && !await V8OfflineSequentialAbandonment.VerifyAbsenceObservationsAtCurrentCutAsync(
                 db, expected, referenceSetDigest, ct))
             throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
+        if (prospectiveNamedInitial is not null && referenceSetDigest != prospectiveNamedInitial.ReferenceSetSha256)
+            throw new SnapshotRejection("V8 prospective initial reservation does not bind the exact same-cut reference set.");
         if (prospectiveOverlay is not null && referenceSetDigest != prospectiveOverlay.ReferenceSetSha256
             || overlayRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
                 && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest))

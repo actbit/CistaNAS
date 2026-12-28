@@ -632,6 +632,19 @@ public sealed class V8SequentialCommittedStoreTests
                     finally { CryptographicOperations.ZeroMemory(tempKey); CryptographicOperations.ZeroMemory(page); }
                     return;
                 }
+                bool inspectUnstaged = !initialContinuation && !initialDelta && !multiInitial;
+                var inspectionCut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 2);
+                LocalStorageProvider? inspectionObjects = null;
+                if (inspectUnstaged)
+                {
+                    // Independently retained same committed cut before the synthetic
+                    // direct named reservation. The source remains the existing fixture.
+                    await RestoreCopyAsync("initial_inspection_prior");
+                    await using var prior = Open(phase: "initial_inspection_prior");
+                    inspectionObjects = new LocalStorageProvider(Path.Combine(root.FullName, "initial-inspection-prior-objects"), enableImmutableCreate: true);
+                    await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(prior, storage, inspectionObjects,
+                        inspectionCut, pin, login.Token);
+                }
                 await RestoreCopyAsync("ordinary_pending");
                 await using (var occupied = Open(phase: "ordinary_pending"))
                 {
@@ -676,6 +689,50 @@ public sealed class V8SequentialCommittedStoreTests
                     Assert.Equal(2, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
                     await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, storage,
                         new(scope.DeploymentId, scope.VolumeId, 1, 2), pin));
+                    if (inspectionObjects is not null)
+                    {
+                        await using var prior = Open(phase: "initial_inspection_prior");
+                        var priorReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            prior, inspectionObjects, inspectionCut, pin, login.Token);
+                        var beforeObjects = (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                        Task<V8OfflineNamedInitialRecoveryInspection.Result?> Inspect(bool stopped, V8SequentialReservation request,
+                            IStorageProvider sourceObjects) => V8OfflineNamedInitialRecoveryInspection.InspectAsync(
+                                db, sourceObjects, prior, inspectionObjects, inspectionCut, pin, request, stopped, login.Token);
+                        Assert.Null(await Inspect(false, streamRequest, storage));
+                        Assert.Null(await Inspect(true, streamRequest with { InitialName = streamAlternate }, storage));
+                        Assert.Null(await V8OfflineNamedInitialRecoveryInspection.InspectAsync(db, storage, db, inspectionObjects,
+                            inspectionCut, pin, streamRequest, true, login.Token));
+                        var inspected = Assert.IsType<V8OfflineNamedInitialRecoveryInspection.Result>(
+                            await Inspect(true, streamRequest, storage));
+                        Assert.Equal(10, inspected.UnstagedOrdinals);
+                        Assert.Equal(anchor.ReservedCiphertextBytes, inspected.StillReservedCiphertextBytes);
+                        Assert.Equal(priorReport.ReferencedCiphertextSetSha256, inspected.VerifiedReferenceSetSha256);
+
+                        // A separate disposable provider with exact committed bytes,
+                        // plus an unexpected body at one candidate key, must refuse.
+                        var contaminated = new LocalStorageProvider(Path.Combine(root.FullName, "initial-inspection-contaminated"), enableImmutableCreate: true);
+                        await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(prior, inspectionObjects, contaminated,
+                            inspectionCut, pin, login.Token);
+                        using (var rogue = new MemoryStream(new byte[] { 1 }, writable: false))
+                            Assert.True(await contaminated.TryCreateImmutableAsync(V8SequentialStagingService.ObjectKey(streamRequest, 0), rogue, login.Token));
+                        Assert.Null(await Inspect(true, streamRequest, contaminated));
+
+                        // No certification, metadata transition, root/byte credit,
+                        // publication, or ordinary backup acceptance occurred.
+                        var still = Assert.Single(await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Null(still.AbandonedCatalogRevision);
+                        Assert.Null(still.AbsenceObservedCatalogRevision);
+                        Assert.Null(still.AdmissionOnlyCreditCatalogRevision);
+                        Assert.Null(still.ReadyCommitSha256);
+                        Assert.Equal(anchor.ReservedCiphertextBytes, still.ReservedCiphertextBytes);
+                        Assert.Empty(await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Equal(beforeObjects, (await storage.ListAsync()).OrderBy(x => x, StringComparer.Ordinal).ToArray());
+                        Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            prior, inspectionObjects, inspectionCut, pin, login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            db, storage, inspectionCut, pin));
+                        Console.WriteLine($"V8_NAMED_INITIAL_UNSTAGED_INSPECTION_{(seaweed ? "PG_SEAWEED" : "SQLITE")} SAME_CUT_REFERENCE_SET NO_MUTATION NO_CREDIT ROGUE_BODY_REFUSED");
+                    }
                 }
                 Console.WriteLine("V8_INITIAL_STREAM_NAME_DURABLE_EXCLUSIVE_ORDINARY_PARENT_REBIND_DENIED");
                 var streamTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, streamFile, pin, named: true,

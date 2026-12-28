@@ -1528,6 +1528,7 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-stream-pg.trx" \
             --results-directory artifacts/test-results
           grep -F 'V8_INITIAL_STREAM_PG_SEAWEED_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/initial-stream-pg.trx
+          grep -F 'V8_NAMED_INITIAL_UNSTAGED_INSPECTION_PG_SEAWEED SAME_CUT_REFERENCE_SET NO_MUTATION NO_CREDIT ROGUE_BODY_REFUSED' artifacts/test-results/initial-stream-pg.trx
           docker exec "$pg" createdb -U fixture sequential_store_initial_continuation
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore" \
@@ -1876,6 +1877,7 @@ jobs:
             grep -F 'V8_ATOMIC_REPLACE_HIDDEN_TARGET_FULL_SHA_RETAINED_NO_CREDIT' "$report"
           done
           grep -F 'V8_INITIAL_STREAM_SQLITE_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/storage.trx
+          grep -F 'V8_NAMED_INITIAL_UNSTAGED_INSPECTION_SQLITE SAME_CUT_REFERENCE_SET NO_MUTATION NO_CREDIT ROGUE_BODY_REFUSED' artifacts/test-results/storage.trx
           for report in artifacts/test-results/initial-stream-pg.trx artifacts/test-results/storage.trx; do
             grep -F 'V8_INITIAL_STREAM_NAME_DURABLE_EXCLUSIVE_ORDINARY_PARENT_REBIND_DENIED' "$report"
             grep -F 'V8_INITIAL_STREAM_ATOMIC_ROLLBACK_REPLAY_DOWNGRADE_TAMPER_DENIED' "$report"
