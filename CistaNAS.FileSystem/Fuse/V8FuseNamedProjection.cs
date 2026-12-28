@@ -197,6 +197,23 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         return _handles.Values.Any(h => h.Write || h.NewIdentity is not null || h.ReadOnly is null
             || AtOrBelow(h.Path, source) || destination is not null && AtOrBelow(h.Path, destination));
     }
+    // Only a verified, established random writer on the exact source node
+    // may survive a non-replacing file move. All other conflicting handles
+    // (pending initial creates, destination/descendant handles, unrelated
+    // writers, directory moves and replacement) keep the existing fence.
+    private bool IsMovableSourceWriter(OpenHandle h, string source) =>
+        _allowVolumeDifferential && _moveFile is not null && h.Write && h.Random is not null
+        && h.NewIdentity is null && string.Equals(h.Path, source, StringComparison.Ordinal);
+    internal bool HasConflictingFileMoveHandle(string source, string destination, bool replacing)
+    {
+        if (!_allowVolumeDifferential || _moveFile is null || replacing)
+            return HasConflictingNamespaceHandle(source, destination);
+        static bool AtOrBelow(string path, string root) => string.Equals(path, root, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);
+        return _handles.Values.Any(h => !IsMovableSourceWriter(h, source)
+            && (h.Write || h.NewIdentity is not null || h.ReadOnly is null
+                || AtOrBelow(h.Path, source) || AtOrBelow(h.Path, destination)));
+    }
     // Test/diagnostic measurement at completed kernel request boundaries.
     internal int RetainedDirtyPageBytes => _handles.Values.Sum(h => h.Random switch
     {
@@ -750,10 +767,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             string Remap(string old) => dest + old[source.Length..];
             lock (_stateGate)
             {
-                if (HasConflictingNamespaceHandle(source, dest)) throw new E2eeConflictException("Close the conflicting file handle before renaming.");
                 directory = _children.ContainsKey(source);
                 if (directory)
                 {
+                    if (HasConflictingNamespaceHandle(source, dest))
+                        throw new E2eeConflictException("Close the conflicting file handle before renaming.");
                     if (_moveDirectory is null) throw new NotSupportedException("Directory moves are unavailable.");
                     if (source == dest) return;
                     if (dest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -784,6 +802,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     if (directory || !replace || _replaceFile is null || !_files.TryGetValue(dest, out replacement))
                         throw new E2eeFileExistsException();
                 }
+                if (!directory && HasConflictingFileMoveHandle(source, dest, replacement is not null))
+                    throw new E2eeConflictException("Close the conflicting file handle before renaming.");
             }
             if (directory)
             {
@@ -815,6 +835,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                         _children[destParent].Remove((destLeaf, false));
                     }
                     _files.Add(dest, binding! with { Path = dest });
+                    // The signed move is acknowledged before changing either
+                    // the path binding or a live writer. It remains the same
+                    // immutable file identity and pinned generation.
+                    foreach (var active in _handles.Values.Where(h => IsMovableSourceWriter(h, source)).ToArray())
+                        _handles[active.Id] = active with { Path = dest };
                     _seen.Remove(source);
                     _children[sourceParent].Remove((sourceLeaf, false));
                     _children[destParent].Add((destLeaf, false));

@@ -1094,7 +1094,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
                             env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? "480" : "120";
+                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_OPEN_MOVE") == "1") ? "480" : "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
                             env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
@@ -1108,7 +1108,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
                                 env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
                             }
-                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? 10 : 3));
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_OPEN_MOVE") == "1") ? 10 : 3));
                             using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
                             try
                             {
@@ -1323,6 +1323,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         actualCuts, budget, liveRead.Token);
                                     Assert.True(history.Report.Objects >= 1);
                                     Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
+                                    if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
+                                        Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-random-041.bin");
                                     foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                                     {
                                         var item = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));

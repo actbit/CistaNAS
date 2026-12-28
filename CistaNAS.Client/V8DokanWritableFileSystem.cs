@@ -328,11 +328,18 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         if (dest.Length == 0) return DokanResult.AccessDenied;
         if (Same(dest, h.Path)) dest = Join(Parent(dest), Leaf(Normalize(newName))); // case-only rename
         else if (existing is not null && !replace) return DokanResult.FileExists;
-        if (projection.HasConflictingNamespaceHandle(h.Path, dest)
-            || handles.Any(x => x != h && (Below(x.Path, h.Path) || Below(x.Path, dest)
-            || x.DeleteApproved && (Below(h.Path, x.Path) || Below(dest, x.Path)))))
+        string source = h.Path;
+        bool replacement = existing is not null && !Same(dest, source);
+        bool moveOpenSource = !h.Directory && !replacement;
+        bool Movable(Handle other) => moveOpenSource && other.Id is not null && other.Write
+            && !other.DeleteApproved && Same(other.Path, source) && other.Share.HasFlag(FileShare.Delete);
+        if ((moveOpenSource ? projection.HasConflictingFileMoveHandle(source, dest, false)
+                : projection.HasConflictingNamespaceHandle(source, dest))
+            || handles.Any(x => x != h && !Movable(x) && (Below(x.Path, source) || Below(x.Path, dest)
+            || x.DeleteApproved && (Below(source, x.Path) || Below(dest, x.Path)))))
             return DokanResult.SharingViolation;
-        Await(projection.RenameAsync(h.Path, dest, replace, lifetime));
+        Await(projection.RenameAsync(source, dest, replace, lifetime));
+        foreach (var other in handles.Where(Movable)) other.Path = dest;
         h.Path = dest;
         return DokanResult.Success;
     });
