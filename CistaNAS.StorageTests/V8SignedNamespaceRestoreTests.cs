@@ -915,6 +915,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var cuts = new[] { first, second };
                         var legacyBudget = new V8PairVerificationBudget(64L * 1024 * 1024, TimeSpan.FromMinutes(2));
                         var budget = legacyBudget;
+                        // Only the opt-in synthetic boundary suite adds 74MiB of fixture data.
+                        // Scale the offline verification ceiling for this fixture alone; never weaken pairing checks.
+                        if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
+                            budget = new V8PairVerificationBudget(256L * 1024 * 1024, TimeSpan.FromMinutes(3));
 #if CISTANAS_PG_NATIVE_QA
                         // The dedicated native case adds a distinct 17MiB G1/G2/G3
                         // retained lineage to the already qualified mixed fixture.
@@ -1010,7 +1014,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0), actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount, actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1125,6 +1129,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
                         var actualV8 = new LocalStorageProvider(Path.Combine(actualPair, V8QuiescedLocalPair.ObjectsDirectory));
                         await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
+                        if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
+                            await protocol.VerifyRetainedBoundariesAsync(independent, actualV8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
                             .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, default));
                         using var actualKey = V8OwnerPasswordBootstrap.Open(actualProof.Proof.Scope, actualProof.PasswordWrap, stockVolumePassword);
@@ -1390,6 +1396,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 finally { CryptographicOperations.ZeroMemory(groupKey); }
                             }
                             await protocol.VerifyRetainedLegacyAsync(finalPair.Legacy, finalDb);
+                            if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
+                                await protocol.VerifyRetainedBoundariesAsync(finalDb, finalPair.V8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                             var previousProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(finalDb)
                                 .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, liveRead.Token));
                             using (var previousKey = V8OwnerPasswordBootstrap.Open(previousProof.Proof.Scope, previousProof.PasswordWrap, stockVolumePassword))
