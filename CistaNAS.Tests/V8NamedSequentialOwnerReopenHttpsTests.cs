@@ -1535,7 +1535,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var wire = new ObserveInitialStream(TrustLoopback(), InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
+                var wire = new ObserveInitialStream(TrustLoopback(), InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux(), timeoutFinal: normalResolvedWire);
                 Uri clientOrigin = normalResolvedWire ? new UriBuilder(Origin(writing)) { Host = "localhost" }.Uri : Origin(writing);
                 async Task<string> LoginClientOriginAsync(string account)
                 {
@@ -2014,6 +2014,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(1, wire.DroppedFinal);
                     Assert.Equal(initialMultiOverlay ? 3 : 2, wire.FinalBodies.Count);
                     Assert.Equal(wire.FinalBodies[0], wire.FinalBodies[1]);
+                    if (normalResolvedWire) Console.WriteLine("V8_SEQUENTIAL_FINAL_TIMEOUT_EXACT_REPLAY");
                     Assert.InRange(wire.MaxStageBytes, V8SequentialSavePreparation.PlainChunkLimit,
                         V8SequentialSavePreparation.PlainChunkLimit + 44);
                     var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
@@ -5541,7 +5542,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private sealed class ObserveInitialStream(HttpMessageHandler inner, string initialPrefix, bool observeOverlayCreate = false) : DelegatingHandler(inner)
+    private sealed class ObserveInitialStream(HttpMessageHandler inner, string initialPrefix, bool observeOverlayCreate = false, bool timeoutFinal = false) : DelegatingHandler(inner)
     {
         private string prefix = initialPrefix;
         internal Func<Task>? AfterBegin;
@@ -5600,6 +5601,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 DroppedFinal++;
                 response.Dispose();
+                if (timeoutFinal)
+                    throw new TaskCanceledException("Synthetic final response timeout after server commit.", new TimeoutException());
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost initial-stream final response.");
             }
             return response;

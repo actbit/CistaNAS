@@ -96,7 +96,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 message.Headers.Authorization = authorized.Headers.Authorization;
                 message.Headers.CacheControl = authorized.Headers.CacheControl;
                 foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
-                return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt).ConfigureAwait(false);
+                return await SendSequentialHttpAsync(message, length, requestCt).ConfigureAwait(false);
             }, linked.Token, maxLength).ConfigureAwait(false);
     }
     // A separate opt-in known-length G1 creator, with an explicitly selected
@@ -142,7 +142,44 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 message.Headers.Authorization = authorized.Headers.Authorization;
                 message.Headers.CacheControl = authorized.Headers.CacheControl;
                 foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
-                return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt);
+                return await SendSequentialHttpAsync(message, length, requestCt).ConfigureAwait(false);
             }, linked.Token, capability.MaxPlainLength);
+    }
+
+    // The final endpoint verifies every immutable staged ciphertext before
+    // publishing in its short DB transaction. A file-size-independent 30s
+    // request timeout can interrupt a valid GiB save. Bound just this exact
+    // final request by geometry, while keeping logout/caller cancellation.
+    private async Task<HttpResponseMessage> SendSequentialHttpAsync(HttpRequestMessage message,
+        long length, CancellationToken ct)
+    {
+        if (message.Method != HttpMethod.Post
+            || message.RequestUri?.AbsolutePath.EndsWith("/final-compact", StringComparison.Ordinal) != true)
+            return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (length < 0 || length > V8SequentialReplacementHttp.MaxSupportedPlainLength)
+            throw new ArgumentOutOfRangeException(nameof(length));
+        const long allowanceBytes = 8L * 1024 * 1024;
+        long seconds = Math.Min(900L, 30 + (length + allowanceBytes - 1) / allowanceBytes);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+        bool qa = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_FUSE_DIAGNOSTICS") == "1";
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var response = await _sequentialFinalHttp.SendAsync(message, HttpCompletionOption.ResponseHeadersRead,
+                deadline.Token).ConfigureAwait(false);
+            if (qa) Console.Error.WriteLine($"V8_QA_SEQUENTIAL_FINAL HTTP={(int)response.StatusCode} ELAPSED_MS={elapsed.ElapsedMilliseconds} BUDGET_SECONDS={seconds}");
+            return response;
+        }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested
+            && (deadline.IsCancellationRequested || e.InnerException is TimeoutException))
+        {
+            if (qa) Console.Error.WriteLine($"V8_QA_SEQUENTIAL_FINAL UNKNOWN_TIMEOUT ELAPSED_MS={elapsed.ElapsedMilliseconds} BUDGET_SECONDS={seconds}");
+            // A timeout does not establish whether the exact commit happened.
+            // Existing transport retries only the same immutable final intent,
+            // never another generation or re-encryption. Caller cancellation
+            // instead propagates without a retry.
+            throw new V8SequentialUnknownResultException();
+        }
     }
 }

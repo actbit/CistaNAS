@@ -131,6 +131,7 @@ jobs:
             grep -F 'V8_RISK_GIB_ISOLATED_JWT_MINUTES=180' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-four-gib ]]; then
             grep -F 'V8_RISK_GIB_ISOLATED_JWT_MINUTES=360' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_QA_SEQUENTIAL_FINAL HTTP=200 ELAPSED_MS=[0-9]+ BUDGET_SECONDS=543' artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           fi
           grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
