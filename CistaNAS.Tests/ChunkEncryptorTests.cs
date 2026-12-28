@@ -267,8 +267,42 @@ public class ChunkEncryptorTests
             key, CipherAlgorithm.ChaCha20, 0, 4096, 4194304, cipher, plain.Length);
 
         Assert.Equal(plain, dec);
-        Assert.False(cipher.AsSpan(20, plain.Length).SequenceEqual(plain));
-        Assert.True(cipher.Length >= plain.Length + 36);
+        // A stream cipher's first ciphertext byte can legitimately equal the
+        // plaintext byte (probability 1/256). Verify the exact wire ciphertext
+        // and authentication tag with an independent RFC 8439 implementation.
+        int paddedLength = (length + 15) / 16 * 16;
+        Assert.Equal(20 + paddedLength + 16, cipher.Length);
+        Assert.Equal("CSTCH20\x02"u8.ToArray(), cipher.AsSpan(0, 8).ToArray());
+        byte[] padded = new byte[paddedLength];
+        plain.CopyTo(padded, 0);
+        byte[] derived = new byte[32];
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, key, derived, ReadOnlySpan<byte>.Empty,
+            "cista-chacha20-chunk-key/v2"u8);
+        try
+        {
+            var reference = new Org.BouncyCastle.Crypto.Modes.ChaCha20Poly1305();
+            reference.Init(true, new Org.BouncyCastle.Crypto.Parameters.AeadParameters(
+                new Org.BouncyCastle.Crypto.Parameters.KeyParameter(derived), 128,
+                cipher.AsSpan(8, 12).ToArray()));
+            byte[] expected = new byte[reference.GetOutputSize(paddedLength)];
+            int written = reference.ProcessBytes(padded, 0, padded.Length, expected, 0);
+            written += reference.DoFinal(expected, written);
+            Assert.Equal(paddedLength + 16, written);
+            Assert.Equal(expected, cipher.AsSpan(20).ToArray());
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(derived);
+            CryptographicOperations.ZeroMemory(padded);
+        }
+        // Even the shortest partial sector must authenticate nonce, body and tag.
+        foreach (int offset in new[] { 8, 20, cipher.Length - 1 })
+        {
+            byte[] tampered = cipher.ToArray();
+            tampered[offset] ^= 0x80;
+            Assert.Throws<CryptographicException>(() => ChunkEncryptor.DecryptChunk(
+                key, CipherAlgorithm.ChaCha20, 0, 4096, 4194304, tampered, length));
+        }
     }
 
     [Fact]

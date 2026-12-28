@@ -1094,7 +1094,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
                             env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            env[mode + "VerificationTimeoutSeconds"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" ? "480" : "120";
+                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1") ? "480" : "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
                             env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
@@ -1108,7 +1108,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
                                 env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
                             }
-                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" ? 10 : 3));
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1") ? 10 : 3));
                             using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
                             try
                             {
@@ -1276,7 +1276,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
                                 bool boundaries = (linux || windows) && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
                                 bool random = (linux || windows) && V8StockPgNativeGuiQualification.NativeRandomRequested;
-                                Assert.Equal(boundaries || random ? 9 : 1, names.Entries.Count);
+                                Assert.Equal(random ? V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 : boundaries ? 9 : 1, names.Entries.Count);
                                 var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
                                 if (boundaries)
                                 {
@@ -1387,6 +1387,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     {
                                         byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, generation);
                                         Assert.Equal(oracle.LongLength, reader.Length);
+                                        if (oracle.Length == 0)
+                                            Assert.True(await reader.MatchesVerifiedChunkAsync(0, ReadOnlyMemory<byte>.Empty, liveRead.Token));
                                         byte[] read = new byte[oracle.Length];
                                         for (int at = 0; at < read.Length;)
                                         {

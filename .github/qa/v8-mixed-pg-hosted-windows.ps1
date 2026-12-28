@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -111,6 +111,9 @@ try {
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_RANDOM = '1'
     }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE = '1'
+    }
     $testArgs = @('test','CistaNAS.StorageTests/CistaNAS.StorageTests.csproj','--no-build','-c','Release','-p:V8PgNativeQualification=true',
         '--filter','FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume',
         '--logger','"console;verbosity=normal"','--logger','"trx;LogFileName=pg-stock-windows.trx"','--results-directory',('"' + $results + '"'))
@@ -164,6 +167,21 @@ try {
         foreach ($pair in @('021:1','022:0,1','023:2','024:0','025:5','027:2','029:2,3')) {
             $risk, $ordinals = $pair.Split(':')
             if (-not $report.Contains("V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals")) { throw "Missing changed ordinal proof $risk" }
+        }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate') {
+        foreach ($risk in @('030','031','032','033','034')) {
+            foreach ($iteration in 0..2) {
+                if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing truncate native $risk $iteration" }
+            }
+            foreach ($generation in 1..3) {
+                if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-$risk GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing truncate restore $risk $generation" }
+            }
+            if ($report -notmatch "V8_RISK_RANDOM_HTTPS ID=R-$risk GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing truncate direct HTTPS $risk" }
+        }
+        foreach ($pair in @('030:0,1','031:0','032:','033:0,1,2','034:0')) {
+            $risk, $ordinals = $pair.Split(':')
+            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing truncate changed ordinal $risk" }
         }
     }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'

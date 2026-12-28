@@ -1,7 +1,7 @@
 name: QA mixed and strict V8 Windows native mount
 on:
   push:
-    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random]
+    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random, test/v8-risk-native-truncate]
   workflow_dispatch:
 permissions:
   contents: read

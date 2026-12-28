@@ -60,6 +60,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeTruncateRequested) return 6;
             if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
 #endif
             return 8;
@@ -350,7 +351,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
                     freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
-                Assert.Equal(9, listing.Entries.Count);
+                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1, listing.Entries.Count);
                 foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                 {
                     byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3);
