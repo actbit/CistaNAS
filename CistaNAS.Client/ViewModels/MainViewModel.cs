@@ -404,7 +404,7 @@ public partial class MainViewModel : ObservableObject
     private async Task CreateVolumeAsync()
     {
         var api = _api;
-        if (api is null || IsV8LimitedControlPlane || string.IsNullOrWhiteSpace(CreateVolName)) return;
+        if (api is null || !LegacyCreationVisible || string.IsNullOrWhiteSpace(CreateVolName)) return;
         IsBusy = true;
         StatusMessage = "ボリューム作成中...";
         try

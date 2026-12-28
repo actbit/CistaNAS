@@ -27,7 +27,18 @@ else
 {
     <h1>ボリューム管理</h1>
 
-    <!-- ボリューム作成 -->
+    @if (_v8DefaultCreation)
+    {
+        <div class="card mb-4">
+            <div class="card-body">
+                <a href="/v8-owner" class="btn btn-primary">V8 ボリュームを作成・管理</a>
+                <button class="btn btn-outline-secondary ms-2" @onclick="() => _showLegacyCreation = !_showLegacyCreation">旧方式で作成（任意）</button>
+            </div>
+        </div>
+    }
+    @if (!_v8DefaultCreation || _showLegacyCreation)
+    {
+    <!-- 従来方式の明示的な作成 -->
     <div class="card mb-4">
         <div class="card-header">ボリューム作成</div>
         <div class="card-body">
@@ -106,6 +117,7 @@ else
         </div>
     </div>
 
+    }
     <!-- ボリューム一覧 -->
     <h2>ボリューム一覧</h2>
     @if (_isLoading)
@@ -452,6 +464,7 @@ else
     // 作成フォーム
     private CreateModel _createModel = new() { Encrypted = true };
     private bool _isCreating;
+    private bool _v8DefaultCreation, _showLegacyCreation;
     private string? _createError;
 
     // マウントダイアログ
@@ -508,6 +521,7 @@ else
             Nav.NavigateTo("/v8-owner", replace: true);
             return;
         }
+        _v8DefaultCreation = await Profile.IsMixedAsync();
         try { _sharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
         await LoadVolumesAsync();
     }
@@ -550,7 +564,7 @@ else
 
     private async Task HandleCreate()
     {
-        if (_isCreating) return;
+        if (_isCreating || _v8DefaultCreation && !_showLegacyCreation) return;
         _isCreating = true;
         _createError = null;
 

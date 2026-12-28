@@ -13,7 +13,8 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [ObservableProperty] private bool _hasV8SigningIdentity;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8NormalReadOnly;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8LimitedControlPlane;
-    public string EmptyVolumeMessage => IsV8LimitedControlPlane && !IsV8NormalReadOnly ? "V8 専用です。所有・受け取りボリュームを選んでください。" : IsV8NormalReadOnly ? "V8 読み取り専用です。所有・受け取りボリュームを選んでください。" : "ボリュームがありません。「作成」から追加してください。";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8DefaultCreation;
+    public string EmptyVolumeMessage => IsV8DefaultCreation ? "旧方式のボリュームがありません。新規作成は V8 が既定です。" : IsV8LimitedControlPlane && !IsV8NormalReadOnly ? "V8 専用です。所有・受け取りボリュームを選んでください。" : IsV8NormalReadOnly ? "V8 読み取り専用です。所有・受け取りボリュームを選んでください。" : "ボリュームがありません。「作成」から追加してください。";
     [ObservableProperty] private bool _hasV8ReceiverSlots;
     [ObservableProperty] private bool _hasV8OwnerVolumes;
     [ObservableProperty] private bool _canOpenV8Vault;
@@ -28,8 +29,8 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         {
             var identity = await scope.Client.GetOwnAsync(cancellation.Token);
             operation.Commit(() => { scope.EnsureCurrent(); IsV8NormalReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
-                IsV8LimitedControlPlane = scope.Client.IsNormalControlPlaneReadOnly; HasV8SigningIdentity = identity is not null && scope.Client.CanWriteExistingVolumeControlPlane;
-                CanOpenV8Vault = !IsV8LimitedControlPlane || scope.Client.CanUsePasswordVault;
+                IsV8LimitedControlPlane = scope.Client.IsExclusiveV8VolumeHome; IsV8DefaultCreation = scope.Client.IsVerifiedMixedV8WriterSession; HasV8SigningIdentity = identity is not null && scope.Client.CanWriteExistingVolumeControlPlane;
+                CanOpenV8Vault = !scope.Client.IsNormalControlPlaneReadOnly || scope.Client.CanUsePasswordVault;
                 if (IsV8LimitedControlPlane)
                 {
                     CancelMount();
@@ -119,7 +120,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         base.OnNavigatedFrom();
         CancelMount();
         HasV8SigningIdentity = HasV8ReceiverSlots = HasV8OwnerVolumes = CanOpenV8Vault = false;
-        IsV8NormalReadOnly = IsV8LimitedControlPlane = false;
+        IsV8NormalReadOnly = IsV8LimitedControlPlane = IsV8DefaultCreation = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }
@@ -401,7 +402,25 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     }
 
     [RelayCommand]
-    private void CreateVolume() { if (!IsV8LimitedControlPlane) app.Navigation.NavigateTo(new CreateVolumeViewModel(app)); }
+    private void CreateVolume()
+    {
+        if (IsV8DefaultCreation)
+        {
+            // Do not silently fall back to a V7 creation if V8 enrollment or
+            // the signed owner route has not completed its capability probe.
+            if (HasV8OwnerVolumes) OpenV8OwnerVolumes();
+            else if (HasV8SigningIdentity) OpenV8SigningIdentity();
+            return;
+        }
+        if (!IsV8LimitedControlPlane) app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
+    }
+
+    [RelayCommand]
+    private void CreateLegacyVolume()
+    {
+        if (IsV8DefaultCreation && !IsV8LimitedControlPlane)
+            app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
+    }
 
     /// <summary>ログアウト: トークンと E2EE 鍵を破棄してログイン画面へ。</summary>
     [RelayCommand]

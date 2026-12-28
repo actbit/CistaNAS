@@ -9,7 +9,10 @@ public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
     [ObservableProperty] private bool _isV8NormalReadOnly;
-    [ObservableProperty] private bool _isV8LimitedControlPlane;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8LimitedControlPlane;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8DefaultCreation;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _showLegacyCreation;
+    public bool LegacyCreationVisible => !IsV8LimitedControlPlane && (!IsV8DefaultCreation || ShowLegacyCreation);
     [ObservableProperty] private bool _canWriteV8ExistingControls;
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
@@ -51,12 +54,13 @@ public partial class MainViewModel
                 vault.Client.IsVerifiedNormalWriterSession || vault.Client.IsVerifiedNormalLocalWriterSession));
             _v8Session = current;
             IsV8NormalReadOnly = vault.Client.IsVerifiedNormalReadOnlySession;
-            IsV8LimitedControlPlane = vault.Client.IsNormalControlPlaneReadOnly;
+            IsV8LimitedControlPlane = vault.Client.IsExclusiveV8VolumeHome;
+            IsV8DefaultCreation = vault.Client.IsVerifiedMixedV8WriterSession;
+            if (vault.Client.IsNormalControlPlaneReadOnly) CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault;
             CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
             CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
             if (IsV8LimitedControlPlane)
             {
-                CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault;
                 IsAdmin = false;
                 Volumes.Clear();
                 SelectedVolume = null;
@@ -155,6 +159,7 @@ public partial class MainViewModel
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
         IsV8NormalReadOnly = IsV8LimitedControlPlane = CanWriteV8ExistingControls = false;
+        IsV8DefaultCreation = ShowLegacyCreation = false;
         CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;

@@ -37,7 +37,7 @@
     private bool _profileChecked, _preparedNormal;
     protected override async Task OnInitializedAsync()
     {
-        _preparedNormal = await Profile.IsPreparedNormalAsync();
+        _preparedNormal = await Profile.UsesV8DefaultAsync();
         _profileChecked = true;
     }
 }
