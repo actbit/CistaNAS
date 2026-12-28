@@ -117,28 +117,61 @@ internal static class V8StockPgNativeAndroidQualification
                 Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE" : "ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME", pick, StringComparison.Ordinal);
                 Assert.Contains("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED", pick, StringComparison.Ordinal);
                 // Use actual DocumentsUI; no synthetic stream/selection injection.
-                bool selected = false, openedDrawer = false, openedDownloads = false;
+                bool selected = false, searchTyped = false;
+                int drawerTaps = 0, downloadsTaps = 0, searchTaps = 0, xmlReads = 0, pickerReads = 0;
+                bool lastDownloads = false, lastDrawer = false, lastSearch = false, lastEdit = false;
                 for (int attempt = 0; attempt < 24 && !selected; attempt++)
                 {
                     string? xml = await ReadPickerAsync(token);
                     if (xml is not null)
                     {
-                        var nodes = XDocument.Parse(xml).Descendants("node").ToArray();
-                        if (FindNode(nodes, fileName) is { } target)
+                        xmlReads++;
+                        // Require the actual system DocumentsUI accessibility
+                        // package, not a similarly labelled underlying app view.
+                        var nodes = XDocument.Parse(xml).Descendants("node").Where(n =>
+                            (string?)n.Attribute("package") is "com.android.documentsui" or "com.google.android.documentsui").ToArray();
+                        if (nodes.Length > 0)
                         {
-                            await TapAsync(target, token); selected = true; break;
-                        }
-                        if (!openedDownloads && FindNode(nodes, "Downloads", "ダウンロード") is { } downloads)
-                        {
-                            await TapAsync(downloads, token); openedDownloads = true;
-                        }
-                        else if (!openedDrawer && FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示") is { } drawer)
-                        {
-                            await TapAsync(drawer, token); openedDrawer = true;
+                            pickerReads++;
+                            if (FindNode(nodes.Where(n => (string?)n.Attribute("class") != "android.widget.EditText"), fileName) is { } target)
+                            {
+                                await TapAsync(target, token); selected = true; break;
+                            }
+                            var downloads = FindNode(nodes, "Downloads", "ダウンロード");
+                            var drawer = FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示");
+                            var search = FindNode(nodes, "Search", "Search files", "検索", "ファイルを検索")
+                                ?? nodes.FirstOrDefault(n => ((string?)n.Attribute("resource-id"))?.EndsWith(":id/action_search", StringComparison.Ordinal) == true);
+                            var edit = nodes.FirstOrDefault(n => (string?)n.Attribute("class") == "android.widget.EditText"
+                                && ((string?)n.Attribute("resource-id"))?.EndsWith(":id/search_src_text", StringComparison.Ordinal) == true);
+                            lastDownloads = downloads is not null; lastDrawer = drawer is not null;
+                            lastSearch = search is not null; lastEdit = edit is not null;
+                            if (!searchTyped && edit is not null)
+                            {
+                                // Real search field; only the exact generated ASCII
+                                // name is typed and the actual named result is tapped.
+                                await TapAsync(edit, token);
+                                await AdbAsync(token, "shell", "input", "text", fileName);
+                                await AdbAsync(token, "shell", "input", "keyevent", "66");
+                                searchTyped = true;
+                            }
+                            else if (!searchTyped && downloads is not null && downloadsTaps < 2)
+                            {
+                                await TapAsync(downloads, token); downloadsTaps++;
+                            }
+                            else if (!searchTyped && drawer is not null && drawerTaps < 2 && downloadsTaps == 0)
+                            {
+                                await TapAsync(drawer, token); drawerTaps++;
+                            }
+                            else if (!searchTyped && search is not null && searchTaps < 2)
+                            {
+                                await TapAsync(search, token); searchTaps++;
+                            }
                         }
                     }
                     await Task.Delay(500, token);
                 }
+                if (!selected)
+                    Console.WriteLine($"QA_ANDROID_DOCUMENTSUI_DIAG GENERATION={i + 1} XML_READS={xmlReads} PICKER_READS={pickerReads} DOWNLOADS={lastDownloads} DRAWER={lastDrawer} SEARCH={lastSearch} EDIT={lastEdit} DRAWER_TAPS={drawerTaps} DOWNLOADS_TAPS={downloadsTaps} SEARCH_TAPS={searchTaps} SEARCH_TYPED={searchTyped}");
                 Assert.True(selected, "The actual DocumentsUI did not expose the exact generated file.");
             }
             string terminalMarker = mixed ? "ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=" : "ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=";
