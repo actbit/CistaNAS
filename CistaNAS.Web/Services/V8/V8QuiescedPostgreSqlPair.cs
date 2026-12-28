@@ -9,13 +9,15 @@ namespace CistaNAS.Web.Services.V8;
 
 internal sealed record V8PostgreSqlPairCapture(V8PairedSnapshotReport Verified, string DumpSha256);
 internal sealed record V8PostgreSqlMultiPairCapture(V8QuiescedLocalPair.VolumeReport[] Verified, string DumpSha256);
+internal sealed record V8MixedPairSource(AppDbContext StoppedDatabase, IStorageProvider LegacyObjects,
+    V8PairVerificationBudget Budget);
 
 /// <summary>
 /// Offline staging for an official PostgreSQL custom dump and its same-cut signed V8
 /// object snapshot. The trusted caller must already have stopped every writer and owns
 /// the private paths, staged input dump, storage and disposable restore context. This
 /// helper never invokes a process, selects a connection, treats the receipt as trust
-/// input, or activates a restore. It does not establish quiescence or cover legacy data.
+/// input, or activates a restore. It does not establish quiescence. Legacy data is included only with an explicit mixed source and exact independent verification.
 /// </summary>
 internal static class V8QuiescedPostgreSqlPair
 {
@@ -35,7 +37,8 @@ internal static class V8QuiescedPostgreSqlPair
     internal static async Task<V8PostgreSqlMultiPairCapture> CaptureManyAsync(
         Stream officialCustomDump, IStorageProvider quiescedSource, string newPairDirectory,
         Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
-        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null,
+        V8MixedPairSource? mixed = null)
     {
         ArgumentNullException.ThrowIfNull(officialCustomDump);
         ArgumentNullException.ThrowIfNull(quiescedSource);
@@ -88,6 +91,14 @@ internal static class V8QuiescedPostgreSqlPair
 
             string digest;
             V8QuiescedLocalPair.VolumeReport[] verified;
+            V8MixedLegacyCutVerifier.Cut? legacyCut = null;
+            string? v8Logical = null;
+            if (mixed is not null)
+            {
+                new V8MixedLegacyStorageSet(mixed.LegacyObjects, null, mixed.Budget).ValidateLive(quiescedSource);
+                legacyCut = await V8MixedLegacyCutVerifier.ComputeAsync(mixed.StoppedDatabase, mixed.LegacyObjects, true, mixed.Budget, ct);
+                v8Logical = await V8PostgreSqlLogicalCut.ComputeAsync(mixed.StoppedDatabase, ct);
+            }
             // The callback receives precisely the staged bytes, not the original path
             // or an independently provided database. Input is read-only, bounded and private.
             await using (var exact = new FileStream(dump, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -103,10 +114,27 @@ internal static class V8QuiescedPostgreSqlPair
                     enableImmutableCreate: true);
                 verified = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(
                     db, quiescedSource, objects, cuts, ct, budget);
+                if (mixed is not null)
+                {
+                    await V8PostgreSqlWriterAdmission.RequireIndependentDatabaseAsync(mixed.StoppedDatabase, db, ct);
+                    var copied = await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(mixed.LegacyObjects,
+                        Path.Combine(stage, "legacy-objects"), mixed.Budget, ct);
+                    var retained = await V8MixedLegacyCutVerifier.ComputeAsync(db,
+                        new LocalStorageProvider(Path.Combine(stage, "legacy-objects")), true, mixed.Budget, ct);
+                    if (legacyCut != retained || copied.Sha256 != retained.ObjectsSha256
+                        || v8Logical != await V8PostgreSqlLogicalCut.ComputeAsync(db, ct)
+                        || legacyCut != await V8MixedLegacyCutVerifier.ComputeAsync(mixed.StoppedDatabase, mixed.LegacyObjects, true, mixed.Budget, ct)
+                        || v8Logical != await V8PostgreSqlLogicalCut.ComputeAsync(mixed.StoppedDatabase, ct))
+                        throw new InvalidDataException("The restored mixed V7/V8 cut changed or differs.");
+                }
             }
 
             string informational;
-            if (cuts.Length == 1)
+            if (mixed is not null) informational = JsonSerializer.Serialize(new { format = "isolated-v8-postgresql-mixed-pair-v1",
+                DumpSha256 = digest, legacy = legacyCut, v8Logical, volumes = verified.Select(r => new { r.Expected.DeploymentId,
+                    r.Expected.VolumeId, r.Expected.KeyEpoch, r.Expected.CatalogRevision, r.Report.Files, r.Report.Objects,
+                    r.Report.CiphertextBytes, r.Report.ReferencedCiphertextSetSha256 }).ToArray() });
+            else if (cuts.Length == 1)
             {
                 var expectedCut = cuts[0].Expected;
                 var report = verified[0].Report;

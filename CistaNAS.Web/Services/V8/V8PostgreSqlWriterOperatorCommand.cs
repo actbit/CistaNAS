@@ -75,10 +75,12 @@ internal static class V8PostgreSqlWriterOperatorCommand
             var options = new ConfigurationBuilder().AddEnvironmentVariables().Build().GetSection("CistaNas").Get<CistaNasOptions>()
                 ?? throw new InvalidDataException("Explicit target configuration required.");
             var storage = options.Storage;
+            var v8Location = V8MixedStorageConfiguration.ResolveV8(options);
+            var mixedOptions = options.V8.NormalPostgreSqlWriteServing.MixedLegacy;
             if (!string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(storage.Provider, "s3", StringComparison.OrdinalIgnoreCase)
-                || string.IsNullOrWhiteSpace(storage.BucketOrContainer) || string.IsNullOrWhiteSpace(storage.PathPrefix)
-                || storage.PathPrefix.Trim('/').Length == 0 || storage.PathPrefix != storage.PathPrefix.Trim()
+                || string.IsNullOrWhiteSpace(v8Location.Bucket) || string.IsNullOrWhiteSpace(v8Location.Prefix)
+                || v8Location.Prefix.Trim('/').Length == 0 || v8Location.Prefix != v8Location.Prefix.Trim()
                 || action != Inspect && (!storage.EnableImmutableCreate || !storage.S3ConditionalRequests.PutIfNoneMatch || !storage.S3ConditionalRequests.PutIfMatch)
                 || action != Inspect && (!string.IsNullOrEmpty(storage.EndpointOverride) != flags.Contains(Compatible)))
                 return Refuse("ExplicitQualifiedPostgreSqlS3ConfigurationRequired", 2);
@@ -86,11 +88,14 @@ internal static class V8PostgreSqlWriterOperatorCommand
                 || parsed.Scheme is not ("https" or "http") || parsed.UserInfo.Length != 0 || parsed.Query.Length != 0 || parsed.Fragment.Length != 0))
                 return Refuse("InvalidEndpoint", 2);
             await using var db = Open(options.Database.ConnectionString);
-            await using var candidate = new S3StorageProvider(storage.BucketOrContainer!, storage.RegionOrConnectionString ?? "us-east-1",
-                storage.EndpointOverride, storage.PathPrefix, storage.S3ConditionalRequests, storage.EnableImmutableCreate);
+            await using var candidate = new S3StorageProvider(v8Location.Bucket, storage.RegionOrConnectionString ?? "us-east-1",
+                storage.EndpointOverride, v8Location.Prefix, storage.S3ConditionalRequests, storage.EnableImmutableCreate);
+            await using var legacy = mixedOptions.Enabled ? V8MixedStorageConfiguration.OpenLegacy(options) : null;
+            V8MixedLegacyStorageSet? mixed = legacy is null ? null : new(legacy, null, V8MixedStorageConfiguration.Budget(mixedOptions));
+            mixed?.ValidateLive(candidate);
             if (action == Inspect)
             {
-                var read = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db, candidate, cancel.Token);
+                var read = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db, candidate, cancel.Token, mixed);
                 if (read is null) return Refuse("NoWriterAdmission", 3);
                 Console.WriteLine(JsonSerializer.Serialize(new { deploymentId = read.Value.State.DeploymentId,
                     writerId = read.Value.State.WriterId, revision = read.Value.State.Revision, storageMatches = read.Value.Matches }));
@@ -115,11 +120,13 @@ internal static class V8PostgreSqlWriterOperatorCommand
             }
             await using var retainedDb = Open(Environment.GetEnvironmentVariable("CISTANAS_V8_RETAINED_PG_CONNECTION"));
             var retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory)));
+            if (mixed is not null)
+                mixed = mixed with { Retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, "legacy-objects"))) };
             if (action == Prepare)
                 await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(retainedDb, retained, db, candidate, cuts, true, budget,
-                    cancel.Token, flags.Contains(Compatible), options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs);
+                    cancel.Token, flags.Contains(Compatible), options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs, mixed);
             else if (!await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(db, candidate, retainedDb, retained,
-                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible), prior, options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs)) return Refuse("ExactFreshActivePairRequired", 3);
+                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible), prior, options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs, mixed)) return Refuse("ExactFreshActivePairRequired", 3);
             Console.WriteLine(JsonSerializer.Serialize(new { prepared = action == Prepare, closed = action == Close,
                 volumes = cuts.Count, ordinaryWriterStarted = false, retainedSourceUnchanged = true }));
             return 0;

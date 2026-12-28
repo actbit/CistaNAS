@@ -1601,6 +1601,11 @@ jobs:
           grep -F 'V8_PG_LOGICAL_CUT LIVE_INDEPENDENT_EQUAL CLAIM_EXCLUDED QUARANTINE_ROW_CHANGE_REFUSED SOURCE_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_MIXED_LEGACY_PG_LOGICAL_CUT INDEPENDENT_RESTORE_EQUAL LEGACY_ACCOUNT_CHANGE_REFUSED V8_CUT_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_MIXED_TRIPLE_CLAIM DISTINCT_BUCKETS SHARED_PG TORN_MARKER_REFUSED ORDINARY_EXCLUSIVE_REFUSED ACTIVE_RESTART_REFUSED STALE_LEGACY_REFUSED FRESH_JOINT_CLOSE' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_EXISTING_V7_ORDINARY_HTTPS_SEEDED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_MIXED_RETAINED_V7_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_MIXED_RETAINED_V8_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_ORDINARY_STOCK_REFUSED DB_ONLY STORAGE_ONLY' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_COMPATIBLE_WRITER_EXPLICIT PER_INSTANCE NO_FIXTURE_BYPASS NO_REPLACE CANONICAL_DISABLED ORDINARY_DISABLED' artifacts/test-results/multi-pg-seaweed.trx

@@ -394,7 +394,9 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
 // ---- Service 層 DI 登録 ----
 if (normalWriter is not null)
 {
-    builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
+    if (normalWriter is { MixedLegacyCoexistence: true, LegacyStorage: { } admittedLegacy })
+        builder.Services.AddCistaNasServices(cista, admittedLegacy).AddMixedV8ControlServices();
+    else builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
     if (normalWriter.VaultClaim is not null) builder.Services.AddScoped<V8PasswordVaultStore>();
 }
 else if (firstCommission is not null)
@@ -503,6 +505,21 @@ if (firstCommission is not null)
 if (normalRead is not null || normalWriter is not null)
 {
     bool existingControls = normalWriter?.ExistingVolumeControlPlane == true;
+    bool mixedLegacy = normalWriter?.MixedLegacyCoexistence == true;
+    if (mixedLegacy)
+    {
+        await V8MixedLegacyRuntime.PrepareAsync(app.Services, cista, CancellationToken.None);
+        // Both legacy and V8 requests, including auth/streaming, must drain
+        // together before the exact active triple is retained for offline close.
+        var mixedDrain = normalWriter!.Drain;
+        app.Lifetime.ApplicationStopping.Register(mixedDrain.StopAccepting);
+        app.Use(async (context, next) =>
+        {
+            using var lease = mixedDrain.TryEnter();
+            if (lease is null) { context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable; return; }
+            await next(context);
+        });
+    }
     if (normalWriter is not null)
         app.Use(async (ctx, next) =>
         {
@@ -524,30 +541,41 @@ if (normalRead is not null || normalWriter is not null)
                 ServeUnknownFileTypes = true,
                 DefaultContentType = "application/octet-stream",
             }));
-        app.MapV8NormalBrowserPages(existingControls);
+        app.MapV8NormalBrowserPages(existingControls, mixedLegacy: mixedLegacy);
     }
     app.UseRouting();
     app.UseCors();
     app.UseAuthentication();
     app.UseRateLimiter();
+    if (mixedLegacy) V8MixedLegacyRuntime.UseLegacyGuards(app);
     app.UseAuthorization();
     var normalApi = app.MapGroup("/api/v1");
-    ApiEndpoints.MapLogin(normalApi);
-    // Normal clients probe setup before login and the legacy list after login.
-    // This isolated V8 profile intentionally publishes no legacy volume or setup mutation.
-    normalApi.MapGet("/auth/has-users", async (AccountService accounts, HttpContext ctx) =>
+    if (mixedLegacy)
     {
-        ctx.Response.Headers.CacheControl = "no-store";
-        return ctx.Request.IsHttps ? Results.Ok(new { hasUsers = await accounts.HasAnyUsersAsync() }) : Results.BadRequest();
-    }).AllowAnonymous().RequireRateLimiting("auth");
-    normalApi.MapGet("/volumes", async (UserManager<ApplicationUser> accounts, HttpContext ctx) =>
+        // One account/login, existing legacy route implementations and storage.
+        // V8 uses a separate explicit provider below, never legacy's unkeyed DI.
+        app.MapCistaNasApi(normalApi);
+        app.MapGroup("/api").MapV7Api();
+        app.MapV8MixedBrowserFallback();
+    }
+    else
     {
-        ctx.Response.Headers.CacheControl = "no-store";
-        if (!ctx.Request.IsHttps) return Results.BadRequest();
-        if (await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx) is null) return Results.Unauthorized();
-        return Results.Ok(Array.Empty<object>());
-    }).RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
-      .RequireRateLimiting("api");
+        ApiEndpoints.MapLogin(normalApi);
+        // Exclusive verified V8 intentionally retains the empty legacy list.
+        normalApi.MapGet("/auth/has-users", async (AccountService accounts, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            return ctx.Request.IsHttps ? Results.Ok(new { hasUsers = await accounts.HasAnyUsersAsync() }) : Results.BadRequest();
+        }).AllowAnonymous().RequireRateLimiting("auth");
+        normalApi.MapGet("/volumes", async (UserManager<ApplicationUser> accounts, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest();
+            if (await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx) is null) return Results.Unauthorized();
+            return Results.Ok(Array.Empty<object>());
+        }).RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
+          .RequireRateLimiting("api");
+    }
     Guid deployment = normalWriter?.DeploymentId ?? normalRead!.DeploymentId;
     IStorageProvider objects = normalWriter?.Storage ?? normalRead!.Storage;
     // A local writer can mutate files in existing independently pinned volumes;
@@ -600,11 +628,25 @@ if (normalRead is not null || normalWriter is not null)
             app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: normalWriter.AdmissionLimits.Delta);
         }
     }
-    await app.RunAsync();
-    if (normalWriter is not null)
+    if (mixedLegacy)
     {
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-        await normalWriter.CloseAfterHostStoppedAsync(stop.Token);
+        try
+        {
+            await app.StartAsync();
+            await app.WaitForShutdownAsync();
+            using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+            await V8MixedLegacyRuntime.StopAsync(app, normalWriter!, stop.Token);
+        }
+        finally { await app.DisposeAsync(); }
+    }
+    else
+    {
+        await app.RunAsync();
+        if (normalWriter is not null)
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+            await normalWriter.CloseAfterHostStoppedAsync(stop.Token);
+        }
     }
     return;
 }

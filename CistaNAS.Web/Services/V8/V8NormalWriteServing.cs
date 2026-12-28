@@ -18,7 +18,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
     V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false,
     V8PostgreSqlWriterAdmission.State? dynamicClaim = null, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? dynamicPins = null,
-    V8PostgreSqlWriterAdmission.State? vaultClaim = null, bool requireSignedVolumeCreationProofs = false) : IAsyncDisposable
+    V8PostgreSqlWriterAdmission.State? vaultClaim = null, bool requireSignedVolumeCreationProofs = false,
+    V8MixedLegacyStorageSet? mixedLegacy = null) : IAsyncDisposable
 {
     internal Guid DeploymentId => deployment;
     internal V8SequentialWriterDrain Drain => drain;
@@ -26,14 +27,18 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     internal int Port => port;
     internal bool IsNormalHttps => normalHttps;
     internal bool ExistingVolumeControlPlane => existingVolumeControlPlane;
+    internal bool MixedLegacyCoexistence => mixedLegacy is not null;
+    internal IStorageProvider? LegacyStorage => mixedLegacy?.Live;
     internal bool DynamicSignedVolumeCreation => dynamicClaim is not null && dynamicPins is not null;
     internal V8PostgreSqlWriterAdmission.State? VaultClaim => vaultClaim;
     internal const string StrictSignedOwnerMode = "verified-normal-writer-strict-signed-volume-control-v1";
     internal const string StrictSignedVaultMode = "verified-normal-writer-strict-signed-volume-vault-control-v1";
+    internal const string MixedSignedOwnerMode = "verified-normal-writer-mixed-strict-signed-volume-control-v1";
+    internal const string MixedSignedVaultMode = "verified-normal-writer-mixed-strict-signed-volume-vault-control-v1";
     internal string? SignedOwnerMode => DynamicSignedVolumeCreation ? requireSignedVolumeCreationProofs
-        ? StrictSignedOwnerMode : "verified-normal-writer-signed-volume-control-v1" : null;
+        ? MixedLegacyCoexistence ? MixedSignedOwnerMode : StrictSignedOwnerMode : "verified-normal-writer-signed-volume-control-v1" : null;
     internal string? VaultOwnerMode => vaultClaim is null ? null : DynamicSignedVolumeCreation
-        ? requireSignedVolumeCreationProofs ? StrictSignedVaultMode : "verified-normal-writer-signed-volume-vault-control-v1"
+        ? requireSignedVolumeCreationProofs ? MixedLegacyCoexistence ? MixedSignedVaultMode : StrictSignedVaultMode : "verified-normal-writer-signed-volume-vault-control-v1"
         : "verified-normal-writer-existing-vault-control-v1";
     internal V8SlotSignerPin? FindPinnedOwner(string ownerId)
     {
@@ -56,12 +61,21 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     internal AppDbContext Open() => open();
     internal V8NormalWriterAdmissionLimits AdmissionLimits => limits;
     internal Task CloseAfterHostStoppedAsync(CancellationToken ct) => close(ct);
-    public ValueTask DisposeAsync() => ownedStorage?.DisposeAsync() ?? ValueTask.CompletedTask;
+    public async ValueTask DisposeAsync()
+    {
+        try { if (ownedStorage is not null) await ownedStorage.DisposeAsync(); }
+        finally { if (mixedLegacy?.Live is IAsyncDisposable legacy) await legacy.DisposeAsync(); }
+    }
 
     internal static async Task<V8NormalWriteServing?> TryPrepareAsync(IConfiguration configuration, CistaNasOptions options,
         CancellationToken ct = default)
     {
         var mode = options.V8.NormalPostgreSqlWriteServing;
+        var v8Location = V8MixedStorageConfiguration.ResolveV8(options);
+        if (V8MixedStorageConfiguration.HasConfiguration(options.V8.NormalLocalWriteServing.MixedLegacy)
+            || V8MixedStorageConfiguration.HasConfiguration(options.V8.NormalHttpsWriteServing.MixedLegacy)
+            || mode.MixedLegacy.Enabled && (!mode.Enabled || !mode.RequireSignedVolumeCreationProofs || !options.V7.Enabled))
+            throw new InvalidOperationException("Mixed legacy serving requires the strict prepared PostgreSQL writer and V7 capability.");
         if (options.V8.NormalLocalWriteServing.RequireSignedVolumeCreationProofs || options.V8.NormalHttpsWriteServing.RequireSignedVolumeCreationProofs
             || mode.RequireSignedVolumeCreationProofs && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled || !mode.DynamicSignedVolumeCreationEnabled)
             || options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled
@@ -82,8 +96,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             || !mode.PreviousWritersStopped || options.V8.DeploymentId == Guid.Empty
             || !string.Equals(options.Storage.Provider, "s3", StringComparison.OrdinalIgnoreCase)
             || !options.Storage.EnableImmutableCreate || !options.Storage.S3ConditionalRequests.PutIfNoneMatch || !options.Storage.S3ConditionalRequests.PutIfMatch
-            || string.IsNullOrWhiteSpace(options.Storage.BucketOrContainer) || string.IsNullOrWhiteSpace(options.Storage.PathPrefix)
-            || options.Storage.PathPrefix.Trim('/').Length == 0 || options.Storage.PathPrefix != options.Storage.PathPrefix.Trim()
+            || string.IsNullOrWhiteSpace(v8Location.Bucket) || string.IsNullOrWhiteSpace(v8Location.Prefix)
+            || v8Location.Prefix.Trim('/').Length == 0 || v8Location.Prefix != v8Location.Prefix.Trim()
             || (!string.IsNullOrEmpty(options.Storage.EndpointOverride) != mode.CompatibleS3OptIn)
             || !string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
             || options.Backup.Enabled || options.Database.CanonicalServerPasswordWrapsEnabled || options.Database.E2eeAuthoritativeVolumes.Count != 0
@@ -131,20 +145,28 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         if (string.IsNullOrWhiteSpace(pg.Database) || string.IsNullOrWhiteSpace(pg.Host)) throw new InvalidDataException("Explicit PostgreSQL database and host required.");
         AppDbContext OpenPg() => new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(pg.ConnectionString,
             m => m.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options);
-        var storage = new S3StorageProvider(options.Storage.BucketOrContainer!, options.Storage.RegionOrConnectionString ?? "us-east-1",
-            options.Storage.EndpointOverride, options.Storage.PathPrefix, options.Storage.S3ConditionalRequests, true);
+        var storage = new S3StorageProvider(v8Location.Bucket, options.Storage.RegionOrConnectionString ?? "us-east-1",
+            options.Storage.EndpointOverride, v8Location.Prefix, options.Storage.S3ConditionalRequests, true);
+        S3StorageProvider? legacyStorage = null;
         try
         {
+            V8MixedLegacyStorageSet? mixed = null;
+            if (mode.MixedLegacy.Enabled)
+            {
+                legacyStorage = V8MixedStorageConfiguration.OpenLegacy(options);
+                mixed = new(legacyStorage, null, V8MixedStorageConfiguration.Budget(mode.MixedLegacy));
+                mixed.ValidateLive(storage);
+            }
             // Do not initialize, migrate, qualify or touch an unprepared pair.
             await using var db = OpenPg();
             var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct, allowSignedExtensions: mode.DynamicSignedVolumeCreationEnabled, requireSignedVolumeCreationProofs: mode.RequireSignedVolumeCreationProofs);
-            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn, mode.RequireSignedVolumeCreationProofs, futureCiphertextHeadroom)
+            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn, mode.RequireSignedVolumeCreationProofs, futureCiphertextHeadroom, mixed)
                 ?? throw new InvalidOperationException("The matching closed PostgreSQL V8 writer admission was refused.");
             async Task RetainActiveAfterDrain(CancellationToken stop)
             {
                 await claim.Drain.StopAndDrainAsync(stop);
                 await using var check = OpenPg();
-                if (!await V8PostgreSqlWriterAdmission.MatchesAsync(check, storage, claim.Active, stop))
+                if (!await V8PostgreSqlWriterAdmission.MatchesAsync(check, storage, claim.Active, stop, mixed))
                     throw new InvalidOperationException("The drained PostgreSQL V8 writer admission is uncertain.");
                 // A PostgreSQL writer cannot legitimately publish a fresh
                 // independent pg_dump/restore inside this shutdown callback.
@@ -155,8 +177,13 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
                 host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
                 storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled,
                 mode.DynamicSignedVolumeCreationEnabled ? claim.Active : null, mode.DynamicSignedVolumeCreationEnabled ? cuts : null,
-                mode.PasswordVaultControlPlaneEnabled ? claim.Active : null, mode.RequireSignedVolumeCreationProofs);
+                mode.PasswordVaultControlPlaneEnabled ? claim.Active : null, mode.RequireSignedVolumeCreationProofs, mixed);
         }
-        catch { await storage.DisposeAsync(); throw; }
+        catch
+        {
+            try { await storage.DisposeAsync(); }
+            finally { if (legacyStorage is not null) await legacyStorage.DisposeAsync(); }
+            throw;
+        }
     }
 }

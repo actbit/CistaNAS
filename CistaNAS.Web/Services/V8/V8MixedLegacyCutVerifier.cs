@@ -72,6 +72,43 @@ internal static class V8MixedLegacyCutVerifier
         return new(Convert.ToHexString(setHash.GetHashAndReset()), initial.Length, total);
     }
 
+    // The caller owns an empty, private stage directory. This copies every
+    // legacy object except the separately verified authority marker, never
+    // modifies the source, and independently re-reads both inventories.
+    internal static async Task<ObjectsCut> CopyStoppedObjectsAsync(IStorageProvider source,
+        string newDirectory, V8PairVerificationBudget budget, CancellationToken ct = default)
+    {
+        if (Directory.Exists(newDirectory) || File.Exists(newDirectory))
+            throw new InvalidDataException("An absent private legacy stage path is required.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(budget.PerVerificationTimeout);
+        var stop = deadline.Token;
+        var before = await ComputeObjectsAsync(source, budget.MaxCiphertextBytes, stop);
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(newDirectory);
+        else Directory.CreateDirectory(newDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        long copied = 0;
+        foreach (string key in await ReadKeysAsync(source, stop))
+        {
+            string path = Path.GetFullPath(Path.Combine(newDirectory, key.Replace('/', Path.DirectorySeparatorChar)));
+            if (!V8NormalReadAdmission.Within(path, newDirectory))
+                throw new InvalidDataException("Legacy object escaped the stage.");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using var sink = new HashSink(budget.MaxCiphertextBytes - copied, file);
+            if (!await source.CopyToAsync(key, sink, stop))
+                throw new InvalidDataException("A legacy object disappeared while copying.");
+            copied = checked(copied + sink.Length);
+            await file.FlushAsync(stop);
+            file.Flush(flushToDisk: true);
+        }
+        var retained = await ComputeObjectsAsync(new LocalStorageProvider(newDirectory), budget.MaxCiphertextBytes, stop);
+        var after = await ComputeObjectsAsync(source, budget.MaxCiphertextBytes, stop);
+        if (before != retained || before != after || copied != before.Bytes)
+            throw new InvalidDataException("The copied legacy object cut differs.");
+        return retained;
+    }
+
     private static async Task<string[]> ReadKeysAsync(IStorageProvider storage, CancellationToken ct)
     {
         IReadOnlyList<string> keys;

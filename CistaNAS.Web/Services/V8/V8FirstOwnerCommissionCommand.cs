@@ -54,6 +54,8 @@ internal static class V8FirstOwnerCommissionCommand
                 return Refuse("InvalidPublicDraftOrIndependentPin", 2);
             var options = new ConfigurationBuilder().AddEnvironmentVariables().Build().GetSection("CistaNas").Get<CistaNasOptions>()
                 ?? throw new InvalidDataException("Explicit target configuration required.");
+            if (V8MixedStorageConfiguration.HasConfiguration(options.V8.NormalPostgreSqlWriteServing.MixedLegacy))
+                return Refuse("MixedFirstOwnerRequiresIsolatedHttpsCommission", 2);
             var storage = options.Storage;
             if (!string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(storage.Provider, "s3", StringComparison.OrdinalIgnoreCase)

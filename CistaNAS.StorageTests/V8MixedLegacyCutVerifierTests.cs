@@ -25,6 +25,14 @@ public sealed class V8MixedLegacyCutVerifierTests
             var before = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(source, bytes);
             Assert.Equal(3, before.Objects); Assert.Equal(bytes, before.Bytes);
             Assert.Equal(before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restored, bytes));
+            string copied = Path.Combine(root.FullName, "verified-copy");
+            var budget = new V8PairVerificationBudget(bytes, TimeSpan.FromSeconds(20));
+            Assert.Equal(before, await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(source, copied, budget));
+            Assert.Equal(before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(new LocalStorageProvider(copied), bytes));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(source, copied, budget));
+            string insufficient = Path.Combine(root.FullName, "insufficient");
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(source, insufficient, new V8PairVerificationBudget(bytes - 1, TimeSpan.FromSeconds(20))));
+            Assert.False(Directory.Exists(insufficient));
             // Qualification metadata is never accepted in detached retained copies.
             await restored.WriteAsync(".v8-writer-admission.probe", new MemoryStream("V8P1"u8.ToArray()));
             await Assert.ThrowsAsync<InvalidDataException>(() => V8MixedLegacyCutVerifier.ComputeObjectsAsync(restored, bytes));

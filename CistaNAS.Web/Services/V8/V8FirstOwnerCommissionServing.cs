@@ -53,6 +53,7 @@ internal sealed class V8FirstOwnerCommissionServing(Guid deployment, V8SlotSigne
         var mode = options.V8.FirstOwnerCommissionServing;
         if (!mode.Enabled) return null;
         var storageOptions = options.Storage;
+        var v8Location = V8MixedStorageConfiguration.ResolveV8(options);
         if (!mode.PreviousWritersStopped || options.V8.DeploymentId == Guid.Empty || !V8ContactIdentity.IsUserId(mode.OwnerId)
             || mode.OwnerFingerprint is not { Length: 64 } || !mode.OwnerFingerprint.All(Uri.IsHexDigit)
             || options.V8.NormalReadServing.Enabled || options.V8.NormalLocalWriteServing.Enabled || options.V8.NormalHttpsWriteServing.Enabled
@@ -61,8 +62,8 @@ internal sealed class V8FirstOwnerCommissionServing(Guid deployment, V8SlotSigne
             || options.Database.E2eeAuthoritativeVolumes.Count != 0 || !string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
             || !string.Equals(storageOptions.Provider, "s3", StringComparison.OrdinalIgnoreCase) || !storageOptions.EnableImmutableCreate
             || !storageOptions.S3ConditionalRequests.PutIfNoneMatch || !storageOptions.S3ConditionalRequests.PutIfMatch
-            || string.IsNullOrWhiteSpace(storageOptions.BucketOrContainer) || string.IsNullOrWhiteSpace(storageOptions.PathPrefix)
-            || storageOptions.PathPrefix.Trim('/').Length == 0 || storageOptions.PathPrefix != storageOptions.PathPrefix.Trim()
+            || string.IsNullOrWhiteSpace(v8Location.Bucket) || string.IsNullOrWhiteSpace(v8Location.Prefix)
+            || v8Location.Prefix.Trim('/').Length == 0 || v8Location.Prefix != v8Location.Prefix.Trim()
             || (!string.IsNullOrEmpty(storageOptions.EndpointOverride) != mode.CompatibleS3OptIn)
             || string.IsNullOrWhiteSpace(options.Database.ConnectionString) || mode.ListenPort is < 1024 or > 65535
             || System.Text.Encoding.UTF8.GetByteCount(options.Jwt.SigningKey ?? "") < 32
@@ -92,10 +93,18 @@ internal sealed class V8FirstOwnerCommissionServing(Guid deployment, V8SlotSigne
         var pg = new NpgsqlConnectionStringBuilder(options.Database.ConnectionString) { Pooling = false };
         if (string.IsNullOrWhiteSpace(pg.Database) || string.IsNullOrWhiteSpace(pg.Host)) throw new InvalidDataException("Explicit PostgreSQL target required.");
         var pin = new V8SlotSignerPin(mode.OwnerId, mode.OwnerFingerprint.ToUpperInvariant());
-        var provider = new S3StorageProvider(storageOptions.BucketOrContainer!, storageOptions.RegionOrConnectionString ?? "us-east-1",
-            storageOptions.EndpointOverride, storageOptions.PathPrefix, storageOptions.S3ConditionalRequests, true);
+        var provider = new S3StorageProvider(v8Location.Bucket, storageOptions.RegionOrConnectionString ?? "us-east-1",
+            storageOptions.EndpointOverride, v8Location.Prefix, storageOptions.S3ConditionalRequests, true);
         try
         {
+            if (options.V8.NormalPostgreSqlWriteServing.MixedLegacy.Enabled)
+            {
+                // Commissioning remains isolated and does not serve or mutate
+                // legacy data. Both stores must be unclaimed and distinct.
+                await using var old = V8MixedStorageConfiguration.OpenLegacy(options);
+                new V8MixedLegacyStorageSet(old, null, V8MixedStorageConfiguration.Budget(options.V8.NormalPostgreSqlWriteServing.MixedLegacy)).ValidateLive(provider);
+                await RequireUnclaimedStorageAsync(old, ct);
+            }
             await RequireUnclaimedStorageAsync(provider, ct);
             await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(pg.ConnectionString,
                 b => b.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options);
