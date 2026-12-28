@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-regression-20261228' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))

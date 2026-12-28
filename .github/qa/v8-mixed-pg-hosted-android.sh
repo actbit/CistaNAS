@@ -2,7 +2,7 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-[[ "${GITHUB_REF:-}" == refs/heads/qa/v8-mixed-pg-hosted-android || "${GITHUB_REF:-}" == refs/heads/qa/v8-android-private-storage-audit || ( "${GITHUB_REF:-}" == refs/heads/master && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ) ]]
+[[ "${GITHUB_REF:-}" == refs/heads/qa/v8-mixed-pg-hosted-android || "${GITHUB_REF:-}" == refs/heads/qa/v8-android-private-storage-audit || "${GITHUB_REF:-}" == refs/heads/qa/v8-regression-20261228 || ( "${GITHUB_REF:-}" == refs/heads/master && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ) ]]
 test "${RUNNER_OS:-}" = Linux
 test -r /dev/kvm && test -w /dev/kvm
 adb="$ANDROID_HOME/platform-tools/adb"
