@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries]
   workflow_dispatch:
 permissions:
   contents: read
@@ -118,6 +118,10 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB
+            export CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES=1
+            pages=96 bytes=100663296 candidates=128
           fi
           df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
@@ -132,6 +136,14 @@ jobs:
             grep -E "V8_DENSE_LINUX_NATIVE_G${generation}_SHA [0-9A-F]{64} ITERATION=[0-2] BYTES=${bytes}" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           done
           grep -F 'V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
+            for risk in $(seq -w 001 008); do
+              for iteration in 0 1 2; do
+                grep -E "V8_RISK_NATIVE_SIZE ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64} ITERATION=${iteration} EOF" artifacts/test-results/pg-mixed-linux-native-gui.trx
+              done
+              grep -E "V8_RISK_NATIVE_SIZE_RESTORED ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+            done
+          fi
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()

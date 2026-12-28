@@ -52,7 +52,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
-    internal const int PracticalRoots = 8;
+    internal static int PracticalRoots
+    {
+        get
+        {
+#if CISTANAS_PG_BROWSER_QA
+            // Eight size boundary files plus the existing sparse file in one
+            // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeBoundaryRequested) return 9;
+#endif
+            return 8;
+        }
+    }
     internal static long PracticalMaxLength
     {
         get

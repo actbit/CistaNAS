@@ -1267,8 +1267,46 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
                                     .ListAsync(deployment, nativeVolume, 1, owner, null, liveRead.Token));
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
-                                var entry = Assert.Single(names.Entries);
-                                Assert.Equal(nativeName, entry.RelativePath);
+                                bool boundaries = linux && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
+                                Assert.Equal(boundaries ? 9 : 1, names.Entries.Count);
+                                var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
+                                if (boundaries)
+                                {
+                                    for (int i = 0; i < V8StockPgNativeGuiQualification.NativeBoundaryLengths.Length; i++)
+                                    {
+                                        var boundary = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeBoundaryName(i));
+                                        var bscope = Assert.IsType<V8PinnedReadScope>(boundary.FileScope);
+                                        Assert.Equal(1, bscope.ContentGeneration);
+                                        byte[] oracle = V8StockPgNativeGuiQualification.NativeBoundaryOracle(i);
+                                        var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
+                                            .DescribeNamedOwnForAccountAsync(bscope, owner, liveRead.Token));
+                                        Assert.Equal(Math.Max(1, (oracle.Length + 1048575) / 1048576), descriptor.Objects.Count);
+                                        var blayout = V8ReadManifestCommitment.OpenVerifiedLayout(bscope, boundary.VerifiedMetadata!, descriptor.Dek,
+                                            group, descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                        using var breader = V8PinnedFileReader.Open(bscope, blayout, group, async (request, target, ct) =>
+                                        {
+                                            byte[] data = Assert.IsType<byte[]>(await actualV8.ReadAsync(
+                                                V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
+                                            data.AsSpan().CopyTo(target.Span); return new(request, data.Length);
+                                        }, liveRead.Token);
+                                        Assert.Equal(oracle.LongLength, breader.Length);
+                                        // Validate even the authenticated empty chunk; not merely the empty stream SHA.
+                                        for (int ordinal = 0; ordinal < descriptor.Objects.Count; ordinal++)
+                                        {
+                                            int at = ordinal * 1048576;
+                                            int count = Math.Min(1048576, oracle.Length - at);
+                                            Assert.True(await breader.MatchesVerifiedChunkAsync(ordinal, oracle.AsMemory(at, count), liveRead.Token));
+                                        }
+                                        byte[] actual = new byte[oracle.Length];
+                                        for (int at = 0; at < actual.Length;)
+                                        {
+                                            int count = await breader.ReadAsync(at, actual.AsMemory(at), liveRead.Token);
+                                            Assert.InRange(count, 1, actual.Length - at); at += count;
+                                        }
+                                        Assert.Equal(oracle, actual);
+                                        Console.WriteLine($"V8_RISK_NATIVE_SIZE_RESTORED ID=R-{i + 1:D3} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+                                    }
+                                }
                                 var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
                                 Assert.Equal(3, scope.ContentGeneration);
                                 var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
