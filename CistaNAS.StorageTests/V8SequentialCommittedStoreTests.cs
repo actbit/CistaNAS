@@ -2481,9 +2481,21 @@ public sealed class V8SequentialCommittedStoreTests
                         Console.WriteLine($"V8_DELTA_EXPANDED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA={Convert.ToHexString(finalHash)}");
                     }
                     var oldMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
+                    string expandedHistoryMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
+                    string namedTerminalMigration = pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment";
+                    // This fixture exercises the expanded history guard, not the new
+                    // named terminal guard. Roll back its unrelated empty additive
+                    // migration explicitly, then compare the exact historical schema.
+                    Assert.False(await historyPair.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.NamedInitialAbandonedInventorySha256 != null));
+                    var historyMigrator = historyPair.Database.GetService<IMigrator>();
+                    await historyMigrator.MigrateAsync(expandedHistoryMigration);
+                    Assert.Equal(new[] { namedTerminalMigration }, await historyPair.Database.GetPendingMigrationsAsync());
                     var applied = (await historyPair.Database.GetAppliedMigrationsAsync()).ToArray();
-                    await Assert.ThrowsAnyAsync<DbException>(() => historyPair.Database.GetService<IMigrator>().MigrateAsync(oldMigration));
+                    await Assert.ThrowsAnyAsync<DbException>(() => historyMigrator.MigrateAsync(oldMigration));
                     Assert.Equal(applied, await historyPair.Database.GetAppliedMigrationsAsync());
+                    Assert.Equal(new[] { namedTerminalMigration }, await historyPair.Database.GetPendingMigrationsAsync());
+                    await historyPair.Database.MigrateAsync(login.Token);
+                    Assert.Empty(await historyPair.Database.GetPendingMigrationsAsync());
                     Assert.Equal(copy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(historyPair, restoreObjects, cut, pin, login.Token));
                     Console.WriteLine($"V8_DELTA_EXPANDED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_DOWNGRADE_REFUSED_HISTORY_RETAINED");
                 }
