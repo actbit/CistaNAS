@@ -108,6 +108,27 @@ internal static class V8MixedStockBrowserQualification
         await Fill("#v8-volume-password", pass);
         await page.Locator("#v8-owner-unlock").ClickAsync();
         await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 0", new() { Timeout = timeout });
+        // Actual user file selection with a size one byte over the configured
+        // initial-file limit. Nothing is read or reserved by preparation.
+        var oversizedDir = Directory.CreateTempSubdirectory("v8-mixed-capacity-ui-");
+        string oversizedPath = Path.Combine(oversizedDir.FullName, "oversized-synthetic.bin");
+        try
+        {
+            await using (var oversized = File.Create(oversizedPath))
+                oversized.SetLength(V8MixedStockProtocolQualification.PracticalMaxLength + 1);
+            await page.Locator("#v8-owner-upload").SetInputFilesAsync(oversizedPath);
+            await Fill("#v8-volume-password", pass);
+            await Fill("#v8-owner-upload-signing-password", signing);
+            int beforeOversized = Volatile.Read(ref signedWrites);
+            await page.Locator("#v8-owner-upload-root").ClickAsync();
+            await page.GetByText("選択したファイルは 33,554,433 バイトですが、新規1ファイルの上限は 33,554,432 バイトです（予約枠 残り 8/8 件）。保存予約は開始していません。",
+                new() { Exact = true }).WaitForAsync(new() { Timeout = timeout });
+            await Assertions.Expect(page.Locator("#v8-owner-upload-prepared")).ToHaveCountAsync(0);
+            Assert.Equal(beforeOversized, Volatile.Read(ref signedWrites));
+            await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 0", new() { Timeout = timeout });
+            Console.WriteLine("V8_MIXED_BROWSER_INITIAL_CAPACITY_HINT EXACT_BYTES_ROOTS NO_WRITE");
+        }
+        finally { oversizedDir.Delete(recursive: true); }
         await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
             { Name = FileName, MimeType = "text/plain", Buffer = Oracle });
         await Fill("#v8-volume-password", pass);

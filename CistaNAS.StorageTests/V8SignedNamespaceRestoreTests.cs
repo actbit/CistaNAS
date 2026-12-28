@@ -2135,9 +2135,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         dynamicOwner, dynamicVolumeId, dynamicStop));
                                     Assert.Equal(0, filled.AvailableInitialRoots);
                                     using var overflowSigner = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(manyBase, enrollment.Salt, 1, deployment, pin);
-                                    await Assert.ThrowsAsync<InvalidDataException>(() => dynamicClient.PrepareNormalOwnerStreamWithCryptoAsync(dynamicOwner,
+                                    var rejected = await Assert.ThrowsAsync<V8InitialCapacityException>(() => dynamicClient.PrepareNormalOwnerStreamWithCryptoAsync(dynamicOwner,
                                         dynamicVolume, enrollment.Card, "normal-root-overflow.bin", 1, null, null, manyListing.CatalogRevision,
                                         manyGroup, overflowSigner, dynamicStop, dynamicStop));
+                                    Assert.Equal(V8InitialCapacityFailure.NoReservationSlots, rejected.Failure);
+                                    Assert.Equal(0, rejected.AvailableRoots);
+                                    Assert.Equal(filled.InitialRootLimit, rejected.RootLimit);
+                                    Assert.Equal(filled.MaxNewPlainLength, rejected.MaxBytes);
                                     Console.WriteLine($"V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES={newRootOracle.Count} OVERFLOW_REFUSED FULL_SHA={Convert.ToHexString(groupHash.GetHashAndReset())}");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(manyBase); CryptographicOperations.ZeroMemory(manyGroup); }

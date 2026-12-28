@@ -1100,6 +1100,8 @@ jobs:
           grep -E 'V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_MIXED_BROWSER_DEFAULT OLD_V7_VISIBLE LEGACY_CREATE_EXPLICIT SIGNED_V8_CREATE_UPLOAD_PREVIEW NO_LEGACY_WRITES' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_MIXED_BROWSER_INITIAL_CAPACITY_HINT EXACT_BYTES_ROOTS NO_WRITE' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_MIXED_NEW_FILE_CAPACITY_CHANGED_BEFORE_CONFIRM NO_BODY NO_WRITE' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_MIXED_BROWSER_RAM_SESSION_LOGOUT_RELOGIN_RELOAD NO_PREVIEW_OR_PIN_REUSE ONLY_NUMERIC_PREFERENCES NO_NEW_INDEXEDDB' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_MIXED_BROWSER_RESTORED_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_MIXED_PRACTICAL_ROOTS COUNT=8 SPARSE_G3_ONE_STAGE OVERFLOW_NO_WRITE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx

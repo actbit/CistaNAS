@@ -112,6 +112,11 @@ public partial class V8OwnerSaveWindow
                 ResetDraft(); ClearExisting();
                 Status.Text = "保存先または世代が変更されたため保存できませんでした。一覧を再取得してください。";
             }
+            else if (ex is V8InitialCapacityException capacity)
+            {
+                ResetDraft(); ClearExisting();
+                Status.Text = capacity.UserMessage;
+            }
             else if (ex is V8SparseForwardChangeBudgetException)
             {
                 ResetDraft(); ClearExisting();

@@ -214,7 +214,9 @@ public sealed partial class V8OwnerVolumesViewModel
                 or HttpRequestException or NotSupportedException or InvalidOperationException)
             {
                 if (!stop.IsCancellationRequested)
-                    op.Commit(() => FileStatus = "準備できませんでした。接続先、パスワード、ファイル名とサイズを確認してください。");
+                    op.Commit(() => FileStatus = ex is V8InitialCapacityException capacity
+                        ? capacity.UserMessage
+                        : "準備できませんでした。接続先、パスワード、ファイル名とサイズを確認してください。");
             }
             finally
             {
@@ -297,6 +299,11 @@ public sealed partial class V8OwnerVolumesViewModel
                 {
                     ResetFileSave();
                     FileStatus = "保存先または世代が変更されたため保存できませんでした。一覧を再取得してください。";
+                }
+                else if (ex is V8InitialCapacityException capacity)
+                {
+                    ResetFileSave();
+                    FileStatus = capacity.UserMessage;
                 }
                 else if (ex is V8SparseForwardChangeBudgetException)
                 {
