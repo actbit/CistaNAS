@@ -601,7 +601,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Assert.True(header.RequiresV7GroupTransport);
         var recipientWrap = header.UserKeys[Recipient].WrappedMasterKey;
         byte[] recipientKey = E2eeCrypto.MlKemUnwrap(recipientWrap.Nonce, recipientWrap.Ciphertext, recipientWrap.Tag,
-            Assert.IsType<byte[]>(recipientWrap.KemCiphertext), _recipientSeed!);
+            Assert.IsType<byte[]>(header.UserKeys[Recipient].KemCiphertext), _recipientSeed!);
         try
         {
             Assert.Equal(_legacyMaster, recipientKey);
