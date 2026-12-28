@@ -707,6 +707,30 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(10, inspected.UnstagedOrdinals);
                         Assert.Equal(anchor.ReservedCiphertextBytes, inspected.StillReservedCiphertextBytes);
                         Assert.Equal(priorReport.ReferencedCiphertextSetSha256, inspected.VerifiedReferenceSetSha256);
+                        string priorLogical = await V8StoppedNamedInitialLogicalCut.ComputeAsync(prior, null, login.Token);
+                        Assert.Equal(priorLogical, inspected.VerifiedLogicalCutSha256);
+                        Assert.Equal(priorLogical, await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, streamRequest, login.Token));
+
+                        // A different encrypted bootstrap wrap in an otherwise
+                        // identical same-cut prior can leave the reference report
+                        // unchanged. Exact logical DB comparison must still refuse.
+                        await RestoreCopyAsync("initial_prior_bad", "initial_inspection_prior");
+                        await using (var alteredPrior = Open(phase: "initial_prior_bad"))
+                        {
+                            var originalWrap = Assert.IsType<V8OwnerPasswordWrap>(JsonSerializer.Deserialize<V8OwnerPasswordWrap>(
+                                (await alteredPrior.V8VolumeAuthorities.AsNoTracking().SingleAsync()).OwnerPasswordWrappedGroupKey!));
+                            byte[] changedWrap = originalWrap.WrappedMasterKey.Ciphertext.ToArray();
+                            changedWrap[0] ^= 1;
+                            byte[] changedEnvelope = JsonSerializer.SerializeToUtf8Bytes(originalWrap with
+                            { WrappedMasterKey = originalWrap.WrappedMasterKey with { Ciphertext = changedWrap } });
+                            Assert.Equal(1, await alteredPrior.V8VolumeAuthorities.ExecuteUpdateAsync(
+                                u => u.SetProperty(v => v.OwnerPasswordWrappedGroupKey, changedEnvelope), login.Token));
+                            Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                                alteredPrior, inspectionObjects, inspectionCut, pin, login.Token));
+                            Assert.NotEqual(priorLogical, await V8StoppedNamedInitialLogicalCut.ComputeAsync(alteredPrior, null, login.Token));
+                            Assert.Null(await V8OfflineNamedInitialRecoveryInspection.InspectAsync(
+                                db, storage, alteredPrior, inspectionObjects, inspectionCut, pin, streamRequest, true, login.Token));
+                        }
 
                         // A separate disposable provider with exact committed bytes,
                         // plus an unexpected body at one candidate key, must refuse.
@@ -716,6 +740,76 @@ public sealed class V8SequentialCommittedStoreTests
                         using (var rogue = new MemoryStream(new byte[] { 1 }, writable: false))
                             Assert.True(await contaminated.TryCreateImmutableAsync(V8SequentialStagingService.ObjectKey(streamRequest, 0), rogue, login.Token));
                         Assert.Null(await Inspect(true, streamRequest, contaminated));
+
+                        // CertifyInitialInspection a separate pending database copied from the
+                        // synthetic source. The actual source provider remains
+                        // unchanged, and the original exact retry below still works.
+                        await RestoreCopyAsync("initial_cert");
+                        await using var inspectionTerminalDb = Open(phase: "initial_cert");
+                        Task<V8OfflineNamedInitialRecoveryInspection.Certification> CertifyInitialInspection(bool stopped, bool retained,
+                            V8SequentialReservation request) => V8OfflineNamedInitialRecoveryInspection.CertifyAsync(
+                                inspectionTerminalDb, storage, prior, inspectionObjects, inspectionCut, pin, request, stopped, retained, login.Token);
+                        Assert.Equal(V8OfflineNamedInitialRecoveryInspection.Certification.Refused, await CertifyInitialInspection(false, true, streamRequest));
+                        Assert.Equal(V8OfflineNamedInitialRecoveryInspection.Certification.Refused, await CertifyInitialInspection(true, false, streamRequest));
+                        Assert.Equal(V8OfflineNamedInitialRecoveryInspection.Certification.Refused,
+                            await CertifyInitialInspection(true, true, streamRequest with { InitialName = streamAlternate }));
+                        Assert.Equal(V8OfflineNamedInitialRecoveryInspection.Certification.Recorded, await CertifyInitialInspection(true, true, streamRequest));
+                        Assert.Equal(V8OfflineNamedInitialRecoveryInspection.Certification.AlreadyRecorded, await CertifyInitialInspection(true, true, streamRequest));
+                        var inspectionTerminalRow = Assert.Single(await inspectionTerminalDb.Set<V8SequentialAdmissionRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Equal(inspectionCut.CatalogRevision, inspectionTerminalRow.AbandonedCatalogRevision);
+                        Assert.Equal(inspectionCut.CatalogRevision, inspectionTerminalRow.AbandonedPriorRevision);
+                        Assert.Equal(inspectionCut.CatalogRevision, inspectionTerminalRow.AbsenceObservedCatalogRevision);
+                        Assert.Equal(Convert.FromHexString(priorReport.ReferencedCiphertextSetSha256!), inspectionTerminalRow.AbsenceObservedReferenceSetSha256);
+                        Assert.Equal(32, inspectionTerminalRow.NamedInitialAbandonedInventorySha256!.Length);
+                        Assert.Equal(Convert.FromHexString(priorLogical), inspectionTerminalRow.NamedInitialAbandonedLogicalCutSha256);
+                        Assert.Equal(anchor.ReservedCiphertextBytes, inspectionTerminalRow.ReservedCiphertextBytes);
+                        Assert.Null(inspectionTerminalRow.ReadyCommitSha256);
+                        Assert.Null(inspectionTerminalRow.AdmissionOnlyCreditCatalogRevision);
+                        Assert.Empty(await inspectionTerminalDb.Set<V8SequentialOrdinalRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalDb, storage, inspectionCut, pin, login.Token));
+                        // The old operation identity cannot be retried or staged
+                        // once terminal, and the independent prospective inspection
+                        // does not release its capacity.
+                        await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(
+                            inspectionTerminalDb, storage, owner, enableNamedInitial: true).CreateAsync(streamRequest));
+
+                        await RestoreCopyAsync("initial_cert_pair", "initial_cert");
+                        await using var inspectionTerminalPair = Open(phase: "initial_cert_pair");
+                        var inspectionTerminalObjects = new LocalStorageProvider(Path.Combine(root.FullName, "initial-terminal-pair-objects"), enableImmutableCreate: true);
+                        Assert.Equal(priorReport, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
+                            inspectionTerminalPair, storage, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(await V8StoppedNamedInitialLogicalCut.ComputeAsync(inspectionTerminalDb, null, login.Token),
+                            await V8StoppedNamedInitialLogicalCut.ComputeAsync(inspectionTerminalPair, null, login.Token));
+                        Console.WriteLine($"V8_NAMED_INITIAL_LOGICAL_CUT_{(seaweed ? "PG_SEAWEED" : "SQLITE")} MATCH_EXCEPT_EXACT_CANDIDATE CHANGED_WRAP_REFUSED FULL_POST_MARKER_DB_EQUAL");
+                        // The marker is not dropped on downgrade.
+                        string inspectionPreviousMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
+                        await Assert.ThrowsAnyAsync<DbException>(() => inspectionTerminalPair.Database.GetService<IMigrator>().MigrateAsync(inspectionPreviousMigration, login.Token));
+                        Assert.Empty(await inspectionTerminalPair.Database.GetPendingMigrationsAsync(login.Token));
+                        Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+
+                        // Marker digest and provider absence are independently
+                        // required even though no capacity credit is available.
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedInventorySha256, new byte[32]), login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedInventorySha256, inspectionTerminalRow.NamedInitialAbandonedInventorySha256), login.Token));
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedLogicalCutSha256, new byte[32]), login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedLogicalCutSha256, inspectionTerminalRow.NamedInitialAbandonedLogicalCutSha256), login.Token));
+                        using (var rogue = new MemoryStream(new byte[] { 1 }, writable: false))
+                            Assert.True(await inspectionTerminalObjects.TryCreateImmutableAsync(V8SequentialStagingService.ObjectKey(streamRequest, 0), rogue, login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Console.WriteLine($"V8_NAMED_INITIAL_TERMINAL_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_INDEPENDENT_RESTORE EXACT_MARKER NO_CREDIT RETRY_TAMPER_ROGUE_DOWNGRADE_REFUSED");
 
                         // No certification, metadata transition, root/byte credit,
                         // publication, or ordinary backup acceptance occurred.
@@ -963,7 +1057,7 @@ public sealed class V8SequentialCommittedStoreTests
                     await Assert.ThrowsAnyAsync<DbException>(() => laterPair.Database.GetService<IMigrator>().MigrateAsync(earlier));
                     // The newer empty overlay schema can be rolled back, but
                     // the nonempty historical G1 proof guard must still deny.
-                    Assert.Equal(new[] { pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await laterPair.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(new[] { pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await laterPair.Database.GetPendingMigrationsAsync());
                     await laterPair.Database.MigrateAsync();
                     Assert.Empty(await laterPair.Database.GetPendingMigrationsAsync());
                     Assert.Equal(laterReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(laterPair, laterObjects, laterCut, pin, login.Token));
@@ -982,9 +1076,9 @@ public sealed class V8SequentialCommittedStoreTests
                 string historyMigration = pg ? "20261226124715_V8RetainedInitialStreamProof" : "20261226124710_V8RetainedInitialStreamProof";
                 var streamMigrator = streamPair.Database.GetService<IMigrator>();
                 await streamMigrator.MigrateAsync(streamSchema);
-                Assert.Equal(new[] { historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await streamPair.Database.GetPendingMigrationsAsync());
+                Assert.Equal(new[] { historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await streamPair.Database.GetPendingMigrationsAsync());
                 await Assert.ThrowsAnyAsync<DbException>(() => streamMigrator.MigrateAsync(streamPreviousSchema));
-                Assert.Equal(new[] { historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await streamPair.Database.GetPendingMigrationsAsync());
+                Assert.Equal(new[] { historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await streamPair.Database.GetPendingMigrationsAsync());
                 await streamPair.Database.MigrateAsync();
                 Assert.Empty(await streamPair.Database.GetPendingMigrationsAsync());
                 await streamPair.Set<V8SequentialAdmissionRecord>().Where(r => r.SaveId == streamOp)
@@ -1260,9 +1354,9 @@ public sealed class V8SequentialCommittedStoreTests
                     string replaceSchema = pg ? "20261226120615_V8AtomicFileReplaceReceipts" : "20261226120610_V8AtomicFileReplaceReceipts";
                     var replaceMigrator = restored.Database.GetService<IMigrator>();
                     await replaceMigrator.MigrateAsync(replaceSchema);
-                    Assert.Equal(new[] { initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await restored.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(new[] { initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await restored.Database.GetPendingMigrationsAsync());
                     await Assert.ThrowsAnyAsync<DbException>(() => replaceMigrator.MigrateAsync(previousSchema));
-                    Assert.Equal(new[] { initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await restored.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(new[] { initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await restored.Database.GetPendingMigrationsAsync());
                     await restored.Database.MigrateAsync();
                     Assert.Empty(await restored.Database.GetPendingMigrationsAsync());
                     var receipt = await restored.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleAsync();
@@ -1400,9 +1494,9 @@ public sealed class V8SequentialCommittedStoreTests
                     string historyMigration = pg ? "20261226124715_V8RetainedInitialStreamProof" : "20261226124710_V8RetainedInitialStreamProof";
                     var directoryMigrator = restored.Database.GetService<IMigrator>();
                     await directoryMigrator.MigrateAsync(directorySchema);
-                    Assert.Equal(new[] { replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await restored.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(new[] { replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await restored.Database.GetPendingMigrationsAsync());
                     await Assert.ThrowsAnyAsync<DbException>(() => directoryMigrator.MigrateAsync(priorSchema));
-                    Assert.Equal(new[] { replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await restored.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(new[] { replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await restored.Database.GetPendingMigrationsAsync());
                     await restored.Database.MigrateAsync();
                     Assert.Empty(await restored.Database.GetPendingMigrationsAsync());
                     Console.WriteLine("V8_DIRECTORY_OLD_SCHEMA_UPGRADE_PRESERVED_DOWNGRADE_DENIED");
@@ -2421,9 +2515,21 @@ public sealed class V8SequentialCommittedStoreTests
                         Console.WriteLine($"V8_DELTA_EXPANDED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA={Convert.ToHexString(finalHash)}");
                     }
                     var oldMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
+                    string expandedHistoryMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
+                    string namedTerminalMigration = pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment";
+                    // This fixture exercises the expanded history guard, not the new
+                    // named terminal guard. Roll back its unrelated empty additive
+                    // migration explicitly, then compare the exact historical schema.
+                    Assert.False(await historyPair.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.NamedInitialAbandonedInventorySha256 != null));
+                    var historyMigrator = historyPair.Database.GetService<IMigrator>();
+                    await historyMigrator.MigrateAsync(expandedHistoryMigration);
+                    Assert.Equal(new[] { namedTerminalMigration }, await historyPair.Database.GetPendingMigrationsAsync());
                     var applied = (await historyPair.Database.GetAppliedMigrationsAsync()).ToArray();
-                    await Assert.ThrowsAnyAsync<DbException>(() => historyPair.Database.GetService<IMigrator>().MigrateAsync(oldMigration));
+                    await Assert.ThrowsAnyAsync<DbException>(() => historyMigrator.MigrateAsync(oldMigration));
                     Assert.Equal(applied, await historyPair.Database.GetAppliedMigrationsAsync());
+                    Assert.Equal(new[] { namedTerminalMigration }, await historyPair.Database.GetPendingMigrationsAsync());
+                    await historyPair.Database.MigrateAsync(login.Token);
+                    Assert.Empty(await historyPair.Database.GetPendingMigrationsAsync());
                     Assert.Equal(copy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(historyPair, restoreObjects, cut, pin, login.Token));
                     Console.WriteLine($"V8_DELTA_EXPANDED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_DOWNGRADE_REFUSED_HISTORY_RETAINED");
                 }
@@ -3242,9 +3348,9 @@ public sealed class V8SequentialCommittedStoreTests
             Assert.False(await db.Set<V8NamespaceFileTombstoneRecord>().AnyAsync(r => r.ReplacementMoveOperationId != null, ct));
             var migrator = db.Database.GetService<IMigrator>();
             await migrator.MigrateAsync(previousLatest, ct);
-            Assert.Equal(new[] { directoryMigration, replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await db.Database.GetPendingMigrationsAsync(ct));
+            Assert.Equal(new[] { directoryMigration, replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await db.Database.GetPendingMigrationsAsync(ct));
             await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(target, ct));
-            Assert.Equal(new[] { directoryMigration, replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory" }, await db.Database.GetPendingMigrationsAsync(ct));
+            Assert.Equal(new[] { directoryMigration, replaceMigration, initialMigration, historyMigration, pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts", pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission", pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof", pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory", pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment" }, await db.Database.GetPendingMigrationsAsync(ct));
             await db.Database.MigrateAsync(ct);
             Assert.Empty(await db.Database.GetPendingMigrationsAsync(ct));
             Assert.Empty(await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().ToArrayAsync(ct));
@@ -3279,11 +3385,11 @@ public sealed class V8SequentialCommittedStoreTests
             Assert.True(await target.TryCreateImmutableAsync(key, body, default));
         }
 
-        async Task RestoreCopyAsync(string phase)
+        async Task RestoreCopyAsync(string phase, string originatingPhase = "src")
         {
             if (!pg)
             {
-                using var from = new SqliteConnection($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Mode=ReadOnly;Pooling=False");
+                using var from = new SqliteConnection($"Data Source={Path.Combine(root.FullName, originatingPhase + ".sqlite")};Mode=ReadOnly;Pooling=False");
                 using var to = new SqliteConnection($"Data Source={Path.Combine(root.FullName, phase + ".sqlite")};Pooling=False");
                 from.Open(); to.Open(); from.BackupDatabase(to);
                 return;
@@ -3294,7 +3400,7 @@ public sealed class V8SequentialCommittedStoreTests
             string archive = Path.Combine(root.FullName, phase + ".dump");
             await using (var output = File.Create(archive))
                 await RunContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
-                    "--no-privileges", "-d", fixtureDb);
+                    "--no-privileges", "-d", originatingPhase == "src" ? fixtureDb : fixtureDb + "_" + originatingPhase);
             await RunContainerAsync(null, null, "createdb", "-U", "fixture", destination);
             await using var input = File.OpenRead(archive);
             await RunContainerAsync(input, null, "pg_restore", "-U", "fixture", "-d", destination,
