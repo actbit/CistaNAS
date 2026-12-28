@@ -1192,6 +1192,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 }
                                 Assert.Equal(V8MixedStockBrowserQualification.Oracle, read);
                                 Console.WriteLine("V8_MIXED_BROWSER_RESTORED_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
+                                if (V8MixedStockBrowserQualification.RiskNamesRequested)
+                                    await V8MixedStockBrowserQualification.VerifyRetainedNameRisksAsync(independent, actualV8, names, owner, groupKey, liveRead.Token);
                             }
                             finally { CryptographicOperations.ZeroMemory(groupKey); }
                         }
