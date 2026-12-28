@@ -892,6 +892,83 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Console.WriteLine("V8_RISK_BOUNDARY_RESTORED ID=R-014 NO_PUBLICATION_EXISTING_SHA_UNCHANGED");
     }
 
+    // Only run after the final independent paired backup has been verified.
+    // Deliberately leaves two non-ready G2 admissions in the disposable live
+    // fixture; never promotes, deletes, credits or claims these are restorable.
+    internal async Task<(Guid FileId, Guid SaveId, Guid VolumeId, long Length)[]> VerifyMismatchedSourcesAsync(
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts, V8SlotSignerPin pin, V8ContactIdentityCard card,
+        byte[] volumePassword, byte[] phrase)
+    {
+        Assert.True(BoundaryQualificationRequested && NamedInitialRecoveryRequested);
+        var failed = new List<(Guid FileId, Guid SaveId, Guid VolumeId, long Length)>();
+        await RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+        {
+            // Separate volume scopes so a deliberately unfinished admission cannot
+            // block the second negative test or disguise a source-length failure.
+            foreach (var item in new[]
+            {
+                (Id: "R-019", Volume: _boundarySmallVolume!.Value, Prior: SmallBoundaries[3], Declared: 1048577, Actual: 1048576, Short: true),
+                (Id: "R-020", Volume: _boundaryLargeVolume!.Value, Prior: LargeBoundaries[0], Declared: 1048576, Actual: 1048577, Short: false)
+            })
+            {
+                using var observed = new MixedWriterObserver(trust());
+                using var client = new CistaNasV8SigningIdentityClient(origin, token, observed);
+                var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+                var session = client.BindOwnerVolumes(identity, _deployment, pin);
+                var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, item.Volume, ct));
+                using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+                byte[] key = unlock.Borrow().ToArray();
+                try
+                {
+                    var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        session, card, item.Volume, 1, key, ct, 0, ct));
+                    var prior = Assert.Single(before.Entries, e => e.RelativePath == item.Prior.Name);
+                    var scope = Assert.IsType<V8PinnedReadScope>(prior.FileScope);
+                    Assert.Equal(1, scope.ContentGeneration);
+                    using var draft = await client.PrepareNormalOwnerStreamAsync(session, volume, card,
+                        item.Prior.Name, item.Declared, item.Prior.Name, scope, before.CatalogRevision,
+                        volumePassword, phrase, ct, ct);
+                    Assert.Equal(2, draft.Target.ContentGeneration);
+                    Assert.Equal(scope.File, draft.Target.File);
+                    int writes = observed.Writes, stages = observed.Stages;
+                    using var body = new PatternSource(item.Actual, 213, 1);
+                    if (item.Short) await Assert.ThrowsAsync<EndOfStreamException>(() => draft.SaveAsync(body, ct));
+                    else await Assert.ThrowsAsync<InvalidDataException>(() => draft.SaveAsync(body, ct));
+                    Assert.Equal(item.Actual, body.BytesRead);
+                    Assert.Equal(stages + 1, observed.Stages);
+                    Assert.Equal(writes + 2, observed.Writes); // one begin and one complete staged chunk; no final
+                    Assert.False(draft.CanConfirmFinal);
+                    using var correct = new PatternSource(item.Declared, 214, 1);
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => draft.SaveAsync(correct, ct));
+                    Assert.Equal(0, correct.BytesRead);
+                    Assert.Equal(writes + 2, observed.Writes);
+
+                    // A fresh ordinary login and read proves the old file, not
+                    // the failed draft or the original local buffer, is visible.
+                    string freshToken = await api.LoginAsync(_owner, _login, ct);
+                    using var fresh = new CistaNasV8SigningIdentityClient(origin, freshToken, trust());
+                    var freshIdentity = Assert.IsType<V8OwnSigningIdentity>(await fresh.GetOwnAsync(ct));
+                    var freshSession = fresh.BindOwnerVolumes(freshIdentity, _deployment, pin);
+                    var after = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
+                        freshSession, card, item.Volume, 1, key, ct, before.CatalogRevision, ct));
+                    Assert.Equal(before.CatalogRevision, after.CatalogRevision);
+                    Assert.Equal(before.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope).ToArray(),
+                        after.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope).ToArray());
+                    var entry = Assert.Single(after.Entries, e => e.RelativePath == item.Prior.Name);
+                    Assert.Equal(scope, entry.FileScope);
+                    using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, key, ct, ct);
+                    string sha = await ReadBoundaryAsync(reader, item.Prior, ct);
+                    Assert.Equal(_boundaryResults[item.Prior.Id].Sha, sha);
+                    failed.Add((scope.File.FileId, draft.Operation, item.Volume, item.Declared));
+                    Console.WriteLine($"V8_RISK_SOURCE_MISMATCH ID={item.Id} DECLARED={item.Declared} ACTUAL={item.Actual} ONE_STAGE NO_FINAL REPLAY_REFUSED OLD_G1_SHA={sha}");
+                }
+                finally { CryptographicOperations.ZeroMemory(key); }
+            }
+        });
+        Assert.Equal(2, failed.Count);
+        return failed.ToArray();
+    }
+
     private static string BoundaryOracleSha(BoundaryCase item)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

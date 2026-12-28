@@ -1812,6 +1812,9 @@ jobs:
           grep -F 'V8_MIXED_NAMED_INITIAL_HTTP_RESTART SAME_NAME_NEW_FILE OLD_RETRY_REFUSED RETAINED_CHARGE V7_SHA_PRESERVED' artifacts/test-results/multi-pg-seaweed.trx
           grep -E 'V8_MIXED_NAMED_INITIAL_RECOVERY_INDEPENDENT_G1_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_MIXED_NAMED_INITIAL_RECOVERY_FRESH_PAIR_CLOSED PRIOR_PAIR_RETAINED NO_CREDIT' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_RISK_SOURCE_MISMATCH ID=R-019 DECLARED=1048577 ACTUAL=1048576 ONE_STAGE NO_FINAL REPLAY_REFUSED OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_RISK_SOURCE_MISMATCH ID=R-020 DECLARED=1048576 ACTUAL=1048577 ONE_STAGE NO_FINAL REPLAY_REFUSED OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_RISK_SOURCE_MISMATCH_DURABLE TWO_ADMISSIONS TWO_ORDINALS NO_READY NO_G2 NO_CREDIT PRIOR_PAIR_FULL_SHA' artifacts/test-results/multi-pg-seaweed.trx
           for row in 001:0:1 002:1:1 003:1048575:1 004:1048576:1 005:1048577:2 006:2097151:2 007:2097152:2 008:2097153:3 012:33554431:32 013:33554432:32; do
             IFS=: read -r id bytes stages <<< "$row"
             grep -E "V8_RISK_BOUNDARY_LIVE ID=R-${id} BYTES=${bytes} SHA=[0-9A-F]{64} STAGES=${stages} RELOGIN" artifacts/test-results/multi-pg-seaweed.trx

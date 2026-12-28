@@ -1573,6 +1573,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 finally { CryptographicOperations.ZeroMemory(groupKey); }
                             }
                             Console.WriteLine("V8_MIXED_NAMED_INITIAL_RECOVERY_FRESH_PAIR_CLOSED PRIOR_PAIR_RETAINED NO_CREDIT");
+                            if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
+                            {
+                                var failedSources = await protocol.VerifyMismatchedSourcesAsync(recoveredCuts, pin,
+                                    enrollment.Card, stockVolumePassword, phrase);
+                                foreach (var failure in failedSources)
+                                {
+                                    var pending = Assert.Single(await candidate.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                        .Where(r => r.DeploymentId == deployment && r.VolumeId == failure.VolumeId
+                                            && r.FileId == failure.FileId && r.SaveId == failure.SaveId).ToArrayAsync());
+                                    Assert.Equal(1, pending.ExpectedGeneration);
+                                    Assert.Equal(failure.Length, pending.ExpectedPlaintextLength);
+                                    Assert.Null(pending.ReadyCommitSha256);
+                                    Assert.Null(pending.AdmissionOnlyCreditCatalogRevision);
+                                    var ordinal = Assert.Single(await candidate.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                                        .Where(r => r.DeploymentId == deployment && r.VolumeId == failure.VolumeId
+                                            && r.FileId == failure.FileId && r.SaveId == failure.SaveId).ToArrayAsync());
+                                    Assert.Equal(0, ordinal.Ordinal);
+                                    Assert.Null(await new V8SequentialCommittedReadService(candidate).DescribeNamedOwnForAccountAsync(
+                                        new(new(deployment, failure.VolumeId, failure.FileId, 1), 2), owner));
+                                }
+                                // The deliberately non-ready live admissions remain charged.
+                                // Recheck the prior independently restored pair, not a new
+                                // backup that would silently drop those admissions.
+                                await protocol.VerifyRetainedBoundariesAsync(finalDb, finalPair.V8, pin,
+                                    enrollment.Card, stockVolumePassword, liveRead.Token);
+                                Console.WriteLine("V8_RISK_SOURCE_MISMATCH_DURABLE TWO_ADMISSIONS TWO_ORDINALS NO_READY NO_G2 NO_CREDIT PRIOR_PAIR_FULL_SHA");
+                            }
                         }
                     }
                     try
