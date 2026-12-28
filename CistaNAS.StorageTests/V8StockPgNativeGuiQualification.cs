@@ -14,8 +14,11 @@ internal static class V8StockPgNativeGuiQualification
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
     internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
     internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
-    internal static int DenseLength => (GigabyteLinuxRequested ? 1024 : 96) * 1048576;
-    internal static int DenseCandidateLimit => GigabyteLinuxRequested ? 2048 : 128;
+    internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
+    internal static long DenseLength => TwoGibBoundaryRequested ? (1L << 31) + 1 : (GigabyteLinuxRequested ? 1024L : 96L) * 1048576;
+    internal static int DensePageCount => checked((int)((DenseLength + 1048575) / 1048576));
+    internal static int DenseCandidateLimit => TwoGibBoundaryRequested ? 4096 : GigabyteLinuxRequested ? 2048 : 128;
     internal static bool GigabyteLinuxRequested => DenseLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_GIB") == "1";
     internal static bool DenseLinuxRequested => MixedLinuxRequested
@@ -26,13 +29,14 @@ internal static class V8StockPgNativeGuiQualification
         for (int i = 0; i < page.Length; i++)
             page[i] = (byte)((29L * i + 37L * ordinal + 11) % 256);
         if (ordinal == 0 && generation >= 2) page[12345] = 0x55;
-        if (ordinal == DenseLength / page.Length - 1 && generation >= 3) page[7] = 0x77;
+        if (ordinal == DensePageCount - 1 && generation >= 3) page[Math.Min(7, DensePageBytes(ordinal) - 1)] = 0x77;
     }
+    internal static int DensePageBytes(int ordinal) => checked((int)Math.Min(1048576, DenseLength - (long)ordinal * 1048576));
     internal static string DenseSha(int generation)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] page = new byte[1048576];
-        for (int i = 0; i < DenseLength / page.Length; i++) { FillDensePage(page, i, generation); hash.AppendData(page); }
+        for (int i = 0; i < DensePageCount; i++) { FillDensePage(page, i, generation); hash.AppendData(page, 0, DensePageBytes(i)); }
         return Convert.ToHexString(hash.GetHashAndReset());
     }
     internal static bool MixedLinuxRequested => OperatingSystem.IsLinux()
@@ -105,6 +109,8 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_DENSE");
         if (dense && GigabyteLinuxRequested) Set("GIB", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_GIB");
+        if (dense && TwoGibBoundaryRequested) Set("TWO_GIB_BOUNDARY", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
@@ -161,7 +167,7 @@ internal static class V8StockPgNativeGuiQualification
             }
             else if (dense)
             {
-                Assert.Contains($"V8_DENSE_NATIVE_WRITE PAGES={DenseLength / 1048576} PAGE_BYTES=1048576", evidence, StringComparison.Ordinal);
+                Assert.Contains($"V8_DENSE_NATIVE_WRITE PAGES={DensePageCount} PAGE_BYTES=1048576", evidence, StringComparison.Ordinal);
                 Assert.Contains("V8_MIXED_LINUX_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
                 Console.WriteLine($"V8_DENSE_NATIVE_LINUX_FUSE_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
             }

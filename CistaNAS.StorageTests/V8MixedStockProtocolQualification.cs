@@ -1402,7 +1402,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -1478,8 +1478,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 // The strict profile must cover its maximum future eight signed volumes,
                 // not only the single GiB file in this disposable qualification.
-                env[mode + "VerificationMaxCiphertextBytes"] = "549755813888";
-                env[mode + "VerificationTimeoutSeconds"] = "1800";
+                env[mode + "VerificationMaxCiphertextBytes"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "1099511627776" : "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
             }
 #endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;

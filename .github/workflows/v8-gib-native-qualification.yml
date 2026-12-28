@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   native-gib:
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -114,17 +114,22 @@ jobs:
           export CISTANAS_QA_PG_LINUX_MIXED=1
           export CISTANAS_QA_PG_LINUX_DENSE=1
           export CISTANAS_QA_PG_LINUX_GIB=1
+          pages=1024 bytes=1073741824 candidates=2048
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
+            export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
+            pages=2049 bytes=2147483649 candidates=4096
+          fi
           df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-gib-native.trx" \
             --results-directory artifacts/test-results
-          grep -F 'V8_DENSE_NATIVE_WRITE PAGES=1024 PAGE_BYTES=1048576' artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
-          grep -E 'V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=2048' artifacts/test-results/pg-stock-gib-native.trx
+          grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
+          grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
           grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
           for generation in 1 2 3; do
-            grep -E "V8_DENSE_INDEPENDENT_RESTORED_G${generation} SHA=[0-9A-F]{64} BYTES=1073741824" artifacts/test-results/pg-stock-gib-native.trx
-            grep -E "V8_DENSE_LINUX_NATIVE_G${generation}_SHA [0-9A-F]{64} ITERATION=[0-2] BYTES=1073741824" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
+            grep -E "V8_DENSE_INDEPENDENT_RESTORED_G${generation} SHA=[0-9A-F]{64} BYTES=${bytes}" artifacts/test-results/pg-stock-gib-native.trx
+            grep -E "V8_DENSE_LINUX_NATIVE_G${generation}_SHA [0-9A-F]{64} ITERATION=[0-2] BYTES=${bytes}" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           done
           grep -F 'V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
 
