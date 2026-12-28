@@ -37,9 +37,11 @@ public sealed class V8PairedSeaweedMultiFactAttribute : FactAttribute
 {
     public V8PairedSeaweedMultiFactAttribute()
     {
+        bool native = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_BIN"))
+            && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_DATADIR"));
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED") is null
             || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG") is null
-            || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") is null)
+            || (!native && Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") is null))
             Skip = "Requires the isolated multi-volume SeaweedFS source fixture.";
     }
 }
@@ -84,7 +86,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
         const string stockLoginPassword = "synthetic-PG-login9!";
         byte[] stockVolumePassword = "synthetic PG volume password"u8.ToArray();
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
-        if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
+        string? nativeBin = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_BIN") : null;
+        string? nativeData = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_DATADIR") : null;
+        NpgsqlConnectionStringBuilder? nativeConnection = null;
+        if (pg && (!string.IsNullOrEmpty(nativeBin) || !string.IsNullOrEmpty(nativeData)))
+        {
+            // Only this explicit, disposable Windows fixture may use native tools.
+            // Prove the exact separately initialized data directory before touching a database.
+            Assert.True(OperatingSystem.IsWindows() && seaweed && checkMultipleVolumes);
+            Assert.True(string.IsNullOrEmpty(container) && !string.IsNullOrEmpty(nativeBin) && !string.IsNullOrEmpty(nativeData));
+            Assert.True(Path.IsPathFullyQualified(nativeBin!) && Path.IsPathFullyQualified(nativeData!));
+            Assert.True(Directory.Exists(nativeData));
+            foreach (string tool in new[] { "pg_dump.exe", "pg_restore.exe", "createdb.exe" })
+                Assert.True(File.Exists(Path.Combine(nativeBin!, tool)));
+            nativeConnection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG"));
+            Assert.True(nativeConnection.Host == "127.0.0.1" && nativeConnection.Port is >= 49152 and <= 65535
+                && nativeConnection.Database == "backup_src" && nativeConnection.Username == "fixture"
+                && !nativeConnection.Pooling && nativeConnection.Password is { Length: >= 24 });
+            await using var check = new NpgsqlConnection(nativeConnection.ConnectionString);
+            await check.OpenAsync();
+            await using var dataDirectory = new NpgsqlCommand("SHOW data_directory", check);
+            var actual = Assert.IsType<string>(await dataDirectory.ExecuteScalarAsync());
+            Assert.True(string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(nativeData!)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(actual)), StringComparison.OrdinalIgnoreCase),
+                "Native PostgreSQL must be the exact independently initialized disposable cluster.");
+            Console.WriteLine("V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED");
+        }
+        else if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
         string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
@@ -2828,12 +2856,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
         async Task ContainerAsync(Stream? input, Stream? output, params string[] cmd)
         {
-            var info = new ProcessStartInfo("docker") { UseShellExecute = false, RedirectStandardError = true,
-                RedirectStandardInput = input is not null, RedirectStandardOutput = true };
-            info.ArgumentList.Add("exec");
-            if (input is not null) info.ArgumentList.Add("-i");
-            info.ArgumentList.Add(container!);
-            foreach (var arg in cmd) info.ArgumentList.Add(arg);
+            ProcessStartInfo info;
+            if (nativeConnection is not null)
+            {
+                Assert.True(cmd.Length > 0 && cmd[0] is "pg_dump" or "pg_restore" or "createdb");
+                info = new ProcessStartInfo(Path.Combine(nativeBin!, cmd[0] + ".exe"));
+                foreach (string key in info.Environment.Keys.Where(k => k.StartsWith("PG", StringComparison.OrdinalIgnoreCase)).ToArray())
+                    info.Environment.Remove(key);
+                info.Environment["PGPASSWORD"] = nativeConnection.Password!;
+                info.Environment["PGCONNECT_TIMEOUT"] = "5";
+                info.ArgumentList.Add("-h");
+                info.ArgumentList.Add(nativeConnection.Host);
+                info.ArgumentList.Add("-p");
+                info.ArgumentList.Add(nativeConnection.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                foreach (var arg in cmd.Skip(1)) info.ArgumentList.Add(arg);
+            }
+            else
+            {
+                info = new ProcessStartInfo("docker");
+                info.ArgumentList.Add("exec");
+                if (input is not null) info.ArgumentList.Add("-i");
+                info.ArgumentList.Add(container!);
+                foreach (var arg in cmd) info.ArgumentList.Add(arg);
+            }
+            info.UseShellExecute = false;
+            info.RedirectStandardError = true;
+            info.RedirectStandardInput = input is not null;
+            info.RedirectStandardOutput = true;
             using var process = Process.Start(info) ?? throw new IOException("Could not run disposable PostgreSQL fixture.");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var err = process.StandardError.ReadToEndAsync(timeout.Token);
