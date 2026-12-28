@@ -29,9 +29,10 @@ internal static class V8QuiescedLocalPair
 
     internal static async Task<V8PairedSnapshotReport> CopyAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
-        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default, V8PairVerificationBudget? budget = null,
+        bool includeRetainedDeltaHistory = false)
         => (await CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory,
-            [new(expected, independentlyPinnedOwner)], dedicatedWork: false, ct, budget))[0].Report;
+            [new(expected, independentlyPinnedOwner)], dedicatedWork: false, ct, budget, includeRetainedDeltaHistory))[0].Report;
 
     internal static async Task<V8PairedSnapshotReport> CopyDedicatedWorkAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
@@ -43,12 +44,14 @@ internal static class V8QuiescedLocalPair
     /// supplied bounded set of volume authorities. No published partial pair and
     /// no implicit inclusion/exclusion of an authority at this DB cut.</summary>
     internal static Task<VolumeReport[]> CopyManyAsync(string detachedDatabase, string detachedObjectRoot,
-        string newPairDirectory, IReadOnlyList<VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
-        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, dedicatedWork: false, ct, budget);
+        string newPairDirectory, IReadOnlyList<VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null,
+        bool includeRetainedDeltaHistory = false)
+        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, dedicatedWork: false, ct, budget, includeRetainedDeltaHistory);
 
     private static async Task<VolumeReport[]> CopyCoreAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
-        IReadOnlyList<VolumeCut> expected, bool dedicatedWork, CancellationToken ct, V8PairVerificationBudget? budget)
+        IReadOnlyList<VolumeCut> expected, bool dedicatedWork, CancellationToken ct, V8PairVerificationBudget? budget,
+        bool includeRetainedDeltaHistory = false)
     {
         var cuts = FreezeCuts(expected);
         if (dedicatedWork && cuts.Length != 1)
@@ -95,7 +98,18 @@ internal static class V8QuiescedLocalPair
                 .UseSqlite(ConnectionString(stagedDb, SqliteOpenMode.ReadOnly)).Options;
             VolumeReport[] reports;
             await using (var db = new AppDbContext(options))
+            {
                 reports = await CopyVerifiedVolumeSetAsync(db, source, destination, cuts, ct, budget);
+                if (includeRetainedDeltaHistory)
+                {
+                    var history = new LocalStorageProvider(Path.Combine(stage, V8RetainedDeltaHistorySupplement.ObjectsDirectory),
+                        enableImmutableCreate: true);
+                    var historyReport = await V8RetainedDeltaHistorySupplement.CopyAsync(db, source, destination,
+                        history, cuts, reports, budget ?? V8PairVerificationBudget.Default, ct);
+                    await File.WriteAllTextAsync(Path.Combine(stage, V8RetainedDeltaHistorySupplement.ReceiptFile),
+                        JsonSerializer.Serialize(historyReport), ct);
+                }
+            }
 
             // Informational only: the expected revisions and owner pins are
             // still supplied independently. Keep single-pair format unchanged.

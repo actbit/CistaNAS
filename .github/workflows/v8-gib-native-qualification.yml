@@ -121,6 +121,7 @@ jobs:
             --results-directory artifacts/test-results
           grep -F 'V8_DENSE_NATIVE_WRITE PAGES=1024 PAGE_BYTES=1048576' artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           grep -E 'V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=2048' artifacts/test-results/pg-stock-gib-native.trx
+          grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
           for generation in 1 2 3; do
             grep -E "V8_DENSE_INDEPENDENT_RESTORED_G${generation} SHA=[0-9A-F]{64} BYTES=1073741824" artifacts/test-results/pg-stock-gib-native.trx
             grep -E "V8_DENSE_LINUX_NATIVE_G${generation}_SHA [0-9A-F]{64} ITERATION=[0-2] BYTES=1073741824" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx

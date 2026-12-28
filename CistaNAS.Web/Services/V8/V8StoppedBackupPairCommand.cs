@@ -14,6 +14,7 @@ internal static class V8StoppedBackupPairCommand
 {
     internal const string Name = "--v8-backup-stopped-sqlite-pair";
     private const string Drain = "--confirm-stopped-and-drained";
+    private const string RetainHistory = "--include-retained-delta-history";
     private static readonly string[] Fields = ["--database", "--objects-root", "--output", "--cuts-json"];
     private const string MaxCiphertext = "--max-ciphertext-bytes", VerifySeconds = "--verification-timeout-seconds";
     private const int MaxCutBytes = 16 * 1024;
@@ -29,16 +30,17 @@ internal static class V8StoppedBackupPairCommand
     {
         if (args is [Name, "--help"])
         {
-            Console.WriteLine($"{Name} {string.Join(" ", Fields.Select(x => x + " <absolute-path>"))} {Drain} [{MaxCiphertext} <bytes> {VerifySeconds} <seconds>]");
+            Console.WriteLine($"{Name} {string.Join(" ", Fields.Select(x => x + " <absolute-path>"))} {Drain} [{RetainHistory}] [{MaxCiphertext} <bytes> {VerifySeconds} <seconds>]");
             Console.WriteLine("cuts-json: JSON array of deploymentId, volumeId, keyEpoch, catalogRevision, ownerId, ownerFingerprint. Supply every independently pinned volume.");
             return 0;
         }
         var input = new Dictionary<string, string>(StringComparer.Ordinal);
-        bool drained = false;
+        bool drained = false, retainHistory = false;
         if (args.Length == 0 || args[0] != Name) return Refuse("InvalidArguments", 2);
         for (int i = 1; i < args.Length; i++)
         {
             if (args[i] == Drain && !drained) { drained = true; continue; }
+            if (args[i] == RetainHistory && !retainHistory) { retainHistory = true; continue; }
             string key = args[i];
             if ((!Fields.Contains(key, StringComparer.Ordinal) && key != MaxCiphertext && key != VerifySeconds) || ++i >= args.Length
                 || args[i].Length == 0 || args[i].StartsWith("--", StringComparison.Ordinal)
@@ -75,7 +77,7 @@ internal static class V8StoppedBackupPairCommand
                 return Refuse("InvalidPaths", 2);
             var cuts = await ReadCutsAsync(cutsFile, cancel.Token);
             if (cuts is null) return Refuse("InvalidCuts", 2);
-            var report = await V8QuiescedLocalPair.CopyManyAsync(database, objects, output, cuts, cancel.Token, budget);
+            var report = await V8QuiescedLocalPair.CopyManyAsync(database, objects, output, cuts, cancel.Token, budget, includeRetainedDeltaHistory: retainHistory);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 verified = true, volumes = report.Length, objects = report.Sum(r => r.Report.Objects),
