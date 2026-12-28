@@ -535,6 +535,7 @@ jobs:
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
               <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
@@ -1070,6 +1071,7 @@ jobs:
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
               <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
