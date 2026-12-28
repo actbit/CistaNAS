@@ -143,6 +143,7 @@ try {
                 if ($boundaryGui -notmatch "V8_RISK_NATIVE_SIZE ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} ITERATION=$iteration EOF") { throw "Missing native boundary $risk iteration $iteration" }
             }
             if ($report -notmatch "V8_RISK_NATIVE_SIZE_RESTORED ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing independent boundary $risk" }
+            if ($report -notmatch "V8_RISK_NATIVE_SIZE_HTTPS ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} EOF") { throw "Missing direct HTTPS boundary $risk" }
         }
     }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'
