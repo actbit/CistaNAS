@@ -55,19 +55,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         bool dense = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_DENSE") == "1";
         Assert.False(dense && !mixed);
         bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
-        int size = dense ? (gib ? 1024 : 96) * 1048576 : (mixed ? 17 : 1) * 1048576 + 37;
+        bool twoGibBoundary = gib && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY") == "1";
+        long size = dense ? (twoGibBoundary ? (1L << 31) + 1 : (gib ? 1024L : 96L) * 1048576) : (mixed ? 17 : 1) * 1048576 + 37;
         byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
         byte[] initialSha;
         if (dense) initialSha = DenseGuiSha(size, 1);
         else
         {
-            byte[] oracle = new byte[size];
+            byte[] oracle = new byte[checked((int)size)];
             patch.CopyTo(oracle, 0);
-            patch.CopyTo(oracle, size - patch.Length);
+            patch.CopyTo(oracle, checked((int)size) - patch.Length);
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(gib ? 40 : dense ? 10 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense ? 10 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
@@ -83,17 +84,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private static byte[] DenseGuiSha(int size, int generation)
+    private static byte[] DenseGuiSha(long size, int generation)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] page = new byte[1048576];
-        for (int offset = 0; offset < size; offset += page.Length)
+        for (long offset = 0; offset < size; offset += page.Length)
         {
-            int bytes = Math.Min(page.Length, size - offset);
+            int bytes = checked((int)Math.Min(page.Length, size - offset));
             for (int i = 0; i < bytes; i++)
                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
             if (generation >= 2 && offset == 0) page[12345] = 0x55;
-            if (generation >= 3 && offset == size - page.Length) page[7] = 0x77;
+            if (generation >= 3 && offset + bytes == size) page[Math.Min(7, bytes - 1)] = 0x77;
             hash.AppendData(page, 0, bytes);
         }
         return hash.GetHashAndReset();
@@ -101,8 +102,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private sealed record GuiMountFixture(Uri Origin, string UserName, string LoginPassword,
         Guid DeploymentId, Guid VolumeId, V8SlotSignerPin Pin, string RelativePath,
-        byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, int Offset,
-        byte[] ExpectedSha, int Size, CancellationToken Stop);
+        byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, long Offset,
+        byte[] ExpectedSha, long Size, CancellationToken Stop);
 
     private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
         => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
@@ -178,14 +179,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     {
                         byte[] page = new byte[1048576];
                         // A genuine mounted file, each full page generated independently; no full-file RAM buffer.
-                        for (int offset = 0; offset < fixture.Size; offset += page.Length)
+                        for (long offset = 0; offset < fixture.Size; offset += page.Length)
                         {
                             fixture.Stop.ThrowIfCancellationRequested();
-                            for (int i = 0; i < page.Length; i++)
+                            int count = checked((int)Math.Min(page.Length, fixture.Size - offset));
+                            for (int i = 0; i < count; i++)
                                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
-                            RandomAccess.Write(file, page, offset);
+                            RandomAccess.Write(file, page.AsSpan(0, count), offset);
                         }
-                        Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={fixture.Size / page.Length} PAGE_BYTES=1048576");
+                        Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={(fixture.Size + page.Length - 1) / page.Length} PAGE_BYTES=1048576");
                     }
                     else
                     {
@@ -198,7 +200,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
                     RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
-                        iteration == 1 ? 12345 : (dense ? fixture.Size / 1048576 - 1 : 16) * 1048576 + 7);
+                        iteration == 1 ? 12345 : dense ? Math.Min(fixture.Size - 1, ((fixture.Size - 1) / 1048576) * 1048576 + 7) : 16 * 1048576 + 7);
                     RandomAccess.FlushToDisk(file);
                 }
                 await using (var file = File.OpenRead(local))
@@ -209,9 +211,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (dense) expected = DenseGuiSha(fixture.Size, iteration + 1);
                     else if (mixed)
                     {
-                        byte[] oracle = new byte[fixture.Size];
+                        byte[] oracle = new byte[checked((int)fixture.Size)];
                         fixture.Patch.CopyTo(oracle, 0);
-                        fixture.Patch.CopyTo(oracle, fixture.Offset);
+                        fixture.Patch.CopyTo(oracle, checked((int)fixture.Offset));
                         if (iteration >= 1) oracle[12345] = 0x55;
                         if (iteration >= 2) oracle[16 * 1048576 + 7] = 0x77;
                         expected = SHA256.HashData(oracle);

@@ -928,7 +928,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
 #if CISTANAS_PG_BROWSER_QA
-                        if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
+                        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
+                            budget = new V8PairVerificationBudget(16L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(50));
+                        else if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
                             budget = new V8PairVerificationBudget(8L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(25));
                         else if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
                             budget = new V8PairVerificationBudget(1024L * 1024 * 1024, TimeSpan.FromMinutes(8));
@@ -1329,7 +1331,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, retainedDraft.FrozenPlaintextLength);
                                 int candidates = await independent.Set<V8InitialOverlayCandidateRecord>().AsNoTracking()
                                     .CountAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
-                                Assert.InRange(candidates, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 4,
+                                Assert.InRange(candidates, V8StockPgNativeGuiQualification.DensePageCount - 4,
                                     V8StockPgNativeGuiQualification.DenseCandidateLimit);
                                 Console.WriteLine($"V8_DENSE_RESTORED_OVERLAY_CANDIDATES={candidates} LIMIT={V8StockPgNativeGuiQualification.DenseCandidateLimit}");
                                 var denseDelta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
@@ -1354,7 +1356,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     .OrderBy(r => r.Ordinal).ToArrayAsync(liveRead.Token);
                                 await VerifySequential(g2, anchor.BaselineEncryptedMetadata, denseDelta.Intent.Dek,
                                     ordinals.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), 2);
-                                string overwritten = V8SequentialStagingService.ObjectKey(g2, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 1);
+                                string overwritten = V8SequentialStagingService.ObjectKey(g2, V8StockPgNativeGuiQualification.DensePageCount - 1);
                                 Assert.Contains(overwritten, history.Keys);
                                 Assert.False(await actualV8.ExistsAsync(overwritten, liveRead.Token));
                                 Assert.True(await historyObjects.ExistsAsync(overwritten, liveRead.Token));
@@ -1388,17 +1390,18 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, reader.Length);
                                     byte[] expected = new byte[1048576], read = new byte[1048576];
                                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                                    for (int ordinal = 0; ordinal < V8StockPgNativeGuiQualification.DenseLength / read.Length; ordinal++)
+                                    for (int ordinal = 0; ordinal < V8StockPgNativeGuiQualification.DensePageCount; ordinal++)
                                     {
                                         V8StockPgNativeGuiQualification.FillDensePage(expected, ordinal, generation);
+                                        int count = V8StockPgNativeGuiQualification.DensePageBytes(ordinal);
                                         int offset = 0;
-                                        while (offset < read.Length)
+                                        while (offset < count)
                                         {
-                                            int n = await reader.ReadAsync((long)ordinal * read.Length + offset, read.AsMemory(offset), liveRead.Token);
-                                            Assert.InRange(n, 1, read.Length - offset); offset += n;
+                                            int n = await reader.ReadAsync((long)ordinal * read.Length + offset, read.AsMemory(offset, count - offset), liveRead.Token);
+                                            Assert.InRange(n, 1, count - offset); offset += n;
                                         }
-                                        Assert.True(expected.AsSpan().SequenceEqual(read));
-                                        sha.AppendData(read);
+                                        Assert.True(expected.AsSpan(0, count).SequenceEqual(read.AsSpan(0, count)));
+                                        sha.AppendData(read, 0, count);
                                     }
                                     string digest = Convert.ToHexString(sha.GetHashAndReset());
                                     Assert.Equal(V8StockPgNativeGuiQualification.DenseSha(generation), digest);

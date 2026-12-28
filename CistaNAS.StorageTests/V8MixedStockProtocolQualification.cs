@@ -103,11 +103,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
-            using var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddHours(2));
+            // Dedicated >2GiB qualification may run beyond the usual one-hour
+            // ephemeral certificate. Only this isolated loopback test changes lifetime.
+            TimeSpan leafLife = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? TimeSpan.FromHours(4) : TimeSpan.FromHours(1);
+            using var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.Add(leafLife).AddHours(1));
             req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
             req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
             req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
-            using var issued = req.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1), RandomNumberGenerator.GetBytes(16));
+            using var issued = req.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.Add(leafLife), RandomNumberGenerator.GetBytes(16));
             nativeLeaf = issued.CopyWithPrivateKey(rsa);
             nativeRoot = ca.RawData;
         }
@@ -1402,7 +1405,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -1434,6 +1437,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         env["CistaNas__Volume__ChunkStorage"] = "auto";
         env["CistaNas__Backup__Enabled"] = "false";
         env["CistaNas__Jwt__SigningKey"] = _jwt;
+#if CISTANAS_PG_BROWSER_QA
+        // The ordinary default 30-minute JWT expired after G1 of the actual
+        // 2GiB+1 fixture. Qualify size independently from expiry. No product
+        // default or validation changes: the dedicated disposable server alone
+        // uses its supported explicit duration and still requires normal login.
+        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            env["CistaNas__Jwt__AccessTokenMinutes"] = "180";
+            Console.WriteLine("V8_RISK_GIB_ISOLATED_JWT_MINUTES=180");
+        }
+#endif
         env["CistaNas__V7__Enabled"] = "true";
         if (!mixed)
         {
@@ -1478,8 +1494,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 // The strict profile must cover its maximum future eight signed volumes,
                 // not only the single GiB file in this disposable qualification.
-                env[mode + "VerificationMaxCiphertextBytes"] = "549755813888";
-                env[mode + "VerificationTimeoutSeconds"] = "1800";
+                env[mode + "VerificationMaxCiphertextBytes"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "1099511627776" : "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
             }
 #endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;
