@@ -23,7 +23,7 @@ internal sealed class V8DirectoryMutationStore(AppDbContext db)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || previous is not { Mutation: { FileId: null, ContentGeneration: 0 } before,
-                EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309, NameLookupToken.Length: 64 }
+                EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength, Signature.Length: 3309, NameLookupToken.Length: 64 }
             || previous.OwnerId != owner || before.NodeId == Guid.Empty || before.NodeRevision < 1
             || before.NodeRevision >= V8PairedSnapshotVerifier.MaxReceipts || (proposed is null) == (terminal is null))
             return V8DescriptorWriteResult.Invalid;
@@ -33,7 +33,7 @@ internal sealed class V8DirectoryMutationStore(AppDbContext db)
         if (proposed is not null)
         {
             if (proposed is not { Mutation: { FileId: null, ContentGeneration: 0 } after,
-                    EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309, NameLookupToken.Length: 64 }
+                    EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength, Signature.Length: 3309, NameLookupToken.Length: 64 }
                 || proposed.OwnerId != owner || after.DeploymentId != before.DeploymentId || after.VolumeId != before.VolumeId
                 || after.KeyEpoch != before.KeyEpoch || after.NodeId != before.NodeId || after.NodeRevision != before.NodeRevision + 1
                 || after.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous))

@@ -13,7 +13,7 @@ internal sealed record V8SequentialReservation(V8PinnedReadScope Target, Guid Sa
 
     internal bool HasValidInitialNameShape => InitialName is null || (Target is { ContentGeneration: 1, File: { } file }
         && InitialName is { Mutation: { } m, Signature.Length: V8SlotSignatures.SignatureLength,
-            EncryptedName.Length: > 60 and <= 315, NameLookupToken.Length: 64 }
+            EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength, NameLookupToken.Length: 64 }
         && m.DeploymentId == file.DeploymentId && m.VolumeId == file.VolumeId && m.KeyEpoch == file.KeyEpoch
         && m.FileId == file.FileId && m.NodeId != Guid.Empty && m.ContentGeneration == 1 && m.NodeRevision == 1
         && m.OperationId == SaveId && !m.IsReplacement && m.PreviousNameSha256 is null);

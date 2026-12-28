@@ -8,6 +8,30 @@ namespace CistaNAS.Tests;
 public sealed class V8NamespaceRecordsTests
 {
     [Fact]
+    public void Full255ByteNameUses64ByteFrameAndRemainsValidForReservationAndUnlink()
+    {
+        var (scope, key, salt, card, pin) = Fixture();
+        string name = new string('a', 255);
+        var record = V8NamespaceRecords.Seal(name, key, scope, pin, "synthetic test password"u8, salt, 1);
+        Assert.Equal(319, record.EncryptedName.Length);
+        Assert.Equal(name, V8NamespaceRecords.Open(scope, pin, card, record, key));
+        var reservation = new V8SequentialReservation(
+            new(new(scope.DeploymentId, scope.VolumeId, scope.FileId!.Value, scope.KeyEpoch), 1),
+            scope.OperationId, 1, V8SequentialSavePreparation.PlainChunkLimit, record);
+        Assert.True(reservation.HasValidInitialNameShape);
+        Assert.False((reservation with { InitialName = record with { EncryptedName = new byte[64] } }).HasValidInitialNameShape);
+        Assert.False((reservation with { InitialName = record with { EncryptedName = new byte[320] } }).HasValidInitialNameShape);
+        var unlink = V8NamespaceRecords.SealFileUnlink(record, 1, Guid.NewGuid(), pin,
+            "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyFileUnlink(unlink, pin, card));
+        var directoryScope = scope with { FileId = null, ContentGeneration = 0 };
+        var directory = V8NamespaceRecords.Seal(name, key, directoryScope, pin, "synthetic test password"u8, salt, 1);
+        var remove = V8NamespaceRecords.SealDirectoryUnlink(directory, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyDirectoryUnlink(remove, pin, card));
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.Seal(name + "b", key, scope, pin, "synthetic test password"u8, salt, 1));
+    }
+
+    [Fact]
     public void OwnerAndRecipientUseSameEncryptedRecordForPortableNamedFile()
     {
         var (scope, key, salt, card, pin) = Fixture();

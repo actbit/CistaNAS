@@ -12,7 +12,7 @@ internal static class V8AtomicNamedCreate
 {
     internal const int AnyParentDepth = 3; // New route mode, not an exact depth of three.
     internal static bool IsBound(V8AdmissionPlan plan, string owner)
-        => plan.NamespaceRecord is { Mutation: { } m, EncryptedName.Length: > 60 and <= 315,
+        => plan.NamespaceRecord is { Mutation: { } m, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength,
                 Signature.Length: 3309, NameLookupToken.Length: 64 } record
             && plan.ExpectedGeneration == 0 && V8AtomicOwnerProof.IsBound(plan, owner)
             && (plan.NameParentDepth switch { null => true, 0 => m.ParentNodeId is null,

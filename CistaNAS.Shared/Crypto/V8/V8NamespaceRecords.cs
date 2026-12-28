@@ -37,6 +37,9 @@ public static class V8NamespaceRecords
     private static ReadOnlySpan<byte> Header => "C8N\x01"u8;
     private const int SaltBytes = 32, NonceBytes = 12, TagBytes = 16, MaxNameBytes = 255;
     private const int Overhead = 4 + SaltBytes + NonceBytes + TagBytes;
+    // C8N v1 includes the four-byte header as well as salt, nonce and tag.
+    internal const int MinEncryptedNameLength = Overhead + 1;
+    internal const int MaxEncryptedNameLength = Overhead + MaxNameBytes;
 
     public static V8AuthenticatedNamespaceRecord Seal(string name, byte[] groupKey,
         V8NamespaceMutation mutation, V8SlotSignerPin enrolledOwner, ReadOnlySpan<byte> communicationPassphrase,
@@ -123,7 +126,7 @@ public static class V8NamespaceRecords
             || !string.Equals(pinnedOwner.UserId, record.OwnerId, StringComparison.Ordinal)
             || record.NameLookupToken is not { Length: 64 } token
             || token.Any(c => !(c is >= '0' and <= '9' or >= 'A' and <= 'F'))
-            || record.EncryptedName is not { Length: > Overhead and <= Overhead + MaxNameBytes }
+            || record.EncryptedName is not { Length: >= MinEncryptedNameLength and <= MaxEncryptedNameLength }
             || record.Signature?.Length != V8SlotSignatures.SignatureLength
             || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
             return null;
@@ -215,7 +218,7 @@ public static class V8NamespaceRecords
 
     private static bool ValidUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation, bool general)
         => previous is { Mutation: { FileId: { } file } m,
-            EncryptedName.Length: > 60 and <= 315, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
+            EncryptedName.Length: >= MinEncryptedNameLength and <= MaxEncryptedNameLength, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
             && (general || m.ParentNodeId is null && m.NodeRevision is 1 or 2)
             && Valid(m) && file != Guid.Empty && (m.NodeRevision != 1 || m.ContentGeneration == 1)
             && m.ContentGeneration >= 1 && observed >= m.ContentGeneration
@@ -276,7 +279,7 @@ public static class V8NamespaceRecords
     private static V8FileReplaceProof? SnapshotFileReplace(V8FileReplaceProof? proof)
     {
         static bool Frame(V8AuthenticatedNamespaceRecord? frame) => frame is { Mutation: { FileId: not null },
-            NameLookupToken.Length: 64, EncryptedName.Length: > Overhead and <= Overhead + MaxNameBytes,
+            NameLookupToken.Length: 64, EncryptedName.Length: >= MinEncryptedNameLength and <= MaxEncryptedNameLength,
             Signature.Length: V8SlotSignatures.SignatureLength } && Valid(frame.Mutation)
             && frame.NameLookupToken.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
         static V8AuthenticatedNamespaceRecord Copy(V8AuthenticatedNamespaceRecord frame) => frame with
@@ -361,7 +364,7 @@ public static class V8NamespaceRecords
 
     private static bool ValidDirectoryUnlink(V8AuthenticatedNamespaceRecord? previous, Guid operation)
         => previous is { Mutation: { FileId: null, ContentGeneration: 0 } m, Signature.Length: V8SlotSignatures.SignatureLength,
-            EncryptedName.Length: > 60 and <= 315, NameLookupToken.Length: 64 }
+            EncryptedName.Length: >= MinEncryptedNameLength and <= MaxEncryptedNameLength, NameLookupToken.Length: 64 }
             && Valid(m) && m.NodeRevision < long.MaxValue && operation != Guid.Empty && operation != m.OperationId;
 
     private static byte[] DirectoryUnlinkStatement(V8AuthenticatedNamespaceRecord previous, Guid operation)
