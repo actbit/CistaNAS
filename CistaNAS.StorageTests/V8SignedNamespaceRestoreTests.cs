@@ -1094,7 +1094,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
                             env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1") ? "480" : "120";
+                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? "480" : "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
                             env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
@@ -1108,7 +1108,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
                                 env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
                             }
-                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1") ? 10 : 3));
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? 10 : 3));
                             using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
                             try
                             {
