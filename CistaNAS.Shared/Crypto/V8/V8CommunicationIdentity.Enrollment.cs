@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using Org.BouncyCastle.Crypto.Parameters;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
@@ -16,10 +15,9 @@ public static partial class V8CommunicationIdentity
             throw new ArgumentException("Invalid V8 enrollment user ID.", nameof(authenticatedUserId));
 
         byte[] enrollmentSalt = salt.ToArray();
-        var key = DerivePrivateKey(passphraseUtf8, enrollmentSalt, version, deploymentId, authenticatedUserId);
+        using var key = DerivePrivateKey(passphraseUtf8, enrollmentSalt, version, deploymentId, authenticatedUserId);
         var card = V8ContactIdentity.CreateCard(deploymentId, authenticatedUserId, key.GetPublicKeyEncoded());
-        return new(card, version, enrollmentSalt, V8SlotSignatures.Sign(
-            V8IdentityEnrollmentProof.Encode(card, version, enrollmentSalt), key));
+        return new(card, version, enrollmentSalt, key.Sign(V8IdentityEnrollmentProof.Encode(card, version, enrollmentSalt)));
     }
     // Browser Argon2id performs only the fixed memory-hard stage. The
     // enrolled identity and proof use the same native contextual derivation.
@@ -32,10 +30,10 @@ public static partial class V8CommunicationIdentity
         try
         {
             byte[] enrollmentSalt = salt.ToArray();
-            var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, seed);
+            using var key = V8CommunicationSigningKey.FromSeed(seed);
             var card = V8ContactIdentity.CreateCard(deploymentId, authenticatedUserId, key.GetPublicKeyEncoded());
             return new(card, version, enrollmentSalt,
-                V8SlotSignatures.Sign(V8IdentityEnrollmentProof.Encode(card, version, enrollmentSalt), key));
+                key.Sign(V8IdentityEnrollmentProof.Encode(card, version, enrollmentSalt)));
         }
         finally { CryptographicOperations.ZeroMemory(seed); }
     }

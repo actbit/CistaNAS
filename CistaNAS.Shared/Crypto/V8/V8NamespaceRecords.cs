@@ -456,8 +456,8 @@ public static partial class V8CommunicationIdentity
     internal static byte[] SignNamespaceRecord(ReadOnlySpan<byte> passphrase, ReadOnlySpan<byte> salt,
         int version, V8SlotSignerPin enrolledOwner, Guid deployment, byte[] message)
     {
-        var key = DerivePrivateKey(passphrase, salt, version, deployment, enrolledOwner.UserId);
+        using var key = DerivePrivateKey(passphrase, salt, version, deployment, enrolledOwner.UserId);
         RequireEnrolledKey(key, enrolledOwner);
-        return V8SlotSignatures.Sign(message, key);
+        return key.Sign(message);
     }
 }
