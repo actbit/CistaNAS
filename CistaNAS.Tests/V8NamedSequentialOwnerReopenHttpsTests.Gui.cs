@@ -55,7 +55,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         bool dense = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_DENSE") == "1";
         Assert.False(dense && !mixed);
         bool riskBoundaries = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES") == "1";
-        Assert.False(riskBoundaries && (!mixed || dense));
+        bool riskRandom = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_RANDOM") == "1";
+        Assert.False(riskRandom && riskBoundaries);
+        Assert.False((riskBoundaries || riskRandom) && (!mixed || dense));
         bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
         bool twoGibBoundary = gib && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY") == "1";
         long size = dense ? (twoGibBoundary ? (1L << 31) + 1 : (gib ? 1024L : 96L) * 1048576) : (mixed ? 17 : 1) * 1048576 + 37;
@@ -70,14 +72,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries ? 10 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries || riskRandom ? 15 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), dense ? "pg-mixed-linux-dense.bin" : mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                initialSha, size, stop.Token), createNew: true, mixed: mixed, dense: dense, riskBoundaries: riskBoundaries);
+                initialSha, size, stop.Token), createNew: true, mixed: mixed, dense: dense, riskBoundaries: riskBoundaries, riskRandom: riskRandom);
         }
         finally
         {
@@ -113,7 +115,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             fixture.VolumePassword, fixture.CommunicationPassword, fixture.Patch, fixture.Offset,
             fixture.ExpectedSha, fixture.Size, fixture.Stop), createNew: false);
 
-    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false, bool dense = false, bool riskBoundaries = false)
+    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false, bool dense = false, bool riskBoundaries = false, bool riskRandom = false)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
@@ -225,6 +227,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
+                if (riskRandom) ExerciseNativeRandomRisks(mount.FullName, iteration);
                 if (riskBoundaries)
                 {
                     int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];

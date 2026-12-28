@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -108,6 +108,9 @@ try {
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES = '1'
     }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_RANDOM = '1'
+    }
     $testArgs = @('test','CistaNAS.StorageTests/CistaNAS.StorageTests.csproj','--no-build','-c','Release','-p:V8PgNativeQualification=true',
         '--filter','FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume',
         '--logger','"console;verbosity=normal"','--logger','"trx;LogFileName=pg-stock-windows.trx"','--results-directory',('"' + $results + '"'))
@@ -144,6 +147,23 @@ try {
             }
             if ($report -notmatch "V8_RISK_NATIVE_SIZE_RESTORED ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing independent boundary $risk" }
             if ($report -notmatch "V8_RISK_NATIVE_SIZE_HTTPS ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} EOF") { throw "Missing direct HTTPS boundary $risk" }
+        }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random') {
+        foreach ($risk in @('021','022','023','024','025','026','027','029')) {
+            foreach ($iteration in 0..2) {
+                if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing random native $risk $iteration" }
+            }
+            $generations = if ($risk -eq '026') { @(1,2) } else { @(1,2,3) }
+            foreach ($generation in $generations) {
+                if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-$risk GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing random restore $risk $generation" }
+            }
+            if ($report -notmatch "V8_RISK_RANDOM_HTTPS ID=R-$risk GENERATION=[23] BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing random direct HTTPS $risk" }
+        }
+        if (-not $report.Contains('V8_RISK_RANDOM_NOOP ID=R-026 GENERATION=2 NO_DELTA_ADMISSION')) { throw 'Missing no-op proof' }
+        foreach ($pair in @('021:1','022:0,1','023:2','024:0','025:5','027:2','029:2,3')) {
+            $risk, $ordinals = $pair.Split(':')
+            if (-not $report.Contains("V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals")) { throw "Missing changed ordinal proof $risk" }
         }
     }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'

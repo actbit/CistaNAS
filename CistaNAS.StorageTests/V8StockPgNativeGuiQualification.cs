@@ -22,6 +22,47 @@ internal static class V8StockPgNativeGuiQualification
     internal static string NativeBoundaryName(int i) => $"risk-native-{i + 1:D3}.bin";
     internal static byte[] NativeBoundaryOracle(int i) => Enumerable.Range(0, NativeBoundaryLengths[i])
         .Select(n => unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3))).ToArray();
+    internal static bool NativeRandomRequested => (MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_RANDOM") == "1")
+        || (MixedWindowsRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1");
+    internal static readonly int[] NativeRandomIds = [21, 22, 23, 24, 25, 26, 27, 29];
+    internal static string NativeRandomName(int id) => $"risk-random-{id:D3}.bin";
+    internal static byte[] NativeRandomOracle(int id, int generation)
+    {
+        const int page = 1048576;
+        int length = id == 25 ? 10 * page + 37 : 2 * page + 1;
+        int finalLength = generation == 3 ? id switch { 27 => length + 1, 29 => length + page + 4096, _ => length } : length;
+        byte[] expected = new byte[finalLength];
+        for (int i = 0; i < length; i++)
+            expected[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+        if (generation >= 2) expected[12345] ^= 0xff;
+        if (generation == 3)
+        {
+            switch (id)
+            {
+                case 21: expected[page] ^= 0xff; break;
+                case 22: expected[page - 1] ^= 0xff; expected[page] ^= 0xff; break;
+                case 23: expected[length - 1] ^= 0xff; break;
+                case 24: expected[0] ^= 0xff; break;
+                case 25:
+                    for (int i = 5 * page + 777; i < 5 * page + 777 + 4096; i++) expected[i] ^= 0xff;
+                    break;
+                case 26: break;
+                case 27: expected[length] = 28; break;
+                case 29:
+                    for (int i = 0; i < 4096; i++) expected[length + page + i] = unchecked((byte)(i * 31 + 30));
+                    break;
+                default: throw new InvalidOperationException();
+            }
+        }
+        return expected;
+    }
+    internal static int[] NativeRandomChangedOrdinals(int id) => id switch
+    {
+        21 => [1], 22 => [0, 1], 23 => [2], 24 => [0], 25 => [5],
+        26 => [], 27 => [2], 29 => [2, 3], _ => throw new InvalidOperationException()
+    };
     internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
     internal static long DenseLength => TwoGibBoundaryRequested ? (1L << 31) + 1 : (GigabyteLinuxRequested ? 1024L : 96L) * 1048576;
@@ -121,6 +162,8 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
         if (mixed && !dense && NativeBoundaryRequested) Set("RISK_BOUNDARIES", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
+        if (mixed && !dense && NativeRandomRequested) Set("RISK_RANDOM", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_RANDOM");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
@@ -171,6 +214,13 @@ internal static class V8StockPgNativeGuiQualification
                     for (int iteration = 0; iteration < 3; iteration++)
                         Assert.Contains($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={NativeBoundaryLengths[i]} SHA={Convert.ToHexString(SHA256.HashData(NativeBoundaryOracle(i)))} ITERATION={iteration} EOF",
                             evidence, StringComparison.Ordinal);
+            if (mixed && !dense && NativeRandomRequested)
+                foreach (int id in NativeRandomIds)
+                    for (int iteration = 0; iteration < 3; iteration++)
+                    {
+                        byte[] oracle = NativeRandomOracle(id, iteration + 1);
+                        Assert.Contains($"V8_RISK_RANDOM_NATIVE ID=R-{id:D3} ITERATION={iteration} BYTES={oracle.Length} SHA={Convert.ToHexString(SHA256.HashData(oracle))}", evidence, StringComparison.Ordinal);
+                    }
             Assert.Contains("V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH", evidence, StringComparison.Ordinal);
