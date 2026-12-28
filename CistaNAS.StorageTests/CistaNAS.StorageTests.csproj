@@ -6,6 +6,10 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
+  <!-- Native qualification is opt-in and does not add a browser dependency. -->
+  <PropertyGroup Condition="'$(V8PgNativeQualification)' == 'true'">
+    <DefineConstants>$(DefineConstants);CISTANAS_PG_NATIVE_QA</DefineConstants>
+  </PropertyGroup>
   <!-- Browser dependency is strictly test-only and opt-in for the real PG browser qualification job. -->
   <PropertyGroup Condition="'$(V8PgBrowserQualification)' == 'true'">
     <DefineConstants>$(DefineConstants);CISTANAS_PG_BROWSER_QA</DefineConstants>

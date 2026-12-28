@@ -41,6 +41,7 @@ internal static class V8StockFirstOwnerQualification
         {
             var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
                 RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+            if (OperatingSystem.IsWindows()) spec.CreateNewProcessGroup = true;
             spec.ArgumentList.Add(program);
             spec.Environment["ASPNETCORE_URLS"] = origin.GetLeftPart(UriPartial.Authority);
             spec.Environment["AllowedHosts"] = "127.0.0.1";
@@ -149,10 +150,7 @@ internal static class V8StockFirstOwnerQualification
             await Assert.ThrowsAsync<InvalidDataException>(() => tamperedDevice.ReadOwnOwnerVolumeAsync(tamperedScope, volume, ct));
             using var material = V8OwnerPasswordBootstrap.Open(independentRead.Scope, independentRead.PasswordWrap, volumePassword);
             byte[] group = material.Borrow().ToArray();
-            using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
-                ArgumentList = { "-TERM", host.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
-            await terminate.WaitForExitAsync(ct); Assert.Equal(0, terminate.ExitCode);
-            await host.WaitForExitAsync(ct); Assert.Equal(0, host.ExitCode);
+            await V8SignedNamespaceRestoreTests.StopStockPgProcessAsync(host, ct);
             Assert.Single(await source.V8VolumeAuthorities.AsNoTracking().ToArrayAsync(ct));
             Assert.True(await new V8VolumeBootstrap(source).VerifyCreationProofAsync(deployment, volume, pin, ct));
             Assert.Empty(await source.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().ToArrayAsync(ct));

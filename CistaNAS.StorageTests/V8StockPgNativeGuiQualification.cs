@@ -1,4 +1,4 @@
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Xml.Linq;
@@ -7,7 +7,7 @@ using Xunit;
 
 namespace CistaNAS.StorageTests;
 
-/// <summary>Runs only the actual product desktop GUI and Linux kernel mount against the disposable stock PG writer.</summary>
+/// <summary>Runs the actual product desktop GUI and native mount against the disposable stock PG writer.</summary>
 internal static class V8StockPgNativeGuiQualification
 {
     internal const string FileName = "pg-native-gui-sparse.bin";
@@ -24,26 +24,32 @@ internal static class V8StockPgNativeGuiQualification
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
         byte[] volumePassword, CancellationToken ct)
     {
-        Assert.True(OperatingSystem.IsLinux() && origin.IsLoopback && origin.Scheme == "https");
-        Assert.True(File.Exists(project) && File.Exists(caPath) && File.Exists("/dev/fuse"));
+        bool windows = OperatingSystem.IsWindows();
+        Assert.True((windows || OperatingSystem.IsLinux()) && origin.IsLoopback && origin.Scheme == "https");
+        Assert.True(File.Exists(project) && File.Exists(caPath) && (windows || File.Exists("/dev/fuse")));
         string results = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")
             ?? throw new InvalidOperationException("Missing isolated GUI results directory."));
         Directory.CreateDirectory(results);
         const string reportName = "pg-stock-native-gui.trx";
         string report = Path.Combine(results, reportName);
         Assert.False(File.Exists(report));
-        var start = new ProcessStartInfo("xvfb-run")
+        var start = new ProcessStartInfo(windows ? "dotnet" : "xvfb-run")
         {
             UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
             WorkingDirectory = Path.GetDirectoryName(project)!
         };
-        foreach (string arg in new[] { "-a", "dotnet", "test", project, "--no-build", "-c", "Release",
-            "--filter", "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.PostgreSqlNormalGuiMountCreatesSparseFileAndRemounts",
+        if (!windows) { start.ArgumentList.Add("-a"); start.ArgumentList.Add("dotnet"); }
+        string method = windows ? "PostgreSqlNormalWindowsGuiMountCreatesSparseFileAndRemounts" : "PostgreSqlNormalGuiMountCreatesSparseFileAndRemounts";
+        string configuration = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_CONFIGURATION") ?? "Release";
+        Assert.Contains(configuration, new[] { "Debug", "Release" });
+        foreach (string arg in new[] { "test", project, "--no-build", "-c", configuration,
+            "--filter", "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests." + method,
             "--logger", "console;verbosity=normal", "--logger", "trx;LogFileName=" + reportName,
             "--results-directory", results })
             start.ArgumentList.Add(arg);
         // Only this generated fixture CA is trusted in the child process; product TLS validation remains intact.
-        start.Environment["SSL_CERT_FILE"] = caPath;
+        if (windows) start.Environment["CISTANAS_QA_PG_GUI_CA"] = caPath;
+        else start.Environment["SSL_CERT_FILE"] = caPath;
         start.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
         foreach (string key in start.Environment.Keys.Where(k => k.StartsWith("CISTANAS_QA_PAIRED_", StringComparison.Ordinal)
             || k.StartsWith("AWS_", StringComparison.Ordinal)).ToArray())
@@ -69,7 +75,7 @@ internal static class V8StockPgNativeGuiQualification
             var document = XDocument.Load(report);
             var result = Assert.Single(document.Descendants().Where(e => e.Name.LocalName == "UnitTestResult"));
             Assert.Equal("Passed", (string?)result.Attribute("outcome"));
-            Assert.EndsWith(".PostgreSqlNormalGuiMountCreatesSparseFileAndRemounts", (string?)result.Attribute("testName"));
+            Assert.EndsWith("." + method, (string?)result.Attribute("testName"));
             string evidence = await File.ReadAllTextAsync(report, ct);
             string sha = Convert.ToHexString(SHA256.HashData(Oracle()));
             for (int i = 0; i < 3; i++)
@@ -80,6 +86,7 @@ internal static class V8StockPgNativeGuiQualification
             Assert.Contains("V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH", evidence, StringComparison.Ordinal);
+            if (windows) Assert.Contains("V8_PG_NORMAL_GUI_WINDOWS_DOKAN_STRICT", evidence, StringComparison.Ordinal);
             Console.WriteLine($"V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT SHA={sha}");
         }
         finally

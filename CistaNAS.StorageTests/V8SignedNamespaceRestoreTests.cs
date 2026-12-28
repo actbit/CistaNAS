@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Amazon.S3;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -37,9 +38,11 @@ public sealed class V8PairedSeaweedMultiFactAttribute : FactAttribute
 {
     public V8PairedSeaweedMultiFactAttribute()
     {
+        bool native = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_BIN"))
+            && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_DATADIR"));
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED") is null
             || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG") is null
-            || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") is null)
+            || (!native && Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") is null))
             Skip = "Requires the isolated multi-volume SeaweedFS source fixture.";
     }
 }
@@ -84,7 +87,35 @@ public sealed partial class V8SignedNamespaceRestoreTests
         const string stockLoginPassword = "synthetic-PG-login9!";
         byte[] stockVolumePassword = "synthetic PG volume password"u8.ToArray();
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
-        if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
+        string? nativeBin = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_BIN") : null;
+        string? nativeData = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_NATIVE_DATADIR") : null;
+        NpgsqlConnectionStringBuilder? nativeConnection = null;
+        if (pg && (!string.IsNullOrEmpty(nativeBin) || !string.IsNullOrEmpty(nativeData)))
+        {
+            // Only this explicit, disposable Windows fixture may use native tools.
+            // Prove the exact separately initialized data directory before touching a database.
+            Assert.True(OperatingSystem.IsWindows() && seaweed && checkMultipleVolumes);
+            Assert.True(GetConsoleProcessList(new uint[1], 1) != 0,
+                "Launch the native qualification in a dedicated console so scoped graceful shutdown is available.");
+            Assert.True(string.IsNullOrEmpty(container) && !string.IsNullOrEmpty(nativeBin) && !string.IsNullOrEmpty(nativeData));
+            Assert.True(Path.IsPathFullyQualified(nativeBin!) && Path.IsPathFullyQualified(nativeData!));
+            Assert.True(Directory.Exists(nativeData));
+            foreach (string tool in new[] { "pg_dump.exe", "pg_restore.exe", "createdb.exe" })
+                Assert.True(File.Exists(Path.Combine(nativeBin!, tool)));
+            nativeConnection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG"));
+            Assert.True(nativeConnection.Host == "127.0.0.1" && nativeConnection.Port is >= 49152 and <= 65535
+                && nativeConnection.Database == "backup_src" && nativeConnection.Username == "fixture"
+                && !nativeConnection.Pooling && nativeConnection.Password is { Length: >= 24 });
+            await using var check = new NpgsqlConnection(nativeConnection.ConnectionString);
+            await check.OpenAsync();
+            await using var dataDirectory = new NpgsqlCommand("SHOW data_directory", check);
+            var actual = Assert.IsType<string>(await dataDirectory.ExecuteScalarAsync());
+            Assert.True(string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(nativeData!)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(actual)), StringComparison.OrdinalIgnoreCase),
+                "Native PostgreSQL must be the exact independently initialized disposable cluster.");
+            Console.WriteLine("V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED");
+        }
+        else if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
         string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
@@ -1288,11 +1319,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Console.WriteLine("V8_PG_EXISTING_CONTROL_STOCK ENROLL_SLOT_SHARE EXACT_REPLAY RECIPIENT_G2_FULL_SHA VOLUME_CREATE_REFUSED");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(key); }
-                                using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
-                                    ArgumentList = { "-TERM", host.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
-                                await terminate.WaitForExitAsync(stop); Assert.Equal(0, terminate.ExitCode);
-                                await host.WaitForExitAsync(stop); host.WaitForExit();
-                                Assert.Equal(0, host.ExitCode);
+                                await StopStockPgProcessAsync(host, stop);
                                 Assert.Contains(lines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
                             finally { if (!host.HasExited) { host.Kill(entireProcessTree: true); await host.WaitForExitAsync(); } }
@@ -1368,6 +1395,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
                                 RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+                            // .NET 10: Ctrl+Break is routed only to this newly created
+                            // process group, never to the test host or the user's console group.
+                            if (OperatingSystem.IsWindows()) start.CreateNewProcessGroup = true;
                             start.ArgumentList.Add(program);
                             start.Environment["ASPNETCORE_URLS"] = origin.GetLeftPart(UriPartial.Authority);
                             start.Environment["AllowedHosts"] = "127.0.0.1";
@@ -1467,17 +1497,22 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
                         // Ordinary stock HTTPS process with the separately opted-in dynamic mode.
                         // The original configuration pins remain unchanged after the prior signed expansion.
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                         string? guiProject = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT");
                         bool nativeGui = !string.IsNullOrEmpty(guiProject);
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui ? 9 : 6));
-                        (Guid VolumeId, Guid SlotId) browserCreation = default;
+#if CISTANAS_PG_NATIVE_QA
+                        Assert.True(nativeGui, "Explicit native GUI project required for native qualification.");
+#endif
 #else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
 #endif
+#if CISTANAS_PG_BROWSER_QA
+                        (Guid VolumeId, Guid SlotId) browserCreation = default;
+#endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                         if (nativeGui) dynamicSpec.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
 #endif
                         Guid dynamicVolumeId = Guid.NewGuid();
@@ -1626,10 +1661,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Equal(dynamicG2, await ReadAllAsync(dynamicReader, dynamicStop));
                                 }
                                 finally { CryptographicOperations.ZeroMemory(dynamicKey); }
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                                 if (nativeGui)
                                     await V8StockPgNativeGuiQualification.RunAsync(guiProject!, origin, qaCaPath,
                                         deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
+#endif
+#if CISTANAS_PG_BROWSER_QA
                                 browserCreation = await V8StockPgBrowserQualification.RunAsync(origin,
                                     Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
                                     enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
@@ -1733,11 +1770,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Console.WriteLine($"V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA={Convert.ToHexString(inlineHash.GetHashAndReset())}");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(inlineGroup); }
-                                using var dynamicTerminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
-                                    ArgumentList = { "-TERM", dynamicHost.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
-                                await dynamicTerminate.WaitForExitAsync(dynamicStop); Assert.Equal(0, dynamicTerminate.ExitCode);
-                                await dynamicHost.WaitForExitAsync(dynamicStop); dynamicHost.WaitForExit();
-                                Assert.Equal(0, dynamicHost.ExitCode);
+                                await StopStockPgProcessAsync(dynamicHost, dynamicStop);
                                 Assert.Contains(dynamicLines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
                             finally
@@ -1879,7 +1912,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             byte[] historicalBytes = await ReadAllAsync(historicalReader, dynamicStop);
                             Assert.Equal(dynamicG1, historicalBytes);
                             Console.WriteLine("V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(historicalBytes)));
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                             if (nativeGui)
                             {
                                 var guiEntry = Assert.Single(dynamicRestoredListing.Entries.Where(e =>
@@ -2821,12 +2854,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
         async Task ContainerAsync(Stream? input, Stream? output, params string[] cmd)
         {
-            var info = new ProcessStartInfo("docker") { UseShellExecute = false, RedirectStandardError = true,
-                RedirectStandardInput = input is not null, RedirectStandardOutput = true };
-            info.ArgumentList.Add("exec");
-            if (input is not null) info.ArgumentList.Add("-i");
-            info.ArgumentList.Add(container!);
-            foreach (var arg in cmd) info.ArgumentList.Add(arg);
+            ProcessStartInfo info;
+            if (nativeConnection is not null)
+            {
+                Assert.True(cmd.Length > 0 && cmd[0] is "pg_dump" or "pg_restore" or "createdb");
+                info = new ProcessStartInfo(Path.Combine(nativeBin!, cmd[0] + ".exe"));
+                foreach (string key in info.Environment.Keys.Where(k => k.StartsWith("PG", StringComparison.OrdinalIgnoreCase)).ToArray())
+                    info.Environment.Remove(key);
+                info.Environment["PGPASSWORD"] = nativeConnection.Password!;
+                info.Environment["PGCONNECT_TIMEOUT"] = "5";
+                info.ArgumentList.Add("-h");
+                info.ArgumentList.Add(nativeConnection.Host);
+                info.ArgumentList.Add("-p");
+                info.ArgumentList.Add(nativeConnection.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                foreach (var arg in cmd.Skip(1)) info.ArgumentList.Add(arg);
+            }
+            else
+            {
+                info = new ProcessStartInfo("docker");
+                info.ArgumentList.Add("exec");
+                if (input is not null) info.ArgumentList.Add("-i");
+                info.ArgumentList.Add(container!);
+                foreach (var arg in cmd) info.ArgumentList.Add(arg);
+            }
+            info.UseShellExecute = false;
+            info.RedirectStandardError = true;
+            info.RedirectStandardInput = input is not null;
+            info.RedirectStandardOutput = true;
             using var process = Process.Start(info) ?? throw new IOException("Could not run disposable PostgreSQL fixture.");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var err = process.StandardError.ReadToEndAsync(timeout.Token);
@@ -2840,6 +2894,36 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Assert.True(process.ExitCode == 0, "Disposable PostgreSQL backup/restore command failed.");
         }
     }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetConsoleProcessList([Out] uint[] processList, uint processCount);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+
+    internal static async Task StopStockPgProcessAsync(Process process, CancellationToken ct)
+    {
+        Assert.False(process.HasExited);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(process.StartInfo.CreateNewProcessGroup && process.Id > 0
+                && process.Id != Environment.ProcessId);
+            // CTRL_BREAK_EVENT maps to ConsoleLifetime's graceful SIGQUIT.
+            // Refuse a missing console or failed targeted signal; never broadcast.
+            Assert.True(GenerateConsoleCtrlEvent(1, checked((uint)process.Id)),
+                "Could not signal only the disposable stock PG host: " + Marshal.GetLastWin32Error());
+        }
+        else
+        {
+            using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
+                ArgumentList = { "-TERM", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } })
+                ?? throw new IOException("Fixture stop unavailable.");
+            await terminate.WaitForExitAsync(ct); Assert.Equal(0, terminate.ExitCode);
+        }
+        await process.WaitForExitAsync(ct); process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
     // Positive synthetic saved-file transport uses the existing private staging,
     // verification, and publication implementations in fresh actual DB contexts.
     private sealed class StoppedCreditFixtureTransport(Func<AppDbContext> open, IStorageProvider objects,
