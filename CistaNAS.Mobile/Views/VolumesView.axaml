@@ -14,6 +14,7 @@
         <Button Content="RAMプレビュー設定" Command="{Binding OpenPreviewSettingsCommand}" Margin="0,0,8,8"/>
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
         <Button Content="作成..." IsVisible="{Binding !IsV8LimitedControlPlane}" Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
+        <Button Content="旧方式で作成（任意）" IsVisible="{Binding IsV8DefaultCreation}" Command="{Binding CreateLegacyVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
         <Button Content="V8 署名 ID" Command="{Binding OpenV8SigningIdentityCommand}" IsVisible="{Binding HasV8SigningIdentity}" Margin="0,0,8,8" />
         <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8Vault}" Command="{Binding OpenV8PasswordVaultCommand}" Margin="0,0,8,8" />

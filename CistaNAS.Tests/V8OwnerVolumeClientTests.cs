@@ -100,6 +100,8 @@ public sealed class V8OwnerVolumeClientTests
     [Theory]
     [InlineData("verified-normal-writer-strict-signed-volume-control-v1", false)]
     [InlineData("verified-normal-writer-strict-signed-volume-vault-control-v1", true)]
+    [InlineData("verified-normal-writer-mixed-strict-signed-volume-control-v1", false)]
+    [InlineData("verified-normal-writer-mixed-strict-signed-volume-vault-control-v1", true)]
     public async Task StrictNormalReadRequiresMatchingIndependentSignedProof(string mode, bool vault)
     {
         V8SignedOwnerVolumeBootstrap? signed = null;
@@ -130,6 +132,10 @@ public sealed class V8OwnerVolumeClientTests
         }, servingMode: mode));
         var own = (await client.GetOwnAsync())!;
         Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof && client.CanCreateSignedOwnerVolume);
+        bool mixed = mode.Contains("-mixed-", StringComparison.Ordinal);
+        Assert.Equal(mixed, client.IsVerifiedMixedV8WriterSession);
+        Assert.Equal(!mixed, client.IsExclusiveV8VolumeHome);
+        Assert.True(client.IsNormalControlPlaneReadOnly);
         Assert.Equal(vault, client.CanUsePasswordVault);
         Assert.True(await client.IsOwnerVolumeManagementAvailableAsync(own));
         var session = client.BindOwnerVolumes(own, Deployment, Pin);

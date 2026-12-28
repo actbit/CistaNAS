@@ -54,15 +54,23 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string NormalSignedVolumeVaultMode = "verified-normal-writer-signed-volume-vault-control-v1";
     private const string StrictSignedOwnerMode = "verified-normal-writer-strict-signed-volume-control-v1";
     private const string StrictSignedVaultMode = "verified-normal-writer-strict-signed-volume-vault-control-v1";
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11;
-    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11;
+    // Mixed serving is a distinct authenticated capability, never inferred from
+    // a successful legacy list request or the presence of V8 endpoints.
+    private const string MixedSignedOwnerMode = "verified-normal-writer-mixed-strict-signed-volume-control-v1";
+    private const string MixedSignedVaultMode = "verified-normal-writer-mixed-strict-signed-volume-vault-control-v1";
+    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13;
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
+    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13;
     private const string FirstOwnerCommissionMode = "verified-first-owner-commission-v1";
     internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) == 9;
-    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11;
-    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11;
+    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13;
+    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11 or 13;
     // Existing-volume control only, not owner-volume creation, vault or legacy APIs.
-    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11;
+    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
     internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession || IsVerifiedNormalWriterSession || IsFirstOwnerCommissioningSession;
+    // V8's unsigned control paths remain read-only in both profiles; only
+    // the exclusively prepared profile hides the separate legacy V7 UI.
+    internal bool IsExclusiveV8VolumeHome => IsNormalControlPlaneReadOnly && !IsVerifiedMixedV8WriterSession;
     internal bool CanUseResolvedWriterTransport(bool resolvedScope) => !IsFirstOwnerCommissioningSession && (IsVerifiedNormalWriterSession ? resolvedScope : IsNumericLoopbackSession);
     private string ResolvedInitialWriterPath(V8FileDekContext file) => IsVerifiedNormalWriterSession
         ? V8SequentialReplacementHttp.NormalResolvedInitialPath(file) : V8SequentialReplacementHttp.ResolvedInitialPath(file);
@@ -217,6 +225,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             else if (values.SequenceEqual([FirstOwnerCommissionMode], StringComparer.Ordinal)) mode = 9;
             else if (values.SequenceEqual([StrictSignedOwnerMode], StringComparer.Ordinal)) mode = 10;
             else if (values.SequenceEqual([StrictSignedVaultMode], StringComparer.Ordinal)) mode = 11;
+            else if (values.SequenceEqual([MixedSignedOwnerMode], StringComparer.Ordinal)) mode = 12;
+            else if (values.SequenceEqual([MixedSignedVaultMode], StringComparer.Ordinal)) mode = 13;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -242,13 +252,17 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             throw new NotSupportedException("First-owner commissioning permits only explicit signed volume registration.");
         if (servingMode == 1 && method != HttpMethod.Get && method != HttpMethod.Head)
             throw new NotSupportedException("This V8 server is explicitly read-only.");
-        if ((servingMode is 4 or 5 or 6 or 7 or 8) && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
+        // Apply the identical explicit scoped wire to every normal writer,
+        // including strict and mixed modes. Use the one captured mode so a
+        // concurrent invalidation cannot accidentally loosen an authorization.
+        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
+        if (normalWriter && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
             throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
-        if ((servingMode is 3 or 4 or 5 or 6 or 7 or 8) && method != HttpMethod.Get && method != HttpMethod.Head
-            && !IsScopedWriterFileMutation(path, servingMode is 4 or 5 or 6 or 7 or 8)
-            && !((servingMode is 5 or 6 or 7 or 8) && IsScopedExistingControlMutation(method, path))
-            && !((servingMode is 6 or 8) && IsScopedSignedVolumeCreation(method, path))
-            && !((servingMode is 7 or 8) && IsScopedVaultMutation(method, path)))
+        if ((servingMode == 3 || normalWriter) && method != HttpMethod.Get && method != HttpMethod.Head
+            && !IsScopedWriterFileMutation(path, normalWriter)
+            && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13) && IsScopedExistingControlMutation(method, path))
+            && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13) && IsScopedSignedVolumeCreation(method, path))
+            && !((servingMode is 7 or 8 or 11 or 13) && IsScopedVaultMutation(method, path)))
             throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),

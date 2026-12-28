@@ -271,6 +271,8 @@ public sealed class DesktopV8ReceiverSessionTests
     [InlineData("verified-normal-writer-signed-volume-control-v1", true, true, false)]
     [InlineData("verified-normal-writer-existing-vault-control-v1", true, false, true)]
     [InlineData("verified-normal-writer-signed-volume-vault-control-v1", true, true, true)]
+    [InlineData("verified-normal-writer-mixed-strict-signed-volume-control-v1", true, true, false)]
+    [InlineData("verified-normal-writer-mixed-strict-signed-volume-vault-control-v1", true, true, true)]
     public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned, bool canUseVault)
     {
         var enrollment = MakeEnrollment();
@@ -292,7 +294,7 @@ public sealed class DesktopV8ReceiverSessionTests
             }
             return Task.FromResult(response);
         });
-        var model = MakeModel((origin, bearer) => new(origin, bearer, wire));
+        var model = MakeModel((origin, bearer) => new(origin, bearer, wire), legacyVolume: true);
         model.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(MainViewModel.CanManageV8ReceiverSlots) && model.CanManageV8ReceiverSlots)
@@ -300,7 +302,18 @@ public sealed class DesktopV8ReceiverSessionTests
         };
         await model.LoginCommand.ExecuteAsync(null);
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(model.IsV8LimitedControlPlane);
+        bool mixed = mode.Contains("-mixed-", StringComparison.Ordinal);
+        Assert.Equal(!mixed, model.IsV8LimitedControlPlane);
+        Assert.Equal(mixed, model.IsV8DefaultCreation);
+        if (mixed) Assert.Equal("legacy-v7", Assert.Single(model.Volumes).Name);
+        else Assert.Empty(model.Volumes);
+        Assert.False(model.LegacyCreationVisible);
+        if (mixed)
+        {
+            model.ShowLegacyCreation = true;
+            Assert.True(model.LegacyCreationVisible);
+            model.ShowLegacyCreation = false;
+        }
         Assert.Equal(canWrite, model.CanWriteV8ExistingControls);
         Assert.Equal(canUseVault, model.CanOpenV8PasswordVault);
         Assert.False(model.IsAdmin);
@@ -310,14 +323,16 @@ public sealed class DesktopV8ReceiverSessionTests
         Assert.Equal(canUseVault, session.Client.CanUsePasswordVault);
         await model.LogoutCommand.ExecuteAsync(null);
         Assert.False(model.CanWriteV8ExistingControls);
+        Assert.False(model.IsV8DefaultCreation);
+        Assert.False(model.ShowLegacyCreation);
         Assert.Null(model.CurrentV8ReceiverSession);
     }
 
-    private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8) =>
+    private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8, bool legacyVolume = false) =>
         new(uri => new HttpClient(new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
         {
             "/api/v1/auth/login" => Json(new { accessToken = Bearer }),
-            "/api/v1/volumes" => Json(Array.Empty<object>()),
+            "/api/v1/volumes" => legacyVolume ? Json(new[] { new { name = "legacy-v7", encryptionMode = "group-e2ee-v7", encrypted = true, ownerUser = "stable-user", isHome = false, authorizedUsers = Array.Empty<string>(), authorizedGroups = Array.Empty<string>() } }) : Json(Array.Empty<object>()),
             _ => new(HttpStatusCode.NotFound),
         }))) { BaseAddress = uri }, () => Task.CompletedTask, connectV8: createV8)
         { ServerUrl = Original.AbsoluteUri, Username = "old-login-name", Password = "fixture-login" };

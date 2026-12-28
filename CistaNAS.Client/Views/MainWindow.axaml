@@ -64,6 +64,8 @@
                                        IsVisible="{Binding IsV8LimitedControlPlane}" />
                             <TextBlock Text="所有ボリュームまたは受信ボリュームを選び、利用可能な操作を行います。"
                                        TextWrapping="Wrap" IsVisible="{Binding IsV8LimitedControlPlane}" />
+                            <TextBlock Text="新規ボリュームは V8 が既定です。既存の旧方式ボリュームは下の一覧から利用できます。"
+                                       TextWrapping="Wrap" IsVisible="{Binding IsV8DefaultCreation}" />
                             <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
                                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
                                 <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
@@ -76,15 +78,18 @@
                         <Border IsVisible="{Binding !IsV8LimitedControlPlane}" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                                 BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,0,8">
                             <StackPanel Spacing="4">
-                                <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>
-                                <TextBox Text="{Binding CreateVolName}" PlaceholderText="ボリューム名" />
-                                <CheckBox Content="暗号化する" IsChecked="{Binding CreateVolEncrypted}" />
-                                <StackPanel IsVisible="{Binding CreateVolEncrypted}" Spacing="4">
-                                    <ComboBox ItemsSource="{Binding EncryptionModes}" SelectedItem="{Binding CreateVolEncMode}" />
-                                    <TextBox Text="{Binding CreateVolPassword}" PlaceholderText="パスワード" PasswordChar="*" />
+                                <CheckBox Content="旧方式で新規作成（任意）" IsChecked="{Binding ShowLegacyCreation}" IsVisible="{Binding IsV8DefaultCreation}" />
+                                <StackPanel Spacing="4" IsVisible="{Binding LegacyCreationVisible}">
+                                    <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>
+                                    <TextBox Text="{Binding CreateVolName}" PlaceholderText="ボリューム名" />
+                                    <CheckBox Content="暗号化する" IsChecked="{Binding CreateVolEncrypted}" />
+                                    <StackPanel IsVisible="{Binding CreateVolEncrypted}" Spacing="4">
+                                        <ComboBox ItemsSource="{Binding EncryptionModes}" SelectedItem="{Binding CreateVolEncMode}" />
+                                        <TextBox Text="{Binding CreateVolPassword}" PlaceholderText="パスワード" PasswordChar="*" />
+                                    </StackPanel>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button Content="作成" Command="{Binding CreateVolumeCommand}" IsEnabled="{Binding !IsBusy}" />
+                                    <Button Content="作成" Command="{Binding CreateVolumeCommand}" IsVisible="{Binding LegacyCreationVisible}" IsEnabled="{Binding !IsBusy}" />
                                     <Button Content="削除" Command="{Binding DeleteVolumeCommand}" IsEnabled="{Binding SelectedVolume, Converter={x:Static ObjectConverters.IsNotNull}}" />
                                     <Button Content="共有" Command="{Binding ShowShareCommand}" IsEnabled="{Binding SelectedVolume, Converter={x:Static ObjectConverters.IsNotNull}}" />
                                 </StackPanel>
