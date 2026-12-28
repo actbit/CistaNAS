@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Amazon.S3;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -94,6 +95,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
             // Only this explicit, disposable Windows fixture may use native tools.
             // Prove the exact separately initialized data directory before touching a database.
             Assert.True(OperatingSystem.IsWindows() && seaweed && checkMultipleVolumes);
+            Assert.True(GetConsoleProcessList(new uint[1], 1) != 0,
+                "Launch the native qualification in a dedicated console so scoped graceful shutdown is available.");
             Assert.True(string.IsNullOrEmpty(container) && !string.IsNullOrEmpty(nativeBin) && !string.IsNullOrEmpty(nativeData));
             Assert.True(Path.IsPathFullyQualified(nativeBin!) && Path.IsPathFullyQualified(nativeData!));
             Assert.True(Directory.Exists(nativeData));
@@ -1316,11 +1319,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Console.WriteLine("V8_PG_EXISTING_CONTROL_STOCK ENROLL_SLOT_SHARE EXACT_REPLAY RECIPIENT_G2_FULL_SHA VOLUME_CREATE_REFUSED");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(key); }
-                                using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
-                                    ArgumentList = { "-TERM", host.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
-                                await terminate.WaitForExitAsync(stop); Assert.Equal(0, terminate.ExitCode);
-                                await host.WaitForExitAsync(stop); host.WaitForExit();
-                                Assert.Equal(0, host.ExitCode);
+                                await StopStockPgProcessAsync(host, stop);
                                 Assert.Contains(lines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
                             finally { if (!host.HasExited) { host.Kill(entireProcessTree: true); await host.WaitForExitAsync(); } }
@@ -1396,6 +1395,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
                                 RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+                            // .NET 10: Ctrl+Break is routed only to this newly created
+                            // process group, never to the test host or the user's console group.
+                            if (OperatingSystem.IsWindows()) start.CreateNewProcessGroup = true;
                             start.ArgumentList.Add(program);
                             start.Environment["ASPNETCORE_URLS"] = origin.GetLeftPart(UriPartial.Authority);
                             start.Environment["AllowedHosts"] = "127.0.0.1";
@@ -1768,11 +1770,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Console.WriteLine($"V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA={Convert.ToHexString(inlineHash.GetHashAndReset())}");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(inlineGroup); }
-                                using var dynamicTerminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
-                                    ArgumentList = { "-TERM", dynamicHost.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
-                                await dynamicTerminate.WaitForExitAsync(dynamicStop); Assert.Equal(0, dynamicTerminate.ExitCode);
-                                await dynamicHost.WaitForExitAsync(dynamicStop); dynamicHost.WaitForExit();
-                                Assert.Equal(0, dynamicHost.ExitCode);
+                                await StopStockPgProcessAsync(dynamicHost, dynamicStop);
                                 Assert.Contains(dynamicLines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
                             finally
@@ -2896,6 +2894,36 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Assert.True(process.ExitCode == 0, "Disposable PostgreSQL backup/restore command failed.");
         }
     }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetConsoleProcessList([Out] uint[] processList, uint processCount);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+
+    private static async Task StopStockPgProcessAsync(Process process, CancellationToken ct)
+    {
+        Assert.False(process.HasExited);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(process.StartInfo.CreateNewProcessGroup && process.Id > 0
+                && process.Id != Environment.ProcessId);
+            // CTRL_BREAK_EVENT maps to ConsoleLifetime's graceful SIGQUIT.
+            // Refuse a missing console or failed targeted signal; never broadcast.
+            Assert.True(GenerateConsoleCtrlEvent(1, checked((uint)process.Id)),
+                "Could not signal only the disposable stock PG host: " + Marshal.GetLastWin32Error());
+        }
+        else
+        {
+            using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
+                ArgumentList = { "-TERM", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } })
+                ?? throw new IOException("Fixture stop unavailable.");
+            await terminate.WaitForExitAsync(ct); Assert.Equal(0, terminate.ExitCode);
+        }
+        await process.WaitForExitAsync(ct); process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
     // Positive synthetic saved-file transport uses the existing private staging,
     // verification, and publication implementations in fresh actual DB contexts.
     private sealed class StoppedCreditFixtureTransport(Func<AppDbContext> open, IStorageProvider objects,
