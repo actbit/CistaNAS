@@ -81,6 +81,10 @@ internal static class V8MixedStockBrowserQualification
         Assert.Equal(0, Volatile.Read(ref legacyWrites));
         await createV8.ClickAsync();
         await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        await page.Locator("#v8-deployment").WaitForAsync(new() { Timeout = timeout });
+        // The existing legacy V7 page may have its independent public-key
+        // trust store. V8 must not create another persistent data store.
+        var preV8Databases = await page.EvaluateAsync<string[]>("async () => (await indexedDB.databases()).map(d => d.name).sort()");
         await Fill("#v8-deployment", deployment.ToString("D"));
         await Fill("#v8-owner-id", card.UserId);
         await Fill("#v8-owner-fingerprint", card.Fingerprint);
@@ -125,6 +129,66 @@ internal static class V8MixedStockBrowserQualification
         var preview = page.Locator("#v8-owner-preview-text");
         await preview.WaitForAsync(new() { Timeout = timeout });
         Assert.Equal(OracleText, await preview.TextContentAsync());
+
+        // Actual same-origin browser state, not a mocked transport. Save a
+        // nonsecret RAM limit and verify it is the only persistent settings
+        // record, with strictly numeric fields (and the calculated validity
+        // flag). Never output browser storage values, credentials or tokens.
+        await page.GetByText("RAMプレビュー設定", new() { Exact = true }).ClickAsync();
+        await Fill("#v8-text-limit", "8");
+        await page.Locator("#v8-preview-limit-save").ClickAsync();
+        await page.WaitForFunctionAsync("() => JSON.parse(localStorage.getItem('cista_v8_preview_limits') || '{}').TextKiB === 8",
+            options: new PageWaitForFunctionOptions { Timeout = timeout });
+        async Task VerifyOnlyNonsecretClientPreferencesAsync()
+        {
+            Assert.True(await page.EvaluateAsync<bool>("""
+                () => {
+                    if (sessionStorage.length !== 0 ||
+                        Object.keys(localStorage).length !== 1 ||
+                        localStorage.key(0) !== 'cista_v8_preview_limits') return false;
+                    const settings = JSON.parse(localStorage.getItem('cista_v8_preview_limits'));
+                    const numeric = ['ImageFileMiB','ImageDecodedMiB','TextKiB','TotalMiB'];
+                    return numeric.every(k => Number.isInteger(settings[k])) &&
+                        settings.TextKiB === 8 &&
+                        Object.keys(settings).every(k => numeric.includes(k) || (k === 'IsValid' && settings[k] === true));
+                }
+                """), "Only the numeric preview preference may persist; no session storage.");
+            var currentDatabases = await page.EvaluateAsync<string[]>("async () => (await indexedDB.databases()).map(d => d.name).sort()");
+            Assert.True(preV8Databases.SequenceEqual(currentDatabases, StringComparer.Ordinal), "V8 must not create another IndexedDB database.");
+        }
+        await VerifyOnlyNonsecretClientPreferencesAsync();
+
+        // Logout in this same tab before reauthenticating, so restarting WASM
+        // cannot conceal retained keys or visible previews.
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
+        var signIn = page.Locator(".sidebar").GetByRole(AriaRole.Link, new() { Name = "ログイン", Exact = true });
+        await signIn.WaitForAsync(new() { Timeout = timeout });
+        await Assertions.Expect(preview).ToHaveCountAsync(0);
+        await VerifyOnlyNonsecretClientPreferencesAsync();
+        await signIn.ClickAsync();
+        await page.WaitForURLAsync("**/login", new() { Timeout = timeout });
+        await page.Locator("form input[type=password]").WaitForAsync(new() { Timeout = timeout });
+        Assert.True(string.IsNullOrEmpty(await page.Locator("form input[type=password]").InputValueAsync()), "The login password must not be reused.");
+        await page.Locator("form input").Nth(0).FillAsync(card.UserId);
+        await page.Locator("form input").Nth(0).PressAsync("Tab");
+        await page.Locator("form input[type=password]").FillAsync(login);
+        await page.Locator("form input[type=password]").PressAsync("Tab");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        await page.Locator("#v8-owner-fingerprint").WaitForAsync(new() { Timeout = timeout });
+        Assert.True(string.IsNullOrEmpty(await page.Locator("#v8-owner-fingerprint").InputValueAsync()), "The independent fingerprint must be re-entered.");
+        Assert.True(string.IsNullOrEmpty(await page.Locator("#v8-deployment").InputValueAsync()), "The deployment pin must not be reused.");
+        await Assertions.Expect(page.Locator("#v8-volume-password")).ToHaveCountAsync(0);
+        await Assertions.Expect(preview).ToHaveCountAsync(0);
+        await page.GetByText("RAMプレビュー設定", new() { Exact = true }).ClickAsync();
+        await Assertions.Expect(page.Locator("#v8-text-limit")).ToHaveValueAsync("8", new() { Timeout = timeout });
+        await VerifyOnlyNonsecretClientPreferencesAsync();
+        await page.ReloadAsync();
+        await signIn.WaitForAsync(new() { Timeout = timeout });
+        Assert.False(await page.Locator(".sidebar").GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).IsVisibleAsync());
+        await Assertions.Expect(preview).ToHaveCountAsync(0);
+        await VerifyOnlyNonsecretClientPreferencesAsync();
+        Console.WriteLine("V8_MIXED_BROWSER_RAM_SESSION_LOGOUT_RELOGIN_RELOAD NO_PREVIEW_OR_PIN_REUSE ONLY_NUMERIC_PREFERENCES NO_NEW_INDEXEDDB");
         Assert.Equal(0, Volatile.Read(ref legacyWrites));
         Assert.Equal(0, Volatile.Read(ref rateLimited));
         Console.WriteLine("V8_MIXED_BROWSER_DEFAULT OLD_V7_VISIBLE LEGACY_CREATE_EXPLICIT SIGNED_V8_CREATE_UPLOAD_PREVIEW NO_LEGACY_WRITES");
