@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -114,6 +114,9 @@ try {
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE = '1'
     }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW = '1'
+    }
     $testArgs = @('test','CistaNAS.StorageTests/CistaNAS.StorageTests.csproj','--no-build','-c','Release','-p:V8PgNativeQualification=true',
         '--filter','FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume',
         '--logger','"console;verbosity=normal"','--logger','"trx;LogFileName=pg-stock-windows.trx"','--results-directory',('"' + $results + '"'))
@@ -183,6 +186,21 @@ try {
             $risk, $ordinals = $pair.Split(':')
             if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing truncate changed ordinal $risk" }
         }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow') {
+        foreach ($risk in @('038','040')) {
+            foreach ($iteration in 0..2) {
+                if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing native $risk $iteration" }
+            }
+            $generations = if ($risk -eq '040') { @(1,2) } else { @(1,2,3) }
+            foreach ($generation in $generations) {
+                if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-$risk GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing restore $risk $generation" }
+            }
+            if ($report -notmatch "V8_RISK_RANDOM_HTTPS ID=R-$risk GENERATION=[23] BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing direct HTTPS $risk" }
+        }
+        if (-not $report.Contains('V8_RISK_RANDOM_NOOP ID=R-040 GENERATION=2 NO_DELTA_ADMISSION')) { throw 'Missing overflow no-op proof' }
+        if ($report -notmatch 'V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES=[1-9][0-9]* PRIOR_BODY_RETAINED') { throw 'Missing equal-page measured physical delta' }
+        if (-not $mixedGui.Contains('V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED')) { throw 'Missing native overflow rejection' }
     }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'
 }
