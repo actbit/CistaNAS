@@ -934,16 +934,29 @@ public sealed class V8DokanManagedReadOnlyTests
                         }
                         Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(filePath)));
                         string destination = Path.Combine(folderPath, "Renamed.bin");
-                        File.Move(filePath, destination);
                         string temporaryPath = Path.Combine(folderPath, "temp.bin");
                         File.WriteAllBytes(temporaryPath, [0x31, 0x23]);
+                        using (var pinnedRead = File.OpenRead(temporaryPath))
+                        {
+                            Assert.Equal(SHA256.HashData(new byte[] { 0x31, 0x23 }), SHA256.HashData(pinnedRead));
+                            File.Move(filePath, destination);
+                            pinnedRead.Position = 0;
+                            Assert.Equal(SHA256.HashData(new byte[] { 0x31, 0x23 }), SHA256.HashData(pinnedRead));
+                        }
                         string replacementPath = Path.Combine(folderPath, "replace-target.bin");
                         File.WriteAllBytes(replacementPath, [0x22]);
-                        File.Move(temporaryPath, replacementPath, overwrite: true);
-                        Assert.False(File.Exists(temporaryPath));
-                        Assert.Equal(new byte[] { 0x31, 0x23 }, File.ReadAllBytes(replacementPath));
-                        Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_ATOMIC_REPLACE_VERIFIED");
-                        File.Delete(replacementPath);
+                        using (var pinnedRead = File.OpenRead(destination))
+                        {
+                            Assert.Equal(SHA256.HashData(expected), SHA256.HashData(pinnedRead));
+                            File.Move(temporaryPath, replacementPath, overwrite: true);
+                            Assert.False(File.Exists(temporaryPath));
+                            Assert.Equal(new byte[] { 0x31, 0x23 }, File.ReadAllBytes(replacementPath));
+                            Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_ATOMIC_REPLACE_VERIFIED");
+                            File.Delete(replacementPath);
+                            pinnedRead.Position = 0;
+                            Assert.Equal(SHA256.HashData(expected), SHA256.HashData(pinnedRead));
+                        }
+                        Console.WriteLine("V8_NAMESPACE_RISK_DOKAN_NATIVE_MOVE_REPLACE_UNLINK_UNRELATED_PINNED_READ");
                         Assert.False(File.Exists(replacementPath));
                         Assert.False(File.Exists(temporaryPath));
                         Assert.False(File.Exists(filePath));
@@ -1006,20 +1019,28 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(SHA256.HashData(expected), SHA256.HashData(observed));
                 fs.Cleanup(path, read);
 
-                var move = new CallbackInfo();
-                Assert.Equal(DokanResult.Success, fs.CreateFile(path, DokanFileAccess.Delete, FileShare.None,
-                    FileMode.Open, FileOptions.None, FileAttributes.Normal, move));
-                Assert.Equal(DokanResult.Success, fs.MoveFile(path, renamed, false, move));
-                fs.Cleanup(renamed, move);
-                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(path, out _, new CallbackInfo()));
-
-                // An independent initial file and a revoked or completed delete.
+                // A verified, unrelated read handle must not prohibit the
+                // ordinary source move. The target/path conflict rules remain.
                 var temporary = new CallbackInfo();
                 Assert.Equal(DokanResult.Success, fs.CreateFile(temp, access, FileShare.None,
                     FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, temporary));
                 Assert.Equal(DokanResult.Success, fs.WriteFile(temp, [0x31, 0x23], out n, 0, temporary));
                 fs.Cleanup(temp, temporary);
                 Assert.False(fs.HasCloseFailure);
+                var tempRead = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.GenericRead, FileShare.Read,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, tempRead));
+                var move = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(path, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, move));
+                Assert.Equal(DokanResult.Success, fs.MoveFile(path, renamed, false, move));
+                fs.Cleanup(renamed, move);
+                byte[] tempBytes = new byte[2];
+                Assert.Equal(DokanResult.Success, fs.ReadFile(temp, tempBytes, out int tempCount, 0, tempRead));
+                Assert.Equal(2, tempCount); Assert.Equal(new byte[] { 0x31, 0x23 }, tempBytes);
+                fs.Cleanup(temp, tempRead);
+                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(path, out _, new CallbackInfo()));
+
                 // A common editor's atomic temporary-file replacement must
                 // keep the source bytes and retire the exact previous target.
                 string replaceTarget = Path.Combine(nested, "replace-target.bin");
@@ -1029,6 +1050,9 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(DokanResult.Success, fs.WriteFile(replaceTarget, [0x22], out n, 0, oldTarget));
                 fs.Cleanup(replaceTarget, oldTarget);
                 Assert.False(fs.HasCloseFailure);
+                var anchorRead = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(renamed, DokanFileAccess.GenericRead, FileShare.Read,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, anchorRead));
                 var replace = new CallbackInfo();
                 Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.Delete, FileShare.None,
                     FileMode.Open, FileOptions.None, FileAttributes.Normal, replace));
@@ -1058,6 +1082,12 @@ public sealed class V8DokanManagedReadOnlyTests
                 fs.Cleanup(replaceTarget, confirmed);
                 Assert.False(fs.HasCloseFailure);
                 Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(replaceTarget, out _, new CallbackInfo()));
+                byte[] afterUnrelated = new byte[expected.Length];
+                Assert.Equal(DokanResult.Success, fs.ReadFile(renamed, afterUnrelated, out int anchorCount, 0, anchorRead));
+                Assert.Equal(expected.Length, anchorCount);
+                Assert.Equal(SHA256.HashData(expected), SHA256.HashData(afterUnrelated));
+                fs.Cleanup(renamed, anchorRead);
+                Console.WriteLine("V8_NAMESPACE_RISK_DOKAN_MANAGED_MOVE_REPLACE_UNLINK_UNRELATED_PINNED_READ");
                 var after = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(scope, volume, lifecycle.Token));
                 Assert.Equal(1, after.AvailableInitialRoots); // replacement/unlink does not credit retained drafts
                 Assert.Equal(DokanResult.Success, fs.GetDiskFreeSpace(out free, out capacityTotal, out totalFree, new CallbackInfo()));

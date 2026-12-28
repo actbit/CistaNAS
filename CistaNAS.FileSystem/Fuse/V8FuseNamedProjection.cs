@@ -185,6 +185,18 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
 
     public E2eeFuseMountOptions Options { get; }
     internal bool HasActiveHandle => !_handles.IsEmpty;
+    // A verified volume mount may keep an unrelated pinned read open during a
+    // signed namespace operation. Preserve the conservative fence for writes,
+    // pending creates, the exact source/destination, and affected descendants.
+    // The actual mutation rechecks this under the lifecycle gate.
+    internal bool HasConflictingNamespaceHandle(string source, string? destination = null)
+    {
+        if (!_allowVolumeDifferential) return HasActiveHandle;
+        static bool AtOrBelow(string path, string root) => string.Equals(path, root, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);
+        return _handles.Values.Any(h => h.Write || h.NewIdentity is not null || h.ReadOnly is null
+            || AtOrBelow(h.Path, source) || destination is not null && AtOrBelow(h.Path, destination));
+    }
     // Test/diagnostic measurement at completed kernel request boundaries.
     internal int RetainedDirtyPageBytes => _handles.Values.Sum(h => h.Random switch
     {
@@ -660,7 +672,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             _loginLifetime.ThrowIfCancellationRequested();
             lock (_stateGate)
             {
-                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before directory removal.");
+                if (HasConflictingNamespaceHandle(name)) throw new E2eeConflictException("Close the conflicting file handle before directory removal.");
                 if (!_children.TryGetValue(name, out var kids)) throw new DirectoryNotFoundException();
                 if (kids.Count != 0) throw new E2eeDirectoryNotEmptyException();
             }
@@ -688,7 +700,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             Binding binding;
             lock (_stateGate)
             {
-                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before unlinking.");
+                if (HasConflictingNamespaceHandle(name)) throw new E2eeConflictException("Close the conflicting file handle before unlinking.");
                 if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
                 if (!_files.TryGetValue(name, out var existing)) throw new FileNotFoundException();
                 binding = existing;
@@ -725,7 +737,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             string Remap(string old) => dest + old[source.Length..];
             lock (_stateGate)
             {
-                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before renaming.");
+                if (HasConflictingNamespaceHandle(source, dest)) throw new E2eeConflictException("Close the conflicting file handle before renaming.");
                 directory = _children.ContainsKey(source);
                 if (directory)
                 {

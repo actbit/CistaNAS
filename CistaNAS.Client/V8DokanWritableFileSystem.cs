@@ -310,7 +310,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     {
         var h = Active(info);
         if (!h.Delete || h.Directory != directory || h.Path.Length == 0 || h.Failed || h.Id is not null
-            || handles.Any(x => x != h && Below(x.Path, h.Path)) || projection.HasActiveHandle)
+            || handles.Any(x => x != h && Below(x.Path, h.Path)) || projection.HasConflictingNamespaceHandle(h.Path))
             return DokanResult.SharingViolation;
         if (directory && Children(h.Path).Count != 0) return NtStatus.DirectoryNotEmpty;
         h.DeleteApproved = true; // Windows can revoke DeletePending before Cleanup.
@@ -321,14 +321,15 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => Run(() =>
     {
         var h = Active(info);
-        if (!h.Delete || h.Id is not null || h.DeleteApproved || h.Path.Length == 0 || projection.HasActiveHandle)
+        if (!h.Delete || h.Id is not null || h.DeleteApproved || h.Path.Length == 0)
             return DokanResult.SharingViolation;
         if (!Same(Normalize(oldName), h.Path)) return DokanResult.InvalidHandle;
         var (dest, existing) = Resolve(newName);
         if (dest.Length == 0) return DokanResult.AccessDenied;
         if (Same(dest, h.Path)) dest = Join(Parent(dest), Leaf(Normalize(newName))); // case-only rename
         else if (existing is not null && !replace) return DokanResult.FileExists;
-        if (handles.Any(x => x != h && (Below(x.Path, h.Path) || Below(x.Path, dest)
+        if (projection.HasConflictingNamespaceHandle(h.Path, dest)
+            || handles.Any(x => x != h && (Below(x.Path, h.Path) || Below(x.Path, dest)
             || x.DeleteApproved && (Below(h.Path, x.Path) || Below(dest, x.Path)))))
             return DokanResult.SharingViolation;
         Await(projection.RenameAsync(h.Path, dest, replace, lifetime));
@@ -349,7 +350,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
                     if (h.Write && h.Id is ulong id) Await(projection.FlushAsync(id, lifetime));
                     if (info.DeletePending && h.DeleteApproved)
                     {
-                        if (projection.HasActiveHandle || handles.Any(x => Below(x.Path, h.Path)))
+                        if (projection.HasConflictingNamespaceHandle(h.Path) || handles.Any(x => Below(x.Path, h.Path)))
                             throw new E2eeConflictException("A conflicting handle was opened after delete approval.");
                         Await(h.Directory ? projection.RmdirAsync(h.Path, lifetime) : projection.UnlinkAsync(h.Path, lifetime));
                     }
