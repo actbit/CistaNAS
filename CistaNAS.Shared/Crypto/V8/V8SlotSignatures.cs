@@ -123,7 +123,7 @@ public static class V8SlotSignatures
         return signer.VerifySignature(signature);
     }
 
-    private static byte[] PolicyMessage(V8SlotPolicy policy)
+    internal static byte[] PolicyMessage(V8SlotPolicy policy)
     {
         if (policy.MaxVolumes is < 1 or > 1024 || policy.Generation < 1
             || policy.SlotPublicKeySha256.Length != HashLength || policy.Owners.Count > 64
@@ -156,7 +156,7 @@ public static class V8SlotSignatures
         return V7BinaryEncoding.EncodeDomain("CistaNAS/v8/signed-slot-policy/ml-dsa-65/1", fields.ToArray());
     }
 
-    private static byte[] UserSetEntryMessage(V8SlotPolicy policy, V8SlotSignerPin member)
+    internal static byte[] UserSetEntryMessage(V8SlotPolicy policy, V8SlotSignerPin member)
     {
         if (!IsFingerprint(member.Fingerprint) || !policy.Owners.Any(owner =>
             string.Equals(owner.UserId, member.UserId, StringComparison.Ordinal)
@@ -172,7 +172,7 @@ public static class V8SlotSignatures
             V7ContextField.Bytes("userSigningFingerprint", Convert.FromHexString(member.Fingerprint)));
     }
 
-    private static byte[] AttachmentMessage(V8SlotAttachment attachment)
+    internal static byte[] AttachmentMessage(V8SlotAttachment attachment)
     {
         if (attachment.PolicyGeneration < 1 || attachment.KeyEpoch < 1
             || attachment.SlotPolicySha256.Length != HashLength
