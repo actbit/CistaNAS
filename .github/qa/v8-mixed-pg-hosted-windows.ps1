@@ -181,7 +181,7 @@ try {
         }
         foreach ($pair in @('030:0,1','031:0','032:','033:0,1,2','034:0')) {
             $risk, $ordinals = $pair.Split(':')
-            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals\r?$") { throw "Missing truncate changed ordinal $risk" }
+            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing truncate changed ordinal $risk" }
         }
     }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'
