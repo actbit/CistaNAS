@@ -116,7 +116,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Console.WriteLine("V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED");
         }
         else if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used")
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used" or "seq_orphan_reclaimed")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
@@ -3372,6 +3372,69 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Console.WriteLine($"V8_STOPPED_CREDIT_USED_{(pg ? "PG" : "SQLITE")} RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH");
             }
             Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=4 stagedObjectRetained");
+
+            // A separate final stopped step. The earlier inventory, observation,
+            // credit and publication checks above preserved their original semantics.
+            // The only unrelated unbound body was injected by this disposable fixture.
+            string injectedKey = V8SequentialStagingService.ObjectKey(reservation, 2);
+            await using (var live = Open("src"))
+            {
+                Task<V8OfflineSequentialOrphanReclamation.Plan?> Prepare(bool stopped = true, bool retained = true)
+                    => V8OfflineSequentialOrphanReclamation.PrepareAsync(live, srcObjects, restoredPrior, priorObjects,
+                        priorCut, finalRestore, finalObjects, publishedCut, pin, reservation, stopped, retained);
+                Assert.True(await srcObjects.ExistsAsync(injectedKey));
+                Assert.Null(await Prepare());
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                // Remove only the test's deliberately injected unbound object, outside
+                // the reclamation service. It was never eligible for that service.
+                await srcObjects.DeleteAsync(injectedKey);
+                Assert.True(await V8OfflineSequentialAbandonment.ObserveAbsentAsync(srcObjects, injectedKey, default));
+                Assert.Null(await Prepare(stopped: false));
+                Assert.Null(await Prepare(retained: false));
+                var plan = Assert.IsType<V8OfflineSequentialOrphanReclamation.Plan>(await Prepare());
+                Assert.Single(plan.Inventory.Ordinals, o => o.State == V8OfflineSequentialAbandonment.InventoryState.VerifiedPresent);
+                Assert.Equal(stagedKey, plan.Inventory.Ordinals[0].ObjectKey);
+                Task<V8OfflineSequentialOrphanReclamation.Result> Reclaim(V8OfflineSequentialOrphanReclamation.Plan value,
+                    bool stopped = true, bool retained = true)
+                    => V8OfflineSequentialOrphanReclamation.ReclaimAsync(value, live, srcObjects, restoredPrior,
+                        priorObjects, finalRestore, finalObjects, stopped, retained);
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan, stopped: false));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan, retained: false));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused,
+                    await Reclaim(plan with { CurrentLogicalSha256 = new string('0', 64) }));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                // A changed prefix invalidates a previously valid deletion plan.
+                using (var injected = new MemoryStream(new byte[] { 9 }))
+                    Assert.True(await srcObjects.TryCreateImmutableAsync(injectedKey, injected));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                Assert.True(await srcObjects.ExistsAsync(injectedKey));
+                await srcObjects.DeleteAsync(injectedKey); // only the exact synthetic injection
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Reclaimed, await Reclaim(plan));
+                Assert.True(await V8OfflineSequentialAbandonment.ObserveAbsentAsync(srcObjects, stagedKey, default));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan)); // stale plan
+                var absentPlan = Assert.IsType<V8OfflineSequentialOrphanReclamation.Plan>(await Prepare());
+                Assert.True(absentPlan.Inventory.AllOrdinalsAbsent);
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.AlreadyAbsent, await Reclaim(absentPlan));
+                Assert.Equal(plan.CurrentLogicalSha256, absentPlan.CurrentLogicalSha256);
+                Assert.Equal(plan.Inventory.VerifiedCurrentReferenceSetSha256, absentPlan.Inventory.VerifiedCurrentReferenceSetSha256);
+                Assert.Equal(plan.Inventory.StillReservedCiphertextBytes, absentPlan.Inventory.StillReservedCiphertextBytes);
+                Assert.Equal(3, await live.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Assert.Equal(4, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.Equal(4, await live.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(4_194_659L, await live.Set<V8SequentialAdmissionRecord>().SumAsync(r => r.ReservedCiphertextBytes));
+                Console.WriteLine($"V8_STOPPED_ORPHAN_RECLAIM_{(pg ? "PG" : "SQLITE")} EXACT_ONE_DELETED UNKNOWN_STALE_REFUSED NO_CREDIT DB_UNCHANGED");
+            }
+            var reclaimedObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_orphan_reclaimed", 5)
+                : await CaptureAndRestoreSqlitePairAsync("seq_orphan_reclaimed", 5);
+            await using var reclaimedRestore = Open("seq_orphan_reclaimed");
+            await OpenPairAsync(reclaimedRestore, reclaimedObjects, g2, 2, sequentialEmptyReplacement: replacement);
+            await OpenPairAsync(finalRestore, finalObjects, g2, 2, sequentialEmptyReplacement: replacement);
+            await OpenPairAsync(restoredPrior, priorObjects, g1, 1);
+            Assert.False(await reclaimedObjects.ExistsAsync(stagedKey));
+            Assert.Equal(await V8StoppedNamedInitialLogicalCut.ComputeAsync(finalRestore, null, default),
+                await V8StoppedNamedInitialLogicalCut.ComputeAsync(reclaimedRestore, null, default));
+            Console.WriteLine($"V8_STOPPED_ORPHAN_RECLAIM_RESTORED_{(pg ? "PG" : "SQLITE")} G1_G2_AND_REPLACEMENT_FULL_SHA RETAINED_PAIRS_VERIFIED");
         }
 
         async Task<LocalStorageProvider> CaptureAndRestoreSqlitePairAsync(string phase, long revision)
