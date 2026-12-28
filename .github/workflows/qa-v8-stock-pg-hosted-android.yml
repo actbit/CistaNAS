@@ -35,6 +35,12 @@ jobs:
             sudo setfacl -m "u:$(id -u):rw" /dev/kvm
           fi
           test -r /dev/kvm && test -w /dev/kvm
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          if ! test -x "$ANDROID_HOME/emulator/emulator"; then
+            "$sdkmanager" "emulator" "platform-tools"
+          fi
+          test -x "$ANDROID_HOME/emulator/emulator"
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Build isolated ordinary and smoke APKs
         shell: bash
