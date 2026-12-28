@@ -548,7 +548,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             root.Delete(recursive: true);
         }
 
-        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "", bool isolatedImmutableFixture = true)
+        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "", bool isolatedImmutableFixture = true, string bucket = "paired-multi-fixture")
         {
             var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
             Assert.Equal("http", endpoint.Scheme);
@@ -564,7 +564,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             {
                 RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
             });
-            return new S3StorageProvider("paired-multi-fixture", "us-east-1", endpoint.AbsoluteUri,
+            return new S3StorageProvider(bucket, "us-east-1", endpoint.AbsoluteUri,
                 "paired-multi/" + deployment.ToString("N") + suffix, client,
                 new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: isolatedImmutableFixture);
         }
@@ -843,9 +843,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         cmd.CommandText = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'backup_src' AND backend_type = 'client backend'";
                         Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
                     }
-                    string sourceLogical;
-                    await using (var source = Open("src")) sourceLogical = await V8PostgreSqlLogicalCut.ComputeAsync(source);
+                    string sourceLogical, sourceLegacyLogical;
+                    // The stopped shared DB contains the account/group/legacy rows as
+                    // well as V8. Compare both logical domains from the same dump.
+                    await using (var source = Open("src"))
+                    {
+                        sourceLogical = await V8PostgreSqlLogicalCut.ComputeAsync(source);
+                        sourceLegacyLogical = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(source);
+                    }
                     Assert.Equal(64, sourceLogical.Length);
+                    Assert.Equal(64, sourceLegacyLogical.Length);
                     string spool = Path.Combine(root.FullName, "multi-input.dump");
                     await using (var output = File.Create(spool))
                         await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
@@ -880,6 +887,90 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory),
                         enableImmutableCreate: true);
                     var publishedObjects = new LocalStorageProvider(Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory));
+                    async Task VerifyMixedAdmissionAsync()
+                    {
+                        // Use two independently named buckets in the already isolated
+                        // SeaweedFS fixture. No existing production/fixture bucket is changed.
+                        string v8Bucket = "qa-mixed-v8-" + Guid.NewGuid().ToString("N");
+                        string oldBucket = "qa-mixed-v7-" + Guid.NewGuid().ToString("N");
+                        var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
+                        Assert.Equal("127.0.0.1", endpoint.Host);
+                        using (var client = new AmazonS3Client(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!,
+                            Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!, new AmazonS3Config
+                            { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true }))
+                        {
+                            await client.PutBucketAsync(v8Bucket, default);
+                            await client.PutBucketAsync(oldBucket, default);
+                        }
+                        await using var liveV8 = OpenMultiSeaweedFixture("-mixed", false, v8Bucket);
+                        await using var liveLegacy = OpenMultiSeaweedFixture("-mixed", false, oldBucket);
+                        var retainedLegacy = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-legacy-retained"));
+                        var freshLegacy = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-legacy-fresh"));
+                        foreach (string key in await publishedObjects.ListAsync(null))
+                            await liveV8.WriteAsync(key, new MemoryStream(Assert.IsType<byte[]>(await publishedObjects.ReadAsync(key)), writable: false));
+                        const string legacyName = "legacy-v7/chunks/existing.bin";
+                        byte[] original = Enumerable.Range(0, 65537).Select(i => (byte)(i * 23 + 5)).ToArray();
+                        byte[] newer = original.ToArray(); newer[17] ^= 0x42;
+                        await liveLegacy.WriteAsync(legacyName, new MemoryStream(original, writable: false));
+                        await retainedLegacy.WriteAsync(legacyName, new MemoryStream(original, writable: false));
+                        await freshLegacy.WriteAsync(legacyName, new MemoryStream(newer, writable: false));
+                        await using var input = File.OpenRead(publishedDump);
+                        await using var candidate = await RestoreMulti(input, "mixed_candidate", default);
+                        var cuts = new[] { first, second };
+                        var budget = new V8PairVerificationBudget(64L * 1024 * 1024, TimeSpan.FromMinutes(2));
+                        var mixed = new V8MixedLegacyStorageSet(liveLegacy, retainedLegacy, budget);
+                        Assert.Throws<InvalidDataException>(() => new V8MixedLegacyStorageSet(liveV8, retainedLegacy, budget).ValidateLive(liveV8));
+                        await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(recoveredDb, publishedObjects, candidate, liveV8,
+                            cuts, true, budget, explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed);
+                        var closed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                        Assert.True(closed.Matches); Assert.Null(closed.State.WriterId);
+                        Assert.False((await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default))!.Value.Matches);
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(candidate, liveV8, cuts, true, budget,
+                            explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true));
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(liveLegacy, default));
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(candidate, default));
+                        byte[] oldMarker = Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(liveLegacy, default));
+                        byte[] badMarker = "synthetic torn mixed marker"u8.ToArray();
+                        // Test-only fault injection on this unique disposable bucket.
+                        // The production admission implementation never compensates.
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(liveLegacy, oldMarker, badMarker, default));
+                        Assert.False((await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value.Matches);
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(candidate, liveV8, cuts, true, budget,
+                            explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed));
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(liveLegacy, badMarker, oldMarker, default));
+                        var active = Assert.IsType<V8PostgreSqlWriterAdmission.Claim>(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(candidate,
+                            liveV8, cuts, true, budget, explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed));
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(candidate, liveV8, active.Active, mixed: mixed));
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(candidate, liveV8, cuts, true, budget,
+                            explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed));
+                        // Simulate an ordinary legacy data replacement and account update
+                        // under the one synthetic admitted writer; V8 bytes stay intact.
+                        await liveLegacy.WriteAsync(legacyName, new MemoryStream(newer, writable: false));
+                        var account = await candidate.Users.SingleAsync(u => u.Id == owner);
+                        account.DefaultEncryptionMode = account.DefaultEncryptionMode == "server" ? "e2ee" : "server";
+                        await candidate.SaveChangesAsync(); candidate.ChangeTracker.Clear();
+                        await active.Drain.StopAndDrainAsync(default);
+                        string dump = Path.Combine(root.FullName, "mixed-active.dump");
+                        await using (var output = File.Create(dump))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                        await using var activeDump = File.OpenRead(dump);
+                        await using var fresh = await RestoreMulti(activeDump, "mixed_fresh", default);
+                        Assert.False(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, fresh, publishedObjects,
+                            cuts, active.Active.WriterId!.Value, active.Active.Revision, true, budget,
+                            explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed));
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(candidate, liveV8, active.Active, mixed: mixed));
+                        var exact = mixed with { Retained = freshLegacy };
+                        Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, fresh, publishedObjects,
+                            cuts, active.Active.WriterId!.Value, active.Active.Revision, true, budget,
+                            explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: exact));
+                        var after = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, exact))!.Value;
+                        Assert.True(after.Matches); Assert.Null(after.State.WriterId);
+                        Assert.Equal(newer, await liveLegacy.ReadAsync(legacyName));
+                        Assert.Equal(newer, await freshLegacy.ReadAsync(legacyName));
+                        Assert.Equal(original, await retainedLegacy.ReadAsync(legacyName));
+                        Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(fresh));
+                        Console.WriteLine("V8_MIXED_TRIPLE_CLAIM DISTINCT_BUCKETS SHARED_PG TORN_MARKER_REFUSED ORDINARY_EXCLUSIVE_REFUSED ACTIVE_RESTART_REFUSED STALE_LEGACY_REFUSED FRESH_JOINT_CLOSE");
+                    }
                     try
                     {
                         recovery = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(recoveredDb, publishedObjects,
@@ -887,6 +978,21 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.Equal(capture.Verified, recovery);
                         Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
+                        Assert.Equal(sourceLegacyLogical, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(recoveredDb));
+                        await using (var changedDump = File.OpenRead(publishedDump))
+                        await using (var legacyChanged = await RestoreMulti(changedDump, "legacy_logical_changed", default))
+                        {
+                            var account = await legacyChanged.Users.SingleAsync(u => u.Id == owner);
+                            // Independent disposable restore only; changing a legacy
+                            // account field must not be invisible to a mixed cut.
+                            account.DefaultEncryptionMode = account.DefaultEncryptionMode == "server" ? "e2ee" : "server";
+                            await legacyChanged.SaveChangesAsync();
+                            legacyChanged.ChangeTracker.Clear();
+                            Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(legacyChanged));
+                            Assert.NotEqual(sourceLegacyLogical, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(legacyChanged));
+                        }
+                        Console.WriteLine("V8_MIXED_LEGACY_PG_LOGICAL_CUT INDEPENDENT_RESTORE_EQUAL LEGACY_ACCOUNT_CHANGE_REFUSED V8_CUT_UNCHANGED");
+                        await VerifyMixedAdmissionAsync();
                         var verifiedControls = new V8StoppedControlPlaneVerifier.Report(2, 1, 1, 1);
                         Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
                         await using (var controlSource = Open("src"))
