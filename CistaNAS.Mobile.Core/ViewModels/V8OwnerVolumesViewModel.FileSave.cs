@@ -298,6 +298,11 @@ public sealed partial class V8OwnerVolumesViewModel
                     ResetFileSave();
                     FileStatus = "保存先または世代が変更されたため保存できませんでした。一覧を再取得してください。";
                 }
+                else if (ex is V8SparseForwardChangeBudgetException)
+                {
+                    ResetFileSave();
+                    FileStatus = "変更量が一時RAM上限（4MiB）またはサーバーの差分上限を超えました。保存予約を開始しておらず、元のファイルは変更されていません。マウント先での範囲編集、または別名保存を選べます。";
+                }
                 else if (pending.Draft.CanConfirmFinal)
                     FileStatus = "保存結果を確認できません。同じ確定要求だけを再確認できます。ファイルは再送しません。";
                 else
