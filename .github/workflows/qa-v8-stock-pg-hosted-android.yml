@@ -1,0 +1,68 @@
+name: QA strict V8 Android native app
+on:
+  push:
+    branches: [qa/v8-stock-pg-hosted-android]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qa-v8-android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android-pg-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Grant only the disposable runner user access to existing KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/qa/v8-stock-pg-hosted-android
+          test -c /dev/kvm
+          if ! test -r /dev/kvm || ! test -w /dev/kvm; then
+            command -v setfacl
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Build isolated ordinary and smoke APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet workload install android --skip-manifest-update
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update -qq; sudo apt-get install -y ffmpeg; fi
+          pwsh -NoProfile -File CistaNAS.Mobile/Testing/GenerateVideoFixture.ps1
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:EmbedAssembliesIntoApk=true -p:AcceptAndroidSdkLicenses=true
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:EmbedAssembliesIntoApk=true -p:EnableAndroidSmokeTests=true
+          ordinary=CistaNAS.Mobile/bin/Debug/net10.0-android/android-x64/com.cistanas.mobile-Signed.apk
+          smoke=CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
+          test -f "$ordinary" && test -f "$smoke"
+          if unzip -Z1 "$ordinary" | grep -E 'assets/viewer(-v8)?-video.enc'; then exit 1; fi
+          if grep -aFq 'AndroidUiFixture' CistaNAS.Mobile/bin/Debug/net10.0-android/android-x64/CistaNAS.Mobile.dll; then exit 1; fi
+          grep -aFq 'AndroidUiFixture' CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/CistaNAS.Mobile.dll
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n1)
+          "$aapt" dump badging "$smoke" | grep -F "package: name='com.cistanas.mobile.smoke'"
+      - name: Compile stock server and native PG test
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Debug -m:1 -p:BuildInParallel=false -p:V8PgNativeQualification=true
+      - name: Boot dedicated emulator and qualify stock PostgreSQL and SeaweedFS
+        shell: bash
+        run: bash .github/qa/v8-stock-pg-hosted-android.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: v8-stock-pg-android-native-results
+          path: artifacts/native-pg-android/*
+          retention-days: 14

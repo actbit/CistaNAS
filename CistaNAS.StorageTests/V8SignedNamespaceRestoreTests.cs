@@ -1663,8 +1663,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 finally { CryptographicOperations.ZeroMemory(dynamicKey); }
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                                 if (nativeGui)
-                                    await V8StockPgNativeGuiQualification.RunAsync(guiProject!, origin, qaCaPath,
-                                        deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
+                                {
+#if CISTANAS_PG_NATIVE_QA
+                                    if (V8StockPgNativeAndroidQualification.Requested)
+                                        await V8StockPgNativeAndroidQualification.RunAsync(origin, cert.RawData, qaCa.RawData,
+                                            deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
+                                    else
+#endif
+                                        await V8StockPgNativeGuiQualification.RunAsync(guiProject!, origin, qaCaPath,
+                                            deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
+                                }
 #endif
 #if CISTANAS_PG_BROWSER_QA
                                 browserCreation = await V8StockPgBrowserQualification.RunAsync(origin,
