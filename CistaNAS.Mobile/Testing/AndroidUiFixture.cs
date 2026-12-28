@@ -290,6 +290,9 @@ internal sealed class AndroidUiFixture
                 stage = "private-storage-baseline";
                 // This opt-in mode runs only in the dedicated hosted synthetic
                 // package; the one-shot configuration has already been removed.
+                // AndroidX ProfileInstaller/Verifier runs shortly after the first
+                // frame. Let the platform initialize before taking the baseline.
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
                 privateBefore = SnapshotPrivateFiles();
                 stage = "connect";
             }
@@ -546,6 +549,8 @@ internal sealed class AndroidUiFixture
                 // checked, including its durable XML after process stop.
                 if (kind == "other-prefs" && Path.GetRelativePath(root, file) == "cistanas_settings.xml") continue;
                 long length = new FileInfo(file).Length;
+                if (kind == "files" && IsVerifiedAndroidRuntimeMetadata(context, root, file, length))
+                    continue;
                 if (snapshot.Count >= 512 || length < 0 || length > 64L * 1024 * 1024 - total)
                     throw new InvalidDataException("Synthetic private inventory exceeded its bounded inspection budget.");
                 total += length;
@@ -562,6 +567,47 @@ internal sealed class AndroidUiFixture
             }
         }
         return snapshot;
+    }
+
+    // AndroidX persists only APK compilation bookkeeping in these two
+    // exact files. Validate the complete binary record against this package's
+    // installation timestamp; never accept a file merely by its name.
+    // https://github.com/androidx/androidx/tree/androidx-main/profileinstaller/profileinstaller/src/main/java/androidx/profileinstaller
+    private static bool IsVerifiedAndroidRuntimeMetadata(Android.Content.Context context, string root, string file, long length)
+    {
+        string relative = Path.GetRelativePath(root, file);
+        bool skip = relative == "profileinstaller_profileWrittenFor_lastUpdateTime.dat";
+        bool verifier = relative == "profileInstalled";
+        if (!skip && !verifier) return false;
+
+        int expectedLength = skip ? 8 : 24;
+        if (length != expectedLength) throw new InvalidDataException("Unexpected Android runtime metadata length.");
+        var package = context.PackageManager?.GetPackageInfo(context.PackageName!,
+            Android.Content.PM.PackageInfoFlags.MetaData);
+        if (package is null || package.LastUpdateTime <= 0) throw new InvalidDataException("Cannot verify Android runtime metadata installation.");
+
+        Span<byte> record = stackalloc byte[24];
+        using (var stream = File.OpenRead(file))
+        {
+            if (stream.Length != expectedLength) throw new InvalidDataException("Android runtime metadata changed while opening.");
+            stream.ReadExactly(record[..expectedLength]);
+            if (stream.ReadByte() != -1) throw new InvalidDataException("Unexpected trailing Android runtime metadata.");
+        }
+        long updateTime = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(record[(skip ? 0 : 8)..]);
+        if (updateTime != package.LastUpdateTime) throw new InvalidDataException("Android runtime metadata timestamp mismatch.");
+        if (verifier)
+        {
+            int schema = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(record);
+            int result = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(record[4..]);
+            long profileSize = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(record[16..]);
+            if (schema != 1 || (result is not (0 or 1 or 2 or 3 or 327680))
+                || profileSize < 0 || profileSize > 64L * 1024 * 1024)
+                throw new InvalidDataException("Invalid Android runtime metadata schema.");
+        }
+        Android.Util.Log.Info(Tag, skip
+            ? "ANDROID_OWNER_PRIVATE_RUNTIME_METADATA PROFILE_INSTALLER_TIMESTAMP_ONLY"
+            : "ANDROID_OWNER_PRIVATE_RUNTIME_METADATA PROFILE_VERIFIER_FIXED_SCHEMA");
+        return true;
     }
 
     private void VerifyMixedPrivateStorage(Dictionary<string, string> before)
