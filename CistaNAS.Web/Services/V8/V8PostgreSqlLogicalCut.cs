@@ -20,19 +20,29 @@ internal static class V8PostgreSqlLogicalCut
     private sealed record Column(string Name, string Type, string Binary, bool Text);
     private sealed record Table(string Name, Column[] Columns, string[] Order);
 
-    internal static async Task<string> ComputeAsync(AppDbContext db, CancellationToken ct = default)
+    internal static Task<string> ComputeAsync(AppDbContext db, CancellationToken ct = default)
+        => ComputeMappedAsync(db, legacy: false, ct);
+
+    // A separate domain: same-server coexistence must also verify the shared
+    // Identity/legacy catalogue tables, not mistake the V8-only cut for a backup
+    // of the whole service. Preserve the original V8 digest byte-for-byte.
+    internal static Task<string> ComputeLegacyAsync(AppDbContext db, CancellationToken ct = default)
+        => ComputeMappedAsync(db, legacy: true, ct);
+
+    private static async Task<string> ComputeMappedAsync(AppDbContext db, bool legacy, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null
             || db.Database.GetDbConnection() is not NpgsqlConnection connection || connection.State != ConnectionState.Closed)
             throw new InvalidOperationException("A fresh PostgreSQL context is required for the stopped V8 digest.");
-        var tables = db.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n
-            && n.StartsWith("V8", StringComparison.Ordinal) && n != ClaimTable)
+        bool Included(string name) => legacy ? !name.StartsWith("V8", StringComparison.Ordinal)
+            : name.StartsWith("V8", StringComparison.Ordinal) && name != ClaimTable;
+        var tables = db.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n && Included(n))
             .Select(e =>
             {
                 string table = e.GetTableName()!;
                 if (e.GetSchema() is not (null or "public")) throw new InvalidDataException("Unsupported V8 PostgreSQL schema.");
                 var store = StoreObjectIdentifier.Table(table, e.GetSchema());
-                var columns = e.GetProperties().Select(p => MakeColumn(p.GetColumnName(store)!, p.ClrType, p.GetColumnType(store)!))
+                var columns = e.GetProperties().Select(p => MakeColumn(p.GetColumnName(store)!, p.ClrType, p.GetColumnType(store)!, legacy))
                     .OrderBy(c => c.Name, StringComparer.Ordinal).ToArray();
                 if (columns.Length == 0 || columns.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != columns.Length)
                     throw new InvalidDataException("Unexpected V8 PostgreSQL column mapping.");
@@ -52,7 +62,10 @@ internal static class V8PostgreSqlLogicalCut
             // Reject unmapped V8 tables/columns and changed physical types rather
             // than certifying a partial digest after an unexpected migration.
             var actual = new List<(string Table, string Column, string Type)>();
-            await using (var schema = new NpgsqlCommand("SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND left(table_name, 2) = 'V8' AND table_name <> 'V8LocalWriterAdmissions'", connection, tx))
+            string schemaSql = legacy
+                ? "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND left(table_name, 2) <> 'V8' AND table_name <> '__EFMigrationsHistory'"
+                : "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND left(table_name, 2) = 'V8' AND table_name <> 'V8LocalWriterAdmissions'";
+            await using (var schema = new NpgsqlCommand(schemaSql, connection, tx))
             await using (var rows = await schema.ExecuteReaderAsync(ct))
                 while (await rows.ReadAsync(ct))
                 {
@@ -69,7 +82,7 @@ internal static class V8PostgreSqlLogicalCut
             long total = 0;
             try
             {
-                Field(0, "CistaNAS/v8/postgresql-logical-cut/v1");
+                Field(0, legacy ? "CistaNAS/mixed/legacy-postgresql-logical-cut/v1" : "CistaNAS/v8/postgresql-logical-cut/v1");
                 foreach (var table in tables)
                 {
                     Field(1, table.Name);
@@ -104,6 +117,42 @@ internal static class V8PostgreSqlLogicalCut
                     }
                     Header(8, 0);
                 }
+                if (legacy)
+                {
+                    // PostgreSQL Identity claim IDs use owned sequences. A row-only
+                    // digest could accept a restore with a broken future ID counter.
+                    // All public sequences must be tied to a known mapped legacy
+                    // table/column; unknown or manually introduced ones fail closed.
+                    var sequences = new List<(string Name, string Table, string Column, long Start, long Increment, long Min, long Max, long Cache, bool Cycle)>();
+                    const string seqSql = "SELECT s.relname, t.relname, a.attname, q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, q.seqcycle FROM pg_catalog.pg_class s JOIN pg_catalog.pg_namespace ns ON ns.oid=s.relnamespace JOIN pg_catalog.pg_sequence q ON q.seqrelid=s.oid LEFT JOIN pg_catalog.pg_depend d ON d.classid='pg_class'::regclass AND d.objid=s.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i') LEFT JOIN pg_catalog.pg_class t ON t.oid=d.refobjid AND t.relnamespace=ns.oid LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid WHERE ns.nspname='public' AND s.relkind='S'";
+                    await using (var command = new NpgsqlCommand(seqSql, connection, tx))
+                    await using (var reader = await command.ExecuteReaderAsync(ct))
+                        while (await reader.ReadAsync(ct))
+                        {
+                            if (reader.IsDBNull(1) || reader.IsDBNull(2) || sequences.Count >= 4096)
+                                throw new InvalidDataException("Unexpected unowned PostgreSQL sequence.");
+                            string table = reader.GetString(1), column = reader.GetString(2);
+                            if (!tables.Any(t => t.Name == table && t.Columns.Any(c => c.Name == column && c.Type is "int4" or "int8")))
+                                throw new InvalidDataException("Unexpected PostgreSQL sequence owner mapping.");
+                            sequences.Add((reader.GetString(0), table, column, reader.GetInt64(3), reader.GetInt64(4),
+                                reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7), reader.GetBoolean(8)));
+                        }
+                    if (sequences.Select(s => s.Name).Distinct(StringComparer.Ordinal).Count() != sequences.Count)
+                        throw new InvalidDataException("Duplicate legacy sequence ownership.");
+                    foreach (var seq in sequences.OrderBy(s => s.Name, StringComparer.Ordinal))
+                    {
+                        Field(10, seq.Name); Field(11, seq.Table); Field(12, seq.Column);
+                        foreach (long value in new[] { seq.Start, seq.Increment, seq.Min, seq.Max, seq.Cache })
+                            Field(13, value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        Field(14, seq.Cycle ? "1" : "0");
+                        await using var command = new NpgsqlCommand($"SELECT last_value, is_called FROM public.{Quote(seq.Name)}", connection, tx);
+                        await using var reader = await command.ExecuteReaderAsync(ct);
+                        if (!await reader.ReadAsync(ct)) throw new InvalidDataException("Legacy sequence state unavailable.");
+                        Field(15, reader.GetInt64(0).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        Field(16, reader.GetBoolean(1) ? "1" : "0");
+                        if (await reader.ReadAsync(ct)) throw new InvalidDataException("Unexpected legacy sequence state.");
+                    }
+                }
                 return Convert.ToHexString(hash.GetHashAndReset());
             }
             finally { CryptographicOperations.ZeroMemory(buffer); }
@@ -124,7 +173,7 @@ internal static class V8PostgreSqlLogicalCut
         finally { await db.Database.CloseConnectionAsync(); }
     }
 
-    private static Column MakeColumn(string name, Type type, string storeType)
+    private static Column MakeColumn(string name, Type type, string storeType, bool legacy)
     {
         type = Nullable.GetUnderlyingType(type) ?? type;
         string q = Quote(name);
@@ -135,7 +184,11 @@ internal static class V8PostgreSqlLogicalCut
         if (type == typeof(bool) && storeType == "boolean") return new(name, "bool", $"pg_catalog.boolsend({q})", false);
         if (type == typeof(int) && storeType == "integer") return new(name, "int4", $"pg_catalog.int4send({q})", false);
         if (type == typeof(long) && storeType == "bigint") return new(name, "int8", $"pg_catalog.int8send({q})", false);
-        throw new InvalidDataException("Unsupported V8 PostgreSQL logical field type.");
+        if (legacy && (type == typeof(DateTimeOffset) || type == typeof(DateTime)) && storeType == "timestamp with time zone")
+            return new(name, "timestamptz", $"pg_catalog.timestamptz_send({q})", false);
+        if (legacy && type.IsEnum && storeType == "integer") return new(name, "int4", $"pg_catalog.int4send({q})", false);
+        if (legacy && type.IsEnum && storeType == "bigint") return new(name, "int8", $"pg_catalog.int8send({q})", false);
+        throw new InvalidDataException("Unsupported PostgreSQL logical field type.");
     }
     private static string Quote(string text) => "\"" + text.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
 }

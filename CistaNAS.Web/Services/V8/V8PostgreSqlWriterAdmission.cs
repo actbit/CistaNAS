@@ -23,19 +23,26 @@ internal static class V8PostgreSqlWriterAdmission
     internal static async Task PrepareStoppedAsync(AppDbContext retainedDb, IStorageProvider retained,
         AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
         bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
-        bool explicitlyQualifyCompatibleS3 = false, bool requireSignedVolumeCreationProofs = false)
+        bool explicitlyQualifyCompatibleS3 = false, bool requireSignedVolumeCreationProofs = false,
+        V8MixedLegacyStorageSet? mixed = null)
     {
+        if (mixed is not null && !requireSignedVolumeCreationProofs)
+            throw new InvalidDataException("Mixed admission requires strict signed volume proofs.");
         if (!allWritersStoppedAndSourceRetained) throw new InvalidOperationException("External stop and retained independent pair required.");
         var cuts = Freeze(suppliedCuts);
-        var identity = await IndependentlyLocatedAsync(retainedDb, retained, candidateDb, candidate, ct);
+        IStorageProvider? retainedLegacy = mixed?.RequireRetained(candidate, retained);
+        var identity = await IndependentlyLocatedAsync(retainedDb, retained, candidateDb, candidate, ct, mixed);
         if (await ReadDbAsync(retainedDb, ct) is not null || await ReadDbAsync(candidateDb, ct) is not null
             || await V8WriterStorageAdmission.ReadAsync(retained, ct) is not null
-            || await V8WriterStorageAdmission.ReadAsync(candidate, ct) is not null)
+            || await V8WriterStorageAdmission.ReadAsync(candidate, ct) is not null
+            || mixed is not null && (await V8WriterStorageAdmission.ReadAsync(mixed.Live, ct) is not null
+                || await V8WriterStorageAdmission.ReadAsync(retainedLegacy!, ct) is not null))
             throw new InvalidDataException("Existing or copied writer admission requires explicit recovery.");
-        var sourceCut = await VerifyAsync(retainedDb, retained, cuts, budget, ct, requireSignedVolumeCreationProofs);
-        var candidateCut = await VerifyAsync(candidateDb, candidate, cuts, budget, ct, requireSignedVolumeCreationProofs);
+        var sourceCut = await VerifyAsync(retainedDb, retained, cuts, budget, ct, requireSignedVolumeCreationProofs, retainedLegacy, mixed?.Budget);
+        var candidateCut = await VerifyAsync(candidateDb, candidate, cuts, budget, ct, requireSignedVolumeCreationProofs, mixed?.Live, mixed?.Budget);
         if (sourceCut != candidateCut) throw new InvalidDataException("The independent PostgreSQL V8 cuts differ.");
         await QualifyAsync(candidate, explicitlyQualifyCompatibleS3, ct);
+        if (mixed is not null) await QualifyAsync(mixed.Live, explicitlyQualifyCompatibleS3, ct);
         var closed = new State(cuts[0].Expected.DeploymentId, identity, candidateCut.Owners, candidateCut.Digest, null, Guid.NewGuid());
         candidateDb.Set<V8LocalWriterAdmissionRecord>().Add(new()
         {
@@ -44,33 +51,37 @@ internal static class V8PostgreSqlWriterAdmission
             Revision = closed.Revision,
         });
         await candidateDb.SaveChangesAsync(ct);
-        if (!await V8WriterStorageAdmission.CompareExchangeAsync(candidate, null, Encode(closed), ct)
-            || !await BothAsync(candidateDb, candidate, closed, ct))
+        if (!await ChangeMarkersAsync(candidate, mixed, null, closed, ct)
+            || !await BothAsync(candidateDb, candidate, closed, ct, mixed))
             throw new InvalidDataException("Preparation incomplete; serving must remain refused.");
     }
 
     internal static async Task<Claim?> TryAcquireStoppedAsync(AppDbContext db, IStorageProvider storage,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, bool allPreviousWritersStopped,
         V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
-        bool requireSignedVolumeCreationProofs = false, long futureCiphertextHeadroom = 0)
+        bool requireSignedVolumeCreationProofs = false, long futureCiphertextHeadroom = 0,
+        V8MixedLegacyStorageSet? mixed = null)
     {
+        if (mixed is not null && !requireSignedVolumeCreationProofs) return null;
+        mixed?.ValidateLive(storage);
         if (!allPreviousWritersStopped || futureCiphertextHeadroom < 0
             || futureCiphertextHeadroom > budget.MaxCiphertextBytes) return null;
         var cuts = Freeze(suppliedCuts);
-        string identity = Bind(await IdentityAsync(db, ct), storage);
+        string identity = Bind(await IdentityAsync(db, ct), storage, mixed);
         var state = await ReadDbAsync(db, ct);
         if (state is null || state.WriterId is not null || state.DeploymentId != cuts[0].Expected.DeploymentId
-            || state.StorageIdentitySha256 != identity || !await BothAsync(db, storage, state, ct)) return null;
-        var verified = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs);
+            || state.StorageIdentitySha256 != identity || !await BothAsync(db, storage, state, ct, mixed)) return null;
+        var verified = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs, mixed?.Live, mixed?.Budget);
         if (verified.Owners != state.VerifiedOwnerSetSha256 || verified.Digest != state.VerifiedCutSha256
             || verified.CiphertextBytes > budget.MaxCiphertextBytes - futureCiphertextHeadroom) return null;
         await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
+        if (mixed is not null) await QualifyAsync(mixed.Live, explicitlyQualifyCompatibleS3, ct);
         var active = state with { WriterId = Guid.NewGuid(), Revision = Guid.NewGuid() };
         if (!await ChangeDbAsync(db, state, active, ct)) return null;
         // A DB CAS win is durable even when the following provider response is
         // ambiguous. Never compensate, clear by age, or return a usable claim.
-        if (!await V8WriterStorageAdmission.CompareExchangeAsync(storage, Encode(state), Encode(active), ct)
-            || !await BothAsync(db, storage, active, ct)) return null;
+        if (!await ChangeMarkersAsync(storage, mixed, state, active, ct)
+            || !await BothAsync(db, storage, active, ct, mixed)) return null;
         return new(active, new());
     }
 
@@ -78,30 +89,34 @@ internal static class V8PostgreSqlWriterAdmission
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
         bool allWritersStoppedAndBackupRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
         bool explicitlyQualifyCompatibleS3 = false, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null,
-        bool requireSignedVolumeCreationProofs = false)
+        bool requireSignedVolumeCreationProofs = false, V8MixedLegacyStorageSet? mixed = null)
     {
+        if (mixed is not null && !requireSignedVolumeCreationProofs) return false;
         ArgumentNullException.ThrowIfNull(claim);
         await claim.Drain.StopAndDrainAsync(ct);
         if (!allWritersStoppedAndBackupRetained) return false;
         var cuts = Freeze(suppliedCuts);
         var active = claim.Active;
-        string identity = await IndependentlyLocatedAsync(freshBackupDb, freshBackup, db, storage, ct);
+        IStorageProvider? retainedLegacy = mixed?.RequireRetained(storage, freshBackup);
+        string identity = await IndependentlyLocatedAsync(freshBackupDb, freshBackup, db, storage, ct, mixed);
         if (active.WriterId is null || active.StorageIdentitySha256 != identity || active.DeploymentId != cuts[0].Expected.DeploymentId
-            || !await BothAsync(db, storage, active, ct)
+            || !await BothAsync(db, storage, active, ct, mixed)
             // The new retained dump must contain the exact active DB claim;
             // its separate object set contains no writer marker.
             || await ReadDbAsync(freshBackupDb, ct) != active
-            || await V8WriterStorageAdmission.ReadAsync(freshBackup, ct) is not null) return false;
-        var current = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs);
-        var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct, requireSignedVolumeCreationProofs);
+            || await V8WriterStorageAdmission.ReadAsync(freshBackup, ct) is not null
+            || mixed is not null && await V8WriterStorageAdmission.ReadAsync(retainedLegacy!, ct) is not null) return false;
+        var current = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs, mixed?.Live, mixed?.Budget);
+        var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct, requireSignedVolumeCreationProofs, retainedLegacy, mixed?.Budget);
         if (current != backup) return false;
         if (current.Owners != active.VerifiedOwnerSetSha256
             && !await VerifySignedExtensionAsync(db, freshBackupDb, active, cuts, priorPinnedCuts, ct)) return false;
         await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
+        if (mixed is not null) await QualifyAsync(mixed.Live, explicitlyQualifyCompatibleS3, ct);
         var closed = active with { WriterId = null, Revision = Guid.NewGuid(), VerifiedOwnerSetSha256 = current.Owners, VerifiedCutSha256 = current.Digest };
         if (!await ChangeDbAsync(db, active, closed, ct)) return false;
-        return await V8WriterStorageAdmission.CompareExchangeAsync(storage, Encode(active), Encode(closed), ct)
-            && await BothAsync(db, storage, closed, ct);
+        return await ChangeMarkersAsync(storage, mixed, active, closed, ct)
+            && await BothAsync(db, storage, closed, ct, mixed);
     }
 
     // Offline closure is only permitted after the trusted operator has stopped
@@ -112,20 +127,22 @@ internal static class V8PostgreSqlWriterAdmission
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
         Guid expectedWriter, Guid expectedRevision, bool allWritersStoppedAndDrainedAndBackupRetained,
         V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
-        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null, bool requireSignedVolumeCreationProofs = false)
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null, bool requireSignedVolumeCreationProofs = false,
+        V8MixedLegacyStorageSet? mixed = null)
     {
         if (!allWritersStoppedAndDrainedAndBackupRetained || expectedWriter == Guid.Empty || expectedRevision == Guid.Empty) return false;
         var active = await ReadDbAsync(db, ct);
         if (active is null || active.WriterId != expectedWriter || active.Revision != expectedRevision) return false;
         return await TryCloseAfterDrainingAsync(new(active, new()), db, storage, freshBackupDb, freshBackup,
-            cuts, true, budget, ct, explicitlyQualifyCompatibleS3, priorPinnedCuts, requireSignedVolumeCreationProofs);
+            cuts, true, budget, ct, explicitlyQualifyCompatibleS3, priorPinnedCuts, requireSignedVolumeCreationProofs, mixed);
     }
 
-    internal static async Task<(State State, bool Matches)?> InspectStoppedAsync(AppDbContext db, IStorageProvider storage, CancellationToken ct)
+    internal static async Task<(State State, bool Matches)?> InspectStoppedAsync(AppDbContext db, IStorageProvider storage, CancellationToken ct,
+        V8MixedLegacyStorageSet? mixed = null)
     {
         var state = await ReadDbAsync(db, ct);
         if (state is null) return null;
-        return (state, await MatchesAsync(db, storage, state, ct));
+        return (state, await MatchesAsync(db, storage, state, ct, mixed));
     }
 
     private static async Task QualifyAsync(IStorageProvider storage, bool explicitlyQualifyCompatibleS3, CancellationToken ct)
@@ -135,11 +152,16 @@ internal static class V8PostgreSqlWriterAdmission
         await V8WriterStorageAdmission.QualifyAsync(storage, ct);
     }
 
-    internal static async Task<bool> MatchesAsync(AppDbContext db, IStorageProvider storage, State expected, CancellationToken ct = default)
-        => expected.StorageIdentitySha256 == Bind(await IdentityAsync(db, ct), storage) && await BothAsync(db, storage, expected, ct);
+    internal static async Task<bool> MatchesAsync(AppDbContext db, IStorageProvider storage, State expected, CancellationToken ct = default,
+        V8MixedLegacyStorageSet? mixed = null)
+    {
+        mixed?.ValidateLive(storage);
+        return expected.StorageIdentitySha256 == Bind(await IdentityAsync(db, ct), storage, mixed)
+            && await BothAsync(db, storage, expected, ct, mixed);
+    }
 
     private static async Task<string> IndependentlyLocatedAsync(AppDbContext retainedDb, IStorageProvider retained,
-        AppDbContext db, IStorageProvider storage, CancellationToken ct)
+        AppDbContext db, IStorageProvider storage, CancellationToken ct, V8MixedLegacyStorageSet? mixed)
     {
         var prior = await IdentityAsync(retainedDb, ct);
         var current = await IdentityAsync(db, ct);
@@ -148,7 +170,7 @@ internal static class V8PostgreSqlWriterAdmission
         // must also differ; physical external independence remains an operator gate.
         if (prior.Name == current.Name || prior.Oid == current.Oid || retained.RecoveryIdentity == storage.RecoveryIdentity)
             throw new InvalidDataException("Separate PostgreSQL databases and storage destinations required.");
-        return Bind(current, storage);
+        return Bind(current, storage, mixed);
     }
 
     private static async Task<DbIdentity> IdentityAsync(AppDbContext db, CancellationToken ct)
@@ -170,8 +192,10 @@ internal static class V8PostgreSqlWriterAdmission
         finally { await db.Database.CloseConnectionAsync(); }
     }
 
-    private static string Bind(DbIdentity db, IStorageProvider storage)
-        => Digest(JsonSerializer.SerializeToUtf8Bytes(new[] { Version, db.Name, db.Oid, storage.RecoveryIdentity }));
+    private static string Bind(DbIdentity db, IStorageProvider storage, V8MixedLegacyStorageSet? mixed)
+        => Digest(JsonSerializer.SerializeToUtf8Bytes(mixed is null
+            ? new[] { Version, db.Name, db.Oid, storage.RecoveryIdentity }
+            : new[] { "v8-postgresql-mixed-writer-v1", db.Name, db.Oid, storage.RecoveryIdentity, mixed.Live.RecoveryIdentity }));
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
     private static bool IsDigest(string? value) => value is { Length: 64 } && value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
     private static byte[] Encode(State state) => JsonSerializer.SerializeToUtf8Bytes(new { Format = Version, State = state });
@@ -228,7 +252,8 @@ internal static class V8PostgreSqlWriterAdmission
     }
 
     private static async Task<Cut> VerifyAsync(AppDbContext db, IStorageProvider storage,
-        V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct, bool requireSignedVolumeCreationProofs)
+        V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct, bool requireSignedVolumeCreationProofs,
+        IStorageProvider? legacy = null, V8PairVerificationBudget? legacyBudget = null)
     {
         if (!(await db.Database.GetAppliedMigrationsAsync(ct)).SequenceEqual(db.Database.GetMigrations()))
             throw new InvalidDataException("Current PostgreSQL V8 schema required.");
@@ -253,13 +278,20 @@ internal static class V8PostgreSqlWriterAdmission
         if (logical != await V8PostgreSqlLogicalCut.ComputeAsync(db, ct))
             throw new InvalidDataException("PostgreSQL logical cut changed during stopped verification.");
         string owners = OwnerSetDigest(cuts);
-        return new(owners, Digest(JsonSerializer.SerializeToUtf8Bytes(new
+        string digest = Digest(JsonSerializer.SerializeToUtf8Bytes(new
         {
             Format = Version, Owners = owners, Logical = logical,
             Volumes = reports.Select(r => new { r.Expected, r.Report.CatalogRevision, r.Report.Files,
                 r.Report.CompletedReceipts, r.Report.Objects, r.Report.CiphertextBytes,
                 r.Report.ReferencedCiphertextSetSha256 }).ToArray(),
-        })), bytes);
+        }));
+        if (legacy is not null)
+        {
+            var legacyCut = await V8MixedLegacyCutVerifier.ComputeAsync(db, legacy, true,
+                legacyBudget ?? throw new InvalidDataException("Explicit mixed legacy verification budget required."), ct);
+            digest = Digest(JsonSerializer.SerializeToUtf8Bytes(new { Format = "v8-postgresql-mixed-cut-v1", V8 = digest, Legacy = legacyCut }));
+        }
+        return new(owners, digest, bytes);
     }
 
     internal static string OwnerSetDigest(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
@@ -309,9 +341,26 @@ internal static class V8PostgreSqlWriterAdmission
             throw new InvalidDataException("Invalid PostgreSQL V8 admission shape.");
         return new(r.DeploymentId, r.StorageIdentitySha256, r.VerifiedOwnerSetSha256, r.VerifiedCutSha256, r.WriterId, r.Revision);
     }
-    private static async Task<bool> BothAsync(AppDbContext db, IStorageProvider storage, State expected, CancellationToken ct)
-        => await ReadDbAsync(db, ct) == expected && (await V8WriterStorageAdmission.ReadAsync(storage, ct)) is { } marker
-            && marker.AsSpan().SequenceEqual(Encode(expected));
+    private static async Task<bool> BothAsync(AppDbContext db, IStorageProvider storage, State expected, CancellationToken ct,
+        V8MixedLegacyStorageSet? mixed = null)
+    {
+        byte[] encoded = Encode(expected);
+        return await ReadDbAsync(db, ct) == expected && (await V8WriterStorageAdmission.ReadAsync(storage, ct)) is { } marker
+            && marker.AsSpan().SequenceEqual(encoded) && (mixed is null
+                || (await V8WriterStorageAdmission.ReadAsync(mixed.Live, ct)) is { } legacy && legacy.AsSpan().SequenceEqual(encoded));
+    }
+
+    private static async Task<bool> ChangeMarkersAsync(IStorageProvider storage, V8MixedLegacyStorageSet? mixed,
+        State? expected, State next, CancellationToken ct)
+    {
+        // DB CAS already succeeded. A partial or lost marker response is never
+        // compensated: every exact mixed witness must be present, including the
+        // old bucket marker that also fences ordinary-only startup.
+        byte[]? old = expected is null ? null : Encode(expected);
+        byte[] replacement = Encode(next);
+        return await V8WriterStorageAdmission.CompareExchangeAsync(storage, old, replacement, ct)
+            && (mixed is null || await V8WriterStorageAdmission.CompareExchangeAsync(mixed.Live, old, replacement, ct));
+    }
     private static async Task<bool> ChangeDbAsync(AppDbContext db, State expected, State next, CancellationToken ct)
         => await db.Set<V8LocalWriterAdmissionRecord>().Where(r => r.Key == V8LocalWriterAdmissionRecord.PrimaryKey
             && r.DeploymentId == expected.DeploymentId && r.StorageIdentitySha256 == expected.StorageIdentitySha256
