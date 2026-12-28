@@ -184,7 +184,7 @@ try {
         }
         foreach ($pair in @('030:0,1','031:0','032:','033:0,1,2','034:0')) {
             $risk, $ordinals = $pair.Split(':')
-            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals\r?$") { throw "Missing truncate changed ordinal $risk" }
+            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing truncate changed ordinal $risk" }
         }
     }
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles') {
@@ -199,9 +199,9 @@ try {
         }
         foreach ($pair in @('028:1','035:1','036:1','037:1')) {
             $risk, $ordinals = $pair.Split(':')
-            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals\r?$") { throw "Missing handle changed ordinal $risk" }
+            if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing handle changed ordinal $risk" }
         }
-        foreach ($marker in @('V8_RISK_HANDLE_EMPTY_APPEND_SAME_HANDLE','V8_RISK_HANDLE_TWO_FSYNC_SAME_HANDLE','V8_RISK_HANDLE_CLOSE_ONLY_REOPEN','V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE')) {
+        foreach ($marker in @('V8_RISK_HANDLE_EMPTY_APPEND_SAME_HANDLE','V8_RISK_HANDLE_TWO_FSYNC_SAME_HANDLE','V8_RISK_HANDLE_CLOSE_ONLY_REOPEN','V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE','V8_RISK_HANDLE_DIRTY_PEER_DENIED')) {
             if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
         }
     }

@@ -205,9 +205,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     RandomAccess.Write(write, expected.AsSpan(page + 77, 1), page + 77);
                     if (id == 37)
                     {
+                        // A different reader must not observe an unconfirmed edit.
+                        Assert.ThrowsAny<IOException>(() =>
+                        {
+                            using var before = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        });
+                        Console.WriteLine("V8_RISK_HANDLE_DIRTY_PEER_DENIED");
                         RandomAccess.FlushToDisk(write);
                         VerifyHandleRisk(path, id, 2, expected);
-                        Console.WriteLine("V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE");
+                        Assert.ThrowsAny<IOException>(() =>
+                        {
+                            using var second = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                        });
+                        Console.WriteLine("V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE SECOND_WRITER_DENIED");
                     }
                     // R036 intentionally does not flush: only close releases the writer.
                 }

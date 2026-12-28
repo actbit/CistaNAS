@@ -203,7 +203,7 @@ jobs:
             for pair in 028:1 035:1 036:1 037:1; do
               grep -E "V8_RISK_RANDOM_CHANGED ID=R-${pair%:*} ORDINALS=${pair#*:}$" artifacts/test-results/pg-stock-gib-native.trx
             done
-            for marker in V8_RISK_HANDLE_EMPTY_APPEND_SAME_HANDLE V8_RISK_HANDLE_TWO_FSYNC_SAME_HANDLE V8_RISK_HANDLE_CLOSE_ONLY_REOPEN V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE; do
+            for marker in V8_RISK_HANDLE_EMPTY_APPEND_SAME_HANDLE V8_RISK_HANDLE_TWO_FSYNC_SAME_HANDLE V8_RISK_HANDLE_CLOSE_ONLY_REOPEN V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE V8_RISK_HANDLE_DIRTY_PEER_DENIED; do
               grep -F "$marker" artifacts/test-results/pg-mixed-linux-native-gui.trx
             done
           fi
