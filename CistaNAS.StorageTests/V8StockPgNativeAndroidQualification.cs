@@ -17,30 +17,51 @@ internal static class V8StockPgNativeAndroidQualification
     private const string Package = "com.cistanas.mobile.smoke";
     private const string Serial = "emulator-5554";
     internal static bool Requested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_ANDROID_SERIAL") == Serial;
+    internal static bool MixedSparseRequested => Requested && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_ANDROID_MIXED_SPARSE") == "1";
+    internal const string MixedFileName = "qa-v8-pg-android-sparse-g1.bin";
+    internal const string MixedFinalSha = "85FA598FBA3749E24E49E19CAAD6FD882B10B04A034B92F4E4280A79D7E757B9";
+    internal const int MixedLength = 17 * 1024 * 1024 + 37;
+    internal static byte[] MixedOracle(int generation)
+    {
+        Assert.InRange(generation, 1, 3);
+        byte[] data = new byte[MixedLength];
+        for (int position = 0; position < data.Length; position++)
+        {
+            int value = position * 17 + (position >> 10) + (position >> 20) * 31 + 73;
+            if (generation >= 2 && position == 12345) value ^= 0x55;
+            if (generation >= 3 && position == 16 * 1024 * 1024 + 7) value ^= 0x77;
+            data[position] = unchecked((byte)value);
+        }
+        return data;
+    }
 
     internal static async Task RunAsync(Uri origin, byte[] certificate, byte[] rootCertificate, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword, byte[] volumePassword,
-        CancellationToken ct)
+        CancellationToken ct, bool mixed = false)
     {
+        Assert.True(!mixed || MixedSparseRequested);
         Assert.True(OperatingSystem.IsLinux() && Requested && origin.IsLoopback && origin.Host == "127.0.0.1"
             && origin.Scheme == "https" && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
             && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
         string adb = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_ANDROID_ADB") ?? "";
         Assert.True(Path.IsPathFullyQualified(adb) && File.Exists(adb));
-        string fileName = V8StockPgNativeGuiQualification.FileName;
-        byte[] source = V8StockPgNativeGuiQualification.Oracle();
-        string sha = Convert.ToHexString(SHA256.HashData(source));
+        string[] files = mixed ? [MixedFileName, "qa-v8-pg-android-sparse-g2.bin", "qa-v8-pg-android-sparse-g3.bin"]
+            : [V8StockPgNativeGuiQualification.FileName];
+        string sha = Convert.ToHexString(SHA256.HashData(mixed ? MixedOracle(3) : V8StockPgNativeGuiQualification.Oracle()));
+        if (mixed) Assert.Equal(MixedFinalSha, sha);
         Assert.Equal("qa-snapshot-owner", pin.UserId);
         Assert.Equal("synthetic-PG-login9!", loginPassword);
         Assert.Equal("synthetic fixture signed snapshot backup", Encoding.UTF8.GetString(communicationPassword));
         Assert.Equal("synthetic PG volume password", Encoding.UTF8.GetString(volumePassword));
-        string remoteFile = "/sdcard/Download/" + fileName, mapping = $"tcp:{origin.Port}";
+        string mapping = $"tcp:{origin.Port}";
+        string[] remoteFiles = files.Select(fileName => "/sdcard/Download/" + fileName).ToArray();
         using var stage = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        stage.CancelAfter(TimeSpan.FromMinutes(5));
+        stage.CancelAfter(TimeSpan.FromMinutes(mixed ? 8 : 5));
         var token = stage.Token;
         string dir = Directory.CreateTempSubdirectory("qa-v8-pg-android-").FullName;
-        string localFile = Path.Combine(dir, fileName), dump = "/data/local/tmp/cistanas-pg-" + Guid.NewGuid().ToString("N") + ".xml";
-        bool mapped = false, pushed = false;
+        string dump = "/data/local/tmp/cistanas-pg-" + Guid.NewGuid().ToString("N") + ".xml";
+        bool mapped = false;
+        var pushed = new List<string>();
         try
         {
             var devices = (await ExecuteAsync(token, null, false, "devices")).Split('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -54,11 +75,20 @@ internal static class V8StockPgNativeAndroidQualification
             Assert.StartsWith(Package + "/", component);
             Assert.DoesNotContain(mapping, await AdbAsync(token, "reverse", "--list"), StringComparison.Ordinal);
             await AdbAsync(token, "reverse", mapping, mapping); mapped = true;
-            await AdbAsync(token, "shell", "test ! -e " + remoteFile);
-            await File.WriteAllBytesAsync(localFile, source, token);
-            await AdbAsync(token, "push", localFile, remoteFile); pushed = true;
-            await AdbAsync(token, "shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-                "-d", "file://" + remoteFile);
+            var lengths = new long[files.Length];
+            for (int i = 0; i < files.Length; i++)
+            {
+                string remoteFile = remoteFiles[i], localFile = Path.Combine(dir, files[i]);
+                await AdbAsync(token, "shell", "test ! -e " + remoteFile);
+                byte[] source = mixed ? MixedOracle(i + 1) : V8StockPgNativeGuiQualification.Oracle();
+                lengths[i] = source.LongLength;
+                await File.WriteAllBytesAsync(localFile, source, token);
+                // Only paths independently checked absent are eligible for cleanup if push fails partially.
+                pushed.Add(remoteFile);
+                await AdbAsync(token, "push", localFile, remoteFile);
+                await AdbAsync(token, "shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                    "-d", "file://" + remoteFile);
+            }
             byte[] config = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 Origin = origin.AbsoluteUri, Certificate = Convert.ToBase64String(certificate),
@@ -66,10 +96,10 @@ internal static class V8StockPgNativeAndroidQualification
                 RecipientAccount = "", RecipientFingerprint = "", OwnerAccount = pin.UserId, OwnerFingerprint = pin.Fingerprint,
                 OwnerCard = "", SlotId = Guid.Empty, VolumeId = volume, VideoFileId = Guid.Empty,
                 Username = pin.UserId, LoginPassword = loginPassword, SlotPassword = "", ExpectedSha = sha,
-                Mode = "normal-owner-strict-pg-stream", RootCertificate = Convert.ToBase64String(rootCertificate),
+                Mode = mixed ? "normal-owner-mixed-pg-sparse" : "normal-owner-strict-pg-stream", RootCertificate = Convert.ToBase64String(rootCertificate),
                 VolumePassword = Encoding.UTF8.GetString(volumePassword),
                 CommunicationPassword = Encoding.UTF8.GetString(communicationPassword),
-                OwnerFiles = new[] { fileName }, OwnerLengths = new[] { (long)source.Length }
+                OwnerFiles = files, OwnerLengths = lengths
             });
             try
             {
@@ -79,51 +109,62 @@ internal static class V8StockPgNativeAndroidQualification
             finally { CryptographicOperations.ZeroMemory(config); }
             await AdbAsync(token, "logcat", "-c");
             await AdbAsync(token, "shell", "am", "start", "-W", "-S", "-n", component);
-            string pick = await WaitLogAsync("ANDROID_OWNER_PICK_G1 NAME=" + fileName, token);
-            Assert.Contains("ANDROID_OWNER_CONNECT_PAGE_TO_LOGIN", pick, StringComparison.Ordinal);
-            Assert.Contains("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME", pick, StringComparison.Ordinal);
-            Assert.Contains("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED", pick, StringComparison.Ordinal);
-            // Use the actual platform DocumentsUI; no stream/selection injection.
-            bool selected = false, openedDrawer = false, openedDownloads = false;
-            for (int attempt = 0; attempt < 24 && !selected; attempt++)
+            for (int i = 0; i < files.Length; i++)
             {
-                string? xml = await ReadPickerAsync(token);
-                if (xml is not null)
+                string fileName = files[i];
+                string pick = await WaitLogAsync($"ANDROID_OWNER_PICK_G{i + 1} NAME={fileName}", token);
+                Assert.Contains("ANDROID_OWNER_CONNECT_PAGE_TO_LOGIN", pick, StringComparison.Ordinal);
+                Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE" : "ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME", pick, StringComparison.Ordinal);
+                Assert.Contains("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED", pick, StringComparison.Ordinal);
+                // Use actual DocumentsUI; no synthetic stream/selection injection.
+                bool selected = false, openedDrawer = false, openedDownloads = false;
+                for (int attempt = 0; attempt < 24 && !selected; attempt++)
                 {
-                    var nodes = XDocument.Parse(xml).Descendants("node").ToArray();
-                    if (FindNode(nodes, fileName) is { } target)
+                    string? xml = await ReadPickerAsync(token);
+                    if (xml is not null)
                     {
-                        await TapAsync(target, token); selected = true; break;
+                        var nodes = XDocument.Parse(xml).Descendants("node").ToArray();
+                        if (FindNode(nodes, fileName) is { } target)
+                        {
+                            await TapAsync(target, token); selected = true; break;
+                        }
+                        if (!openedDownloads && FindNode(nodes, "Downloads", "ダウンロード") is { } downloads)
+                        {
+                            await TapAsync(downloads, token); openedDownloads = true;
+                        }
+                        else if (!openedDrawer && FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示") is { } drawer)
+                        {
+                            await TapAsync(drawer, token); openedDrawer = true;
+                        }
                     }
-                    if (!openedDownloads && FindNode(nodes, "Downloads", "ダウンロード") is { } downloads)
-                    {
-                        await TapAsync(downloads, token); openedDownloads = true;
-                    }
-                    else if (!openedDrawer && FindNode(nodes, "Show roots", "Open navigation drawer", "ルートを表示") is { } drawer)
-                    {
-                        await TapAsync(drawer, token); openedDrawer = true;
-                    }
+                    await Task.Delay(500, token);
                 }
-                await Task.Delay(500, token);
+                Assert.True(selected, "The actual DocumentsUI did not expose the exact generated file.");
             }
-            Assert.True(selected, "The actual DocumentsUI did not expose the exact generated file.");
-            string evidence = await WaitLogAsync("ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=", token);
-            foreach (string marker in new[] { "ANDROID_OWNER_PREPARED_G1 PASSWORD_FIELDS_CLEARED", "ANDROID_OWNER_SAVED_G1 FILE=",
-                "ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE", "ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=" })
-                Assert.Contains(marker, evidence, StringComparison.Ordinal);
+            string terminalMarker = mixed ? "ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=" : "ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=";
+            string evidence = await WaitLogAsync(terminalMarker, token);
+            for (int g = 1; g <= files.Length; g++)
+            {
+                Assert.Contains($"ANDROID_OWNER_PREPARED_G{g} PASSWORD_FIELDS_CLEARED", evidence, StringComparison.Ordinal);
+                Assert.Contains($"ANDROID_OWNER_SAVED_G{g} FILE=", evidence, StringComparison.Ordinal);
+            }
+            Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_RELOGIN_SIGNED_SCOPE" : "ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE", evidence, StringComparison.Ordinal);
             Assert.Contains("LOGOUT", evidence, StringComparison.Ordinal);
             // The parent independently reads and compares the exact ciphertext-backed
             // file in the stopped PostgreSQL/SeaweedFS pair after this child returns.
-            Console.WriteLine($"V8_PG_NATIVE_ANDROID_CONNECT_LOGIN_PICKER_SAVE_RELOGIN_LOGOUT EXPECTED_SHA={sha}");
+            Console.WriteLine(mixed
+                ? $"V8_MIXED_NATIVE_ANDROID_DEFAULT_V7_VISIBLE_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}"
+                : $"V8_PG_NATIVE_ANDROID_CONNECT_LOGIN_PICKER_SAVE_RELOGIN_LOGOUT EXPECTED_SHA={sha}");
             string results = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")!;
             Directory.CreateDirectory(results);
-            await File.WriteAllTextAsync(Path.Combine(results, "pg-stock-native-android.log"), evidence, token);
+            await File.WriteAllTextAsync(Path.Combine(results, mixed ? "pg-mixed-native-android.log" : "pg-stock-native-android.log"), evidence, token);
         }
         finally
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             try { await AdbAsync(cleanup.Token, "shell", "am", "force-stop", Package); } catch { }
-            try { if (pushed) await AdbAsync(cleanup.Token, "shell", "rm", "-f", remoteFile); } catch { }
+            foreach (string remoteFile in pushed)
+                try { await AdbAsync(cleanup.Token, "shell", "rm", "-f", remoteFile); } catch { }
             try { await AdbAsync(cleanup.Token, "shell", "rm", "-f", dump); } catch { }
             if (mapped) await AdbAsync(cleanup.Token, "reverse", "--remove", mapping);
             Directory.Delete(dir, recursive: true);

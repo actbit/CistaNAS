@@ -913,7 +913,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using var input = File.OpenRead(publishedDump);
                         await using var candidate = await RestoreMulti(input, "mixed_candidate", default);
                         var cuts = new[] { first, second };
-                        var budget = new V8PairVerificationBudget(64L * 1024 * 1024, TimeSpan.FromMinutes(2));
+                        var legacyBudget = new V8PairVerificationBudget(64L * 1024 * 1024, TimeSpan.FromMinutes(2));
+                        var budget = legacyBudget;
+#if CISTANAS_PG_NATIVE_QA
+                        // The dedicated Android case adds a distinct 17MiB G1/G2/G3
+                        // retained lineage to the already qualified mixed fixture.
+                        // Keep V7's original bound and all product defaults unchanged;
+                        // explicitly size only this isolated V8 restore verification.
+                        if (V8StockPgNativeAndroidQualification.MixedSparseRequested)
+                            budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
+#endif
                         using var protocol = new V8MixedStockProtocolQualification(
                             Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
                             "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
@@ -926,10 +935,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using var seedInput = File.OpenRead(seedDump);
                         await using var seededDb = await RestoreMulti(seedInput, "mixed_seed_independent", default);
                         string retainedRoot = Path.Combine(root.FullName, "mixed-legacy-retained");
-                        await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(liveLegacy, retainedRoot, budget);
+                        await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(liveLegacy, retainedRoot, legacyBudget);
                         var retainedLegacy = new LocalStorageProvider(retainedRoot);
-                        var mixed = new V8MixedLegacyStorageSet(liveLegacy, retainedLegacy, budget);
-                        Assert.Throws<InvalidDataException>(() => new V8MixedLegacyStorageSet(liveV8, retainedLegacy, budget).ValidateLive(liveV8));
+                        var mixed = new V8MixedLegacyStorageSet(liveLegacy, retainedLegacy, legacyBudget);
+                        Assert.Throws<InvalidDataException>(() => new V8MixedLegacyStorageSet(liveV8, retainedLegacy, legacyBudget).ValidateLive(liveV8));
                         await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(seededDb, publishedObjects, candidate, liveV8,
                             cuts, true, budget, explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: mixed);
                         var closed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
@@ -976,7 +985,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var backup = File.OpenRead(dump))
                             joined = await V8QuiescedPostgreSqlPair.CaptureManyAsync(backup, liveV8, joinedPair,
                                 (archive, ct) => RestoreMulti(archive, "mixed_joined_restore", ct),
-                                cuts, budget: budget, mixed: new(candidate, liveLegacy, budget));
+                                cuts, budget: budget, mixed: new(candidate, liveLegacy, legacyBudget));
                         Assert.Equal(64, joined.DumpSha256.Length);
                         var joinedLegacy = new LocalStorageProvider(Path.Combine(joinedPair, "legacy-objects"));
                         Assert.Equal(newer, await joinedLegacy.ReadAsync(legacyName));
@@ -997,7 +1006,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(protocol.BrowserVolume.HasValue ? 4 : 3, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0), actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1035,7 +1044,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
-                            env[mode + "VerificationMaxCiphertextBytes"] = "67108864";
+                            env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
                             env[mode + "VerificationTimeoutSeconds"] = "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
@@ -1090,8 +1099,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await protocol.VerifyRetainedLegacyAsync(operatorLegacy, operatorDb);
                             Assert.Equal(await V8PostgreSqlLogicalCut.ComputeAsync(candidate), await V8PostgreSqlLogicalCut.ComputeAsync(operatorDb));
                             Assert.Equal(await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate), await V8PostgreSqlLogicalCut.ComputeLegacyAsync(operatorDb));
-                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, budget.MaxCiphertextBytes),
-                                await V8MixedLegacyCutVerifier.ComputeObjectsAsync(operatorLegacy, budget.MaxCiphertextBytes));
+                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes),
+                                await V8MixedLegacyCutVerifier.ComputeObjectsAsync(operatorLegacy, legacyBudget.MaxCiphertextBytes));
                             await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(operatorDb, operatorV8,
                                 Assert.Single(actualCuts, c => c.Expected.VolumeId == protocol.NewVolume).Expected, pin);
                             Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
@@ -1106,7 +1115,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var archive = File.OpenRead(actualDump))
                             await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, actualPair,
                                 (staged, ct) => RestoreMulti(staged, "mixed_actual_captured", ct), actualCuts, budget: budget,
-                                mixed: new(candidate, liveLegacy, budget));
+                                mixed: new(candidate, liveLegacy, legacyBudget));
                         await using var independentDump = File.OpenRead(Path.Combine(actualPair, V8QuiescedPostgreSqlPair.DumpFile));
                         await using var independent = await RestoreMulti(independentDump, "mixed_actual_independent", default);
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
@@ -1173,6 +1182,47 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Console.WriteLine("V8_MIXED_BROWSER_RESTORED_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
                             }
                             finally { CryptographicOperations.ZeroMemory(groupKey); }
+                        }
+#endif
+#if CISTANAS_PG_NATIVE_QA
+                        if (protocol.AndroidVolume is Guid androidVolume)
+                        {
+                            var proof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
+                                .ReadVerifiedCreationAsync(deployment, androidVolume, pin, liveRead.Token));
+                            using var unlocked = V8OwnerPasswordBootstrap.Open(proof.Proof.Scope, proof.PasswordWrap, stockVolumePassword);
+                            byte[] group = unlocked.Borrow().ToArray();
+                            try
+                            {
+                                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
+                                    .ListAsync(deployment, androidVolume, 1, owner, null, liveRead.Token));
+                                var names = V8NamespaceProjection.Open(snapshot, deployment, androidVolume, 1, pin, enrollment.Card, group);
+                                var entry = Assert.Single(names.Entries);
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedFileName, entry.RelativePath);
+                                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                                Assert.Equal(3, scope.ContentGeneration);
+                                var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
+                                    .DescribeNamedOwnForAccountAsync(independent, scope, owner, liveRead.Token));
+                                Assert.Single(delta.Intent.Chunks.Where(c => c.Changed));
+                                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, delta.Intent.Dek, group,
+                                    delta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                                using var reader = V8PinnedFileReader.Open(scope, layout, group, async (request, target, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(delta.Objects[request.Ordinal].Key, ct));
+                                    body.AsSpan().CopyTo(target.Span); return new(request, body.Length);
+                                }, liveRead.Token);
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedLength, reader.Length);
+                                byte[] expected = V8StockPgNativeAndroidQualification.MixedOracle(3);
+                                for (int offset = 0, ordinal = 0; offset < expected.Length; ordinal++)
+                                {
+                                    int length = Math.Min(1048576, expected.Length - offset);
+                                    Assert.True(await reader.MatchesVerifiedChunkAsync(ordinal, expected.AsMemory(offset, length), liveRead.Token));
+                                    offset += length;
+                                }
+                                string sha = Convert.ToHexString(SHA256.HashData(expected));
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedFinalSha, sha);
+                                Console.WriteLine($"V8_MIXED_NATIVE_ANDROID_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}");
+                            }
+                            finally { CryptographicOperations.ZeroMemory(group); }
                         }
 #endif
                         if (nativeConnection is not null)
