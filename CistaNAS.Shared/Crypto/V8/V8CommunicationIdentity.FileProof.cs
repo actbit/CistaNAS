@@ -16,8 +16,8 @@ public static partial class V8CommunicationIdentity
             throw new ArgumentException("The statement must match an exact file in the enrolled deployment.", nameof(scope));
         byte[] digest = SHA256.HashData(encryptedMetadata);
         byte[] message = V8ConferredFileVerification.SigningMessage(scope, enrolledOwner.UserId, digest);
-        var key = DerivePrivateKey(communicationPassphrase, salt, version, deployment, enrolledOwner.UserId);
+        using var key = DerivePrivateKey(communicationPassphrase, salt, version, deployment, enrolledOwner.UserId);
         RequireEnrolledKey(key, enrolledOwner);
-        return new(scope, enrolledOwner.UserId, digest, V8SlotSignatures.Sign(message, key));
+        return new(scope, enrolledOwner.UserId, digest, key.Sign(message));
     }
 }

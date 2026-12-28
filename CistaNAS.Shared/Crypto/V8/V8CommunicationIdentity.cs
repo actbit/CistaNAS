@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
 using CistaNAS.Shared.Crypto.V7;
-using Org.BouncyCastle.Crypto.Parameters;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
@@ -29,7 +28,10 @@ public static partial class V8CommunicationIdentity
     /// <summary>Derive the public half for local enrollment. This does not enroll or trust a contact.</summary>
     public static byte[] DerivePublicKey(ReadOnlySpan<byte> passphraseUtf8, ReadOnlySpan<byte> salt,
         int version, Guid deploymentId, string userId)
-        => DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, userId).GetPublicKeyEncoded();
+        {
+        using var key = DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, userId);
+        return key.GetPublicKeyEncoded();
+    }
 
     /// <summary>Sign a complete policy and its user-set entries with one passphrase operation.</summary>
     public static V8SignedSlotPolicy SignPolicy(ReadOnlySpan<byte> passphraseUtf8, ReadOnlySpan<byte> salt,
@@ -41,10 +43,10 @@ public static partial class V8CommunicationIdentity
 
         var owners = policy.Owners.ToArray();
         policy = policy with { Owners = owners };
-        var key = DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, enrolledIdentity.UserId);
+        using var key = DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, enrolledIdentity.UserId);
         RequireEnrolledKey(key, enrolledIdentity);
-        var signature = V8SlotSignatures.SignPolicy(policy, key);
-        var entries = owners.Select(owner => V8SlotSignatures.SignUserSetEntry(policy, owner, key)).ToArray();
+        var signature = key.Sign(V8SlotSignatures.PolicyMessage(policy));
+        var entries = owners.Select(owner => new V8SignedUserSetEntry(owner.UserId, owner.Fingerprint, key.Sign(V8SlotSignatures.UserSetEntryMessage(policy, owner)))).ToArray();
         return new V8SignedSlotPolicy(signature, entries);
     }
 
@@ -57,9 +59,9 @@ public static partial class V8CommunicationIdentity
             || !string.Equals(attachment.OwnerId, enrolledIdentity.UserId, StringComparison.Ordinal))
             throw new ArgumentException("The V8 attachment does not belong to the enrolled identity.", nameof(attachment));
 
-        var key = DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, enrolledIdentity.UserId);
+        using var key = DerivePrivateKey(passphraseUtf8, salt, version, deploymentId, enrolledIdentity.UserId);
         RequireEnrolledKey(key, enrolledIdentity);
-        return V8SlotSignatures.SignAttachment(attachment, key);
+        return key.Sign(V8SlotSignatures.AttachmentMessage(attachment));
     }
 
     /// <summary>Signs an exact initial public owner wrap; no server secret or volume key is retained.</summary>
@@ -71,12 +73,12 @@ public static partial class V8CommunicationIdentity
         var snapshot = V8OwnerVolumeCreationVerification.SnapshotWrap(wrap);
         byte[] digest = V8OwnerVolumeCreationVerification.WrapDigest(snapshot);
         byte[] message = V8OwnerVolumeCreationVerification.SigningMessage(scope, enrolledIdentity.Fingerprint, digest);
-        var key = DerivePrivateKey(communicationPassphrase, salt, version, scope.DeploymentId, scope.OwnerId);
+        using var key = DerivePrivateKey(communicationPassphrase, salt, version, scope.DeploymentId, scope.OwnerId);
         RequireEnrolledKey(key, enrolledIdentity);
-        return new(snapshot, new(scope, enrolledIdentity.Fingerprint.ToUpperInvariant(), digest, V8SlotSignatures.Sign(message, key)));
+        return new(snapshot, new(scope, enrolledIdentity.Fingerprint.ToUpperInvariant(), digest, key.Sign(message)));
     }
 
-    private static void RequireEnrolledKey(MLDsaPrivateKeyParameters key, V8SlotSignerPin enrolledIdentity)
+    private static void RequireEnrolledKey(V8CommunicationSigningKey key, V8SlotSignerPin enrolledIdentity)
     {
         if (!string.Equals(V8SlotSignatures.GetFingerprint(key.GetPublicKeyEncoded()),
             enrolledIdentity.Fingerprint, StringComparison.OrdinalIgnoreCase))
@@ -93,7 +95,7 @@ public static partial class V8CommunicationIdentity
         byte[] seed = DeriveSeedFromArgonBase(baseKey, salt, version, deploymentId, pin.UserId);
         try
         {
-            var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, seed);
+            using var key = V8CommunicationSigningKey.FromSeed(seed);
             RequireEnrolledKey(key, pin);
             return new ScopedSigner(deploymentId, pin, seed);
         }
@@ -138,9 +140,9 @@ public static partial class V8CommunicationIdentity
             lock (_gate)
             {
                 if (!IsBoundTo(deployment, pin)) throw new CryptographicException("The V8 signing scope changed.");
-                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                using var key = V8CommunicationSigningKey.FromSeed(_seed!);
                 RequireEnrolledKey(key, _pin);
-                return V8SlotSignatures.Sign(message, key);
+                return key.Sign(message);
             }
         }
 
@@ -150,9 +152,9 @@ public static partial class V8CommunicationIdentity
             {
                 if (!IsBoundTo(deployment, pin) || attachment.DeploymentId != deployment || attachment.OwnerId != pin.UserId)
                     throw new CryptographicException("The V8 attachment signing scope changed.");
-                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                using var key = V8CommunicationSigningKey.FromSeed(_seed!);
                 RequireEnrolledKey(key, _pin);
-                return V8SlotSignatures.SignAttachment(attachment, key);
+                return key.Sign(V8SlotSignatures.AttachmentMessage(attachment));
             }
         }
 
@@ -163,10 +165,10 @@ public static partial class V8CommunicationIdentity
                 if (!IsBoundTo(deployment, pin) || policy.DeploymentId != deployment || policy.RecipientId != pin.UserId)
                     throw new CryptographicException("The V8 policy signing scope changed.");
                 policy = policy with { Owners = policy.Owners.ToArray() };
-                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                using var key = V8CommunicationSigningKey.FromSeed(_seed!);
                 RequireEnrolledKey(key, _pin);
-                return new(V8SlotSignatures.SignPolicy(policy, key),
-                    policy.Owners.Select(owner => V8SlotSignatures.SignUserSetEntry(policy, owner, key)).ToArray());
+                return new(key.Sign(V8SlotSignatures.PolicyMessage(policy)),
+                    policy.Owners.Select(owner => new V8SignedUserSetEntry(owner.UserId, owner.Fingerprint, key.Sign(V8SlotSignatures.UserSetEntryMessage(policy, owner)))).ToArray());
             }
         }
 
@@ -191,7 +193,7 @@ public static partial class V8CommunicationIdentity
         }
     }
 
-    private static MLDsaPrivateKeyParameters DerivePrivateKey(ReadOnlySpan<byte> passphraseUtf8,
+    private static V8CommunicationSigningKey DerivePrivateKey(ReadOnlySpan<byte> passphraseUtf8,
         ReadOnlySpan<byte> salt, int version, Guid deploymentId, string userId)
     {
         if (version != DerivationVersion)
@@ -222,9 +224,9 @@ public static partial class V8CommunicationIdentity
             baseKey = Argon2idKdf.Derive(passwordBytes, saltBytes, timeCost: 4,
                 memoryKiB: 65536, parallelism: 4, length: SeedSize);
             seed = DeriveSeedFromArgonBase(baseKey, saltBytes, version, deploymentId, userId);
-            // The library retains expanded key material in managed memory and does not expose
-            // erasure. Do not expose, serialize or cache that key object beyond the operation.
-            return MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, seed);
+            // The operation owns and disposes its platform key. On unsupported platforms
+            // the managed fallback cannot explicitly erase its expanded key.
+            return V8CommunicationSigningKey.FromSeed(seed);
         }
         finally
         {
