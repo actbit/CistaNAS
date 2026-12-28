@@ -32,9 +32,9 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         bool general, byte[]? replacementSignature, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
-            || previous is not { Mutation: { } before, EncryptedName.Length: > 60 and <= 315,
+            || previous is not { Mutation: { } before, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength,
                 Signature.Length: 3309, NameLookupToken.Length: 64 }
-            || proposed is not { Mutation: { } after, EncryptedName.Length: > 60 and <= 315,
+            || proposed is not { Mutation: { } after, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength,
                 Signature.Length: 3309, NameLookupToken.Length: 64 }
             || previous.OwnerId != owner || proposed.OwnerId != owner
             || before.DeploymentId == Guid.Empty || before.VolumeId == Guid.Empty || before.KeyEpoch < 1

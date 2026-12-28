@@ -26,7 +26,7 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
         V8RootFileUnlinkProof? supplied, bool general, Guid? replacementMove, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
-            || supplied is not { PreviousName: { Mutation: { FileId: { } file } m, EncryptedName.Length: > 60 and <= 315,
+            || supplied is not { PreviousName: { Mutation: { FileId: { } file } m, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength,
                 Signature.Length: 3309, NameLookupToken.Length: 64 } previous, Signature.Length: 3309 }
             || !general && (m.ParentNodeId is not null || m.NodeRevision is not (1 or 2))
             || previous.OwnerId != owner || m.DeploymentId == Guid.Empty || m.VolumeId == Guid.Empty

@@ -1130,6 +1130,7 @@ jobs:
           export CISTANAS_QA_PG_GUI_PROJECT="$GITHUB_WORKSPACE/QaV8PgGui/QaV8PgGui.csproj"
           export CISTANAS_QA_PG_GUI_RESULTS="$GITHUB_WORKSPACE/artifacts/test-results"
           export CISTANAS_QA_PG_LINUX_MIXED=1
+          export CISTANAS_QA_PG_RISK_NAMES=1
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-browser-signed-controls.trx" \
@@ -1141,6 +1142,18 @@ jobs:
           grep -F 'V8_MIXED_NEW_FILE_CAPACITY_CHANGED_BEFORE_CONFIRM NO_BODY NO_WRITE' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_MIXED_BROWSER_RAM_SESSION_LOGOUT_RELOGIN_RELOAD NO_PREVIEW_OR_PIN_REUSE ONLY_NUMERIC_PREFERENCES NO_NEW_INDEXEDDB' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_MIXED_BROWSER_RESTORED_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          for row in 043:254 044:255 046:254 047:255 049:255 050:9 052:7; do
+            IFS=: read -r id bytes <<< "$row"
+            grep -E "V8_RISK_NAME_UI ID=R-${id} BYTES=${bytes} ACCEPTED FULL_SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-browser-signed-controls.trx
+            grep -E "V8_RISK_NAME_RESTORED ID=R-${id} BYTES=${bytes} FULL_SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-browser-signed-controls.trx
+          done
+          for row in 045:256 048:256 050:10 052:7; do
+            IFS=: read -r id bytes <<< "$row"
+            grep -E "V8_RISK_NAME_UI ID=R-${id} BYTES=${bytes} REFUSED NO_WRITE UNCHANGED_REVISION=[0-9]+" artifacts/test-results/pg-stock-browser-signed-controls.trx
+            grep -F "V8_RISK_NAME_RESTORED ID=R-${id} BYTES=${bytes} REJECTED_ABSENT" artifacts/test-results/pg-stock-browser-signed-controls.trx
+          done
+          grep -F 'V8_RISK_NAME_UI OLD_FILE_UNCHANGED EXACT_EIGHT_ENTRIES' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_RISK_NAME_RESTORED EXACT_EIGHT_DISTINCT_IDS' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_MIXED_PRACTICAL_ROOTS COUNT=8 SPARSE_G3_ONE_STAGE OVERFLOW_NO_WRITE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_MIXED_PRACTICAL_RETAINED COUNT=8 SPARSE_G3_ONE_CHANGED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
