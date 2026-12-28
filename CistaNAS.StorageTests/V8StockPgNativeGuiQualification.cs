@@ -102,9 +102,9 @@ internal static class V8StockPgNativeGuiQualification
             start.Environment.Remove(key);
         void Set(string suffix, string value) => start.Environment["CISTANAS_QA_PG_GUI_" + suffix] = value;
         if (dense) Set("DENSE", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_DENSE");
         if (dense && GigabyteLinuxRequested) Set("GIB", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_GIB");
-        else start.Environment.Remove("CISTANAS_QA_PG_GUI_DENSE");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
