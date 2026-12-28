@@ -28,6 +28,12 @@ if (args.Contains(V8FirstOwnerCommissionCommand.Name, StringComparer.Ordinal))
     return;
 }
 
+if (args.Contains(V8MixedStoppedPairCaptureCommand.Name, StringComparer.Ordinal))
+{
+    Environment.ExitCode = await V8MixedStoppedPairCaptureCommand.RunAsync(args);
+    return;
+}
+
 if (args.Any(V8PostgreSqlWriterOperatorCommand.IsCommand))
 {
     Environment.ExitCode = await V8PostgreSqlWriterOperatorCommand.RunAsync(args);

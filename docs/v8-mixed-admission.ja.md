@@ -14,3 +14,10 @@ V8 を新規作成の既定とし、既存 V7 ボリュームを同じサーバ�
 - 共通の通常ログインと従来の V7 API、明示的に別 provider を受け取る V8 API を同一 HTTPS プロセスに公開する。旧方式の継続操作と新規署名 V8 作成を混在クライアントの既定 UI から利用可能にする。V7 自動変換なし。WebDAV は混在資格確認対象外。
 - 停止時は全 HTTP 要求・既存ホストサービス・マウント I/O を停止してから三面 claim を active のまま残す。外部の停止確認、実際の独立 PG dump/restore、V8 と legacy-objects の同一 cut コピー、三面一致でのみ close を許す。復元証拠の新鮮さを自動で仮定しない。
 - 資格確認テストでは通常の V7 単独 HTTPS で既存暗号化ファイルを作成した後、同じアカウントで混在 HTTPS を起動し、既存 V7 の読出し・編集と新規 V8 の署名作成・書込、再ログイン、独立した PG と双方のオブジェクトコピーで全バイト復元を検証する。既存の単独 V7/V8 起動条件は緩めない。
+
+
+### 同一停止 cut の取得コマンド（運用補助）
+
+`--v8-capture-stopped-mixed-postgresql-pair --pg-dump <公式バイナリの絶対パス> --pg-restore <公式バイナリの絶対パス> --output <未作成の絶対パス> --confirm-all-writers-stopped-and-drained --confirm-empty-independent-restore`
+
+通常の明示的な mixed PostgreSQL/S3 構成と独立確認済み pin を環境変数で指定し、別名・別 OID の空 PostgreSQL データベース接続を `CISTANAS_V8_RETAINED_PG_CONNECTION` で指定する。既存 writer と全リクエストを停止し、DB の独立性・空状態を確認する。公式 pg_dump と pg_restore は同一の staged archive を処理し、パスワードをコマンドラインに渡さない。復元先を自動作成・削除・上書きせず、外部で準備する。出力の新規 pair には検証済み dump と V7/V8 の暗号文をまとめる。既存 pair や source claim を変更せず、自動 close や復元稼働はしない。成功時の情報と独立 pin を照合して、既存の明示的 close 操作を行う。
