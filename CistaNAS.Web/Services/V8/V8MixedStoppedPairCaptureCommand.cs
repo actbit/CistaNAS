@@ -19,6 +19,7 @@ internal static class V8MixedStoppedPairCaptureCommand
     internal const string Name = "--v8-capture-stopped-mixed-postgresql-pair";
     private const string Stopped = "--confirm-all-writers-stopped-and-drained";
     private const string EmptyRestore = "--confirm-empty-independent-restore";
+    private const string RetainHistory = "--include-retained-delta-history";
     private const string CloseWriter = "--close-expected-writer-id", CloseRevision = "--close-expected-revision";
     private const long MaxDumpBytes = 256L * 1024 * 1024;
     private static readonly string[] Required = ["--pg-dump", "--pg-restore", "--output"];
@@ -27,7 +28,7 @@ internal static class V8MixedStoppedPairCaptureCommand
     {
         if (args is [Name, "--help"])
         {
-            Console.WriteLine($"{Name} --pg-dump <absolute-executable> --pg-restore <absolute-executable> --output <new-absolute-directory> {Stopped} {EmptyRestore} [{CloseWriter} <uuid> {CloseRevision} <uuid>]");
+            Console.WriteLine($"{Name} --pg-dump <absolute-executable> --pg-restore <absolute-executable> --output <new-absolute-directory> {Stopped} {EmptyRestore} [{RetainHistory}] [{CloseWriter} <uuid> {CloseRevision} <uuid>]");
             Console.WriteLine("Source: explicit mixed CistaNas PostgreSQL/S3 configuration and independently pinned owners in environment. Empty restore connection: CISTANAS_V8_RETAINED_PG_CONNECTION. No credentials on command line; capture-only unless both exact active-close IDs are supplied.");
             return 0;
         }
@@ -37,7 +38,7 @@ internal static class V8MixedStoppedPairCaptureCommand
         for (int i = 1; i < args.Length; i++)
         {
             string arg = args[i];
-            if (arg is Stopped or EmptyRestore)
+            if (arg is Stopped or EmptyRestore or RetainHistory)
             {
                 if (!flags.Add(arg)) return Refuse("InvalidArguments", 2);
                 continue;
@@ -147,7 +148,7 @@ internal static class V8MixedStoppedPairCaptureCommand
                         ["--dbname", restoreConnection.Database!, "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges", "--no-password"], exact, null, stop);
                     phase = "independent-cut-verify";
                     return Open(restoreConnection);
-                }, cuts, deadline.Token, budget, new(source, legacy, legacyBudget));
+                }, cuts, deadline.Token, budget, new(source, legacy, legacyBudget), includeRetainedDeltaHistory: flags.Contains(RetainHistory));
             phase = "source-claim-recheck";
             var after = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(source, v8, ct, mixed);
             if (before != after || after is { Matches: false } || after is null &&

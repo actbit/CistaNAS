@@ -1122,10 +1122,14 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var output = File.Create(actualDump))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
                         string actualPair = Path.Combine(root.FullName, "mixed-actual-retained-pair");
+                        bool includeRetainedDeltaHistory = false;
+#if CISTANAS_PG_BROWSER_QA
+                        includeRetainedDeltaHistory = V8StockPgNativeGuiQualification.DenseLinuxRequested;
+#endif
                         await using (var archive = File.OpenRead(actualDump))
                             await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, actualPair,
                                 (staged, ct) => RestoreMulti(staged, "mixed_actual_captured", ct), actualCuts, budget: budget,
-                                mixed: new(candidate, liveLegacy, legacyBudget));
+                                mixed: new(candidate, liveLegacy, legacyBudget), includeRetainedDeltaHistory: includeRetainedDeltaHistory);
                         await using var independentDump = File.OpenRead(Path.Combine(actualPair, V8QuiescedPostgreSqlPair.DumpFile));
                         await using var independent = await RestoreMulti(independentDump, "mixed_actual_independent", default);
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
@@ -1257,6 +1261,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #if CISTANAS_PG_BROWSER_QA
                         if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
                         {
+                            Assert.True(includeRetainedDeltaHistory);
+                            string historyPath = Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory);
+                            Assert.True(Directory.Exists(historyPath));
+                            var historyObjects = new LocalStorageProvider(historyPath);
+                            var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects,
+                                actualCuts, budget, liveRead.Token);
+                            Assert.True(history.Report.Objects >= 1);
+                            var historyReceipt = JsonSerializer.Deserialize<V8RetainedDeltaHistorySupplement.Report>(
+                                await File.ReadAllTextAsync(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ReceiptFile), liveRead.Token));
+                            Assert.Equal(history.Report, historyReceipt);
+                            Console.WriteLine($"V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS={history.Report.Objects} BYTES={history.Report.CiphertextBytes} SHA={history.Report.Sha256}");
                             Guid denseVolume = Assert.IsType<Guid>(protocol.DenseLinuxVolume);
                             var denseProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
                                 .ReadVerifiedCreationAsync(deployment, denseVolume, pin, liveRead.Token));
@@ -1302,6 +1317,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     .OrderBy(r => r.Ordinal).ToArrayAsync(liveRead.Token);
                                 await VerifySequential(g2, anchor.BaselineEncryptedMetadata, denseDelta.Intent.Dek,
                                     ordinals.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), 2);
+                                string overwritten = V8SequentialStagingService.ObjectKey(g2, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 1);
+                                Assert.Contains(overwritten, history.Keys);
+                                Assert.False(await actualV8.ExistsAsync(overwritten, liveRead.Token));
+                                Assert.True(await historyObjects.ExistsAsync(overwritten, liveRead.Token));
                                 var latestLayout = V8ReadManifestCommitment.OpenVerifiedLayout(denseScope, denseEntry.VerifiedMetadata!, denseDelta.Intent.Dek, denseGroup,
                                     denseDelta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
                                 using var latestReader = V8PinnedFileReader.Open(denseScope, latestLayout, denseGroup, async (request, dst, ct) =>
@@ -1317,7 +1336,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
                                     using var reader = V8PinnedFileReader.Open(reservation.Target, layout, denseGroup, async (request, dst, ct) =>
                                     {
-                                        byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(V8SequentialStagingService.ObjectKey(reservation, request.Ordinal), ct));
+                                        string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                                        // G2's overwritten ordinal is deliberately absent from the old
+                                        // current-pair format; the independently verified explicit supplement
+                                        // contains only the missing authenticated historical references.
+                                        IStorageProvider provider = history.Keys.Contains(key) ? historyObjects : actualV8;
+                                        byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
                                         body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                                     }, liveRead.Token);
                                     await VerifyDense(reader, generation);

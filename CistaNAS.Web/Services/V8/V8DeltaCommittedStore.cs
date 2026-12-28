@@ -465,7 +465,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
     // signed paired verifier at an independently established stopped cut.
     internal static async Task<V8DeltaCommitted?> ValidateCommittedAsync(AppDbContext db,
         V8FileDescriptorRecord? row, V8PinnedReadScope expected, V8SlotSignerPin pin, CancellationToken ct,
-        bool allowTerminalUnlinkedForPair = false, long captureGeneration = 0, Action<V8DeltaIntent, V8DeltaObject[]>? capture = null)
+        bool allowTerminalUnlinkedForPair = false, long captureGeneration = 0, Action<V8DeltaIntent, V8DeltaObject[]>? capture = null,
+        Action<IReadOnlyList<V8DeltaObject>>? captureRetainedReferences = null)
     {
         if (row is null || expected.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || row.DeploymentId != expected.File.DeploymentId || row.VolumeId != expected.File.VolumeId
@@ -557,6 +558,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                     var sequential = await ReadRetainedBaselineAsync(db, exact, admission, pin, card, initial, overlayAnchor.Receipt, ct);
                     if (sequential is null) return null;
                     baseline = FromSequential(sequential);
+                    captureRetainedReferences?.Invoke(baseline.Objects);
                 }
                 var refs = BindObjects(exact, baseline);
                 CheckRows(exact, baseline, admission, rows);
@@ -564,6 +566,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 history.Add(new(exact.Target, exact.SaveId, exact.BaselineSaveId, digest));
                 latest = exact;
                 if (targetGeneration == captureGeneration) capture?.Invoke(exact, refs);
+                captureRetainedReferences?.Invoke(refs);
                 if (targetGeneration == generation &&
                     (!CryptographicOperations.FixedTimeEquals(receiptDigest, bound)
                     || row.DekFormat != exact.Dek.Format || !row.EncodedDek.AsSpan().SequenceEqual(exact.Dek.EncodedEnvelope)

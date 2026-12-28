@@ -1034,6 +1034,29 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(streamFullHash, await ReadShaAsync(historicalLayout, i => V8SequentialStagingService.ObjectKey(streamRequest, i), g3Objects));
                         Assert.Equal(nextSha, await ReadShaAsync(laterLayout, i => V8SequentialStagingService.ObjectKey(nextStream, i), laterObjects));
                         Assert.Equal(laterReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(laterPair, laterObjects, laterCut, pin, login.Token));
+                        // Verify the explicit supplement for overwritten G2 data without
+                        // expanding or reinterpreting the historical current-pair receipt.
+                        var historyObjects = new LocalStorageProvider(Path.Combine(root.FullName, "initial-delta-history"), enableImmutableCreate: true);
+                        V8QuiescedLocalPair.VolumeCut[] historyCuts = [new(g3Cut, pin)];
+                        var historyReport = await V8RetainedDeltaHistorySupplement.CopyAsync(g3Pair, storage, g3Objects,
+                            historyObjects, historyCuts, [new(g3Cut, g3Report)], V8PairVerificationBudget.Default, login.Token);
+                        var verifiedHistory = await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair, g3Objects,
+                            historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token);
+                        Assert.Equal(historyReport, verifiedHistory.Report);
+                        Assert.Equal(1, historyReport.Objects);
+                        Assert.Equal(nextSha, await ReadShaAsync(laterLayout, i => V8SequentialStagingService.ObjectKey(nextStream, i),
+                            g3Objects, historyObjects, verifiedHistory.Keys));
+                        Assert.Equal(g3Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g3Pair, g3Objects, g3Cut, pin, login.Token));
+                        // A foreign object in this disposable supplement must not become
+                        // an authenticated history reference.
+                        using (var unexpected = new MemoryStream(new byte[] { 1 }))
+                            Assert.True(await historyObjects.TryCreateImmutableAsync("v8/fixture-extra", unexpected, login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
+                            g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token));
+                        await historyObjects.DeleteAsync("v8/fixture-extra", login.Token);
+                        Assert.Equal(historyReport, (await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
+                            g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token)).Report);
+                        Console.WriteLine($"V8_RETAINED_DELTA_SUPPLEMENT_{(seaweed ? "PG_SEAWEED" : "SQLITE")} G2_FULL_SHA={Convert.ToHexString(nextSha)} EXACT_ONE_MISSING_KEY FOREIGN_REFUSED CURRENT_RECEIPT_UNCHANGED");
                         var current = await g3Pair.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == streamFile.FileId);
                         Assert.True(V8DeltaMarker.HasRetainedInitial(current.ObjectManifest));
                         byte[] originalMarker = current.ObjectManifest!.ToArray();
@@ -3481,11 +3504,14 @@ public sealed class V8SequentialCommittedStoreTests
             finally { CryptographicOperations.ZeroMemory(key); }
         }
 
-        async Task<byte[]> ReadShaAsync(V8AuthenticatedFileReadDescriptor descriptor, Func<int, string> key, IStorageProvider source)
+        async Task<byte[]> ReadShaAsync(V8AuthenticatedFileReadDescriptor descriptor, Func<int, string> key, IStorageProvider source,
+            IStorageProvider? supplement = null, IReadOnlySet<string>? supplementKeys = null)
         {
             using var reader = V8PinnedFileReader.Open(descriptor.Scope, descriptor, group, async (chunk, dst, ct) =>
             {
-                byte[] body = Assert.IsType<byte[]>(await source.ReadAsync(key(chunk.Ordinal), ct));
+                string objectKey = key(chunk.Ordinal);
+                var provider = supplementKeys?.Contains(objectKey) == true ? supplement! : source;
+                byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(objectKey, ct));
                 body.AsSpan().CopyTo(dst.Span);
                 return new(chunk, body.Length);
             }, login.Token, allowAuthenticatedRamCache: largeSequential);
