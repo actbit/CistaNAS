@@ -198,16 +198,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.InRange(count, 1, length - at); at += count;
                         }
                         Assert.Equal(oracle, actual);
+                        // The Windows/Dokan OS boundary can zero-fill the part
+                        // of the caller buffer beyond the number of bytes returned.
+                        // Require the exact return count and exact returned bytes;
+                        // unread bytes may be unchanged or zero, never other data.
                         byte[] eof = [0x5a, 0x5b];
                         Assert.Equal(0, RandomAccess.Read(read, eof, length));
-                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        Assert.True((eof[0] is 0 or 0x5a) && (eof[1] is 0 or 0x5b));
+                        eof[0] = 0x5a; eof[1] = 0x5b;
                         Assert.Equal(0, RandomAccess.Read(read, eof, length + 1L));
-                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        Assert.True((eof[0] is 0 or 0x5a) && (eof[1] is 0 or 0x5b));
                         if (length > 0)
                         {
+                            eof[0] = 0x5a; eof[1] = 0x5b;
                             Assert.Equal(1, RandomAccess.Read(read, eof, length - 1L));
                             Assert.Equal(oracle[^1], eof[0]);
-                            Assert.Equal((byte)0x5b, eof[1]);
+                            Assert.True(eof[1] is 0 or 0x5b);
                         }
                         Console.WriteLine($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
                     }
