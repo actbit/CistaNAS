@@ -591,13 +591,13 @@ if (normalRead is not null || normalWriter is not null)
         {
             app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
                 writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
-            app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+            app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: normalWriter.AdmissionLimits.Delta);
         }
         else
         {
             app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
                 writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
-            app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+            app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: normalWriter.AdmissionLimits.Delta);
         }
     }
     await app.RunAsync();

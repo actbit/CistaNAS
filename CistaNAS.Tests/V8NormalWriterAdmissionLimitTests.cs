@@ -55,6 +55,32 @@ public sealed class V8NormalWriterAdmissionLimitTests
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, new(all + 1, TimeSpan.FromMinutes(5))));
     }
 
+    [Fact]
+    public void ExpandedDifferentialLimitsStrictOnlyAndIncludedInHeadroom()
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            MaxRetainedDifferentialSaves = 256, MaxDifferentialChangedChunks = 64,
+            MaxInitialFileBytes = 64L * 1024 * 1024,
+            MaxRetainedDifferentialChangedBytes = V8DeltaSavePreparation.MaxRetainedChangedBytes,
+            VerificationMaxCiphertextBytes = 16L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(10));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
+        mode.RequireSignedVolumeCreationProofs = true;
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 8, budget);
+        Assert.Equal(256, policy.Delta.RetainedAdmissions);
+        Assert.Equal(mode.MaxInitialFileBytes, policy.Delta.MaxPlainLength);
+        Assert.Equal(64, policy.Delta.MaxChangedChunks);
+        Assert.Equal(V8DeltaSavePreparation.MaxRetainedChangedBytes, policy.Delta.RetainedChangedBytes);
+        Assert.Equal(64 * 256, policy.Delta.RetainedManifestRows);
+        Assert.Equal(8 * (policy.Sequential.MaxRetainedCiphertextBytes + policy.Overlay.MaxRetainedBytes
+            + V8AdmissionLimits.Default.RetainedBytes + policy.Delta.RetainedChangedBytes), policy.RequiredFutureCiphertextHeadroom(8));
+        Assert.Equal(32, V8NormalWriterAdmissionLimits.Default.Delta.RetainedAdmissions);
+        mode.MaxRetainedDifferentialSaves = 257;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
+    }
+
     [Theory]
     [InlineData(0, 16777216L)]
     [InlineData(17, 16777216L)]

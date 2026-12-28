@@ -27,12 +27,13 @@ internal static class V8DeltaSavePreparation
 {
     internal const int ChunkBytes = 1024 * 1024;
     internal const int MaxChunks = 32;
-    internal const int MaxRetainedAdmissions = 32;
+    internal const int DefaultRetainedAdmissions = 32;
+    internal const int MaxRetainedAdmissions = 256;
     internal const long MaxGeneration = 2 + MaxRetainedAdmissions;
     internal const long MaxLength = (long)ChunkBytes * MaxChunks; // Existing admission default.
     internal const int MaxSupportedChunks = V8PinnedFileReader.MaxManifestChunks;
     internal const long MaxSupportedLength = (long)ChunkBytes * MaxSupportedChunks;
-    internal const int DefaultRetainedManifestRows = MaxChunks * MaxRetainedAdmissions;
+    internal const int DefaultRetainedManifestRows = MaxChunks * DefaultRetainedAdmissions;
     internal const int MaxRetainedManifestRows = 2 * MaxSupportedChunks;
     internal const int DefaultChangedChunks = 16;
     internal const int MaxSupportedChangedChunks = 128;

@@ -1482,6 +1482,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #endif
                         Guid dynamicVolumeId = Guid.NewGuid();
                         const string dynamicFileName = "pg-signed-created.bin";
+                        const int practicalRoots = 32;
+                        var newRootOracle = new Dictionary<string, byte[]>(StringComparer.Ordinal);
                         byte[] dynamicG1 = Enumerable.Range(0, 18 * 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
                         byte[] dynamicG2 = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 13 + 9)).ToArray();
                         using (var dynamicHost = new Process { StartInfo = dynamicSpec, EnableRaisingEvents = true })
@@ -1609,6 +1611,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     using var dynamicInput2 = new MemoryStream(dynamicG2, writable: false);
                                     var dynamicSaved2 = await dynamicSecond.SaveAsync(dynamicInput2, dynamicStop);
                                     Assert.Equal(2, dynamicSaved2.ContentGeneration);
+                                    var expandedDelta = Assert.IsType<V8PrivateDifferentialWriteCapability>(
+                                        await dynamicClient.ReadPrivateDifferentialWriteCapabilityAsync(dynamicOwner, dynamicVolumeId,
+                                            dynamicStop, dynamicSaved2.File, resolvedScope: true));
+                                    Assert.Equal(3, expandedDelta.Target.ContentGeneration);
+                                    Assert.Equal(32L * 1048576, expandedDelta.MaxPlainLength);
+                                    Assert.Equal(32, expandedDelta.MaxChangedChunks);
+                                    Console.WriteLine("V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32");
                                     var dynamicListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
                                         enrollment.Card, dynamicVolumeId, 1, dynamicKey, dynamicStop, 2, dynamicStop));
                                     var dynamicEntry = Assert.Single(dynamicListing.Entries);
@@ -1625,6 +1634,58 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
                                     Assert.IsType<V8IdentityEnrollment>(newEnrollment).Card, newRecipientLogin, newRecipientSecret, dynamicStop);
 #endif
+                                // Exercise the same normal application upload path for many
+                                // distinct files on the signed volume, not directory-only
+                                // markers. Reuse the unlocked group only in RAM and derive
+                                // independent disposable scoped signers from the same login.
+                                byte[] manyGroup = dynamicUnlocked.Borrow().ToArray();
+                                byte[] manyBase = Argon2idKdf.Derive(phrase, enrollment.Salt,
+                                    timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+                                try
+                                {
+                                    var manyInitial = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                        enrollment.Card, dynamicVolumeId, 1, manyGroup, dynamicStop, 2, dynamicStop));
+                                    var manyCapacity = Assert.IsType<V8OwnerWriterInitialCapacity>(await dynamicClient.ReadNormalWriterInitialCapacityAsync(
+                                        dynamicOwner, dynamicVolumeId, dynamicStop));
+                                    Assert.Equal(practicalRoots - manyInitial.Entries.Count, manyCapacity.AvailableInitialRoots);
+                                    for (int n = 0; n < manyCapacity.AvailableInitialRoots; n++)
+                                    {
+                                        string name = $"normal-root-{n:D2}.bin";
+                                        byte[] bytes = Enumerable.Range(0, 4096 + n).Select(i => (byte)(i * 17 + n * 23)).ToArray();
+                                        using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(manyBase, enrollment.Salt, 1, deployment, pin);
+                                        using var upload = await dynamicClient.PrepareNormalOwnerStreamWithCryptoAsync(dynamicOwner, dynamicVolume,
+                                            enrollment.Card, name, bytes.Length, null, null, manyInitial.CatalogRevision, manyGroup, signer,
+                                            dynamicStop, dynamicStop);
+                                        using var input = new MemoryStream(bytes, writable: false);
+                                        var saved = await upload.SaveAsync(input, dynamicStop);
+                                        Assert.Equal(1, saved.ContentGeneration);
+                                        newRootOracle.Add(name, bytes);
+                                    }
+                                    var manyListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                        enrollment.Card, dynamicVolumeId, 1, manyGroup, dynamicStop, manyInitial.CatalogRevision, dynamicStop));
+                                    Assert.Equal(practicalRoots, manyListing.Entries.Count);
+                                    Assert.Equal(practicalRoots + 1, manyListing.CatalogRevision);
+                                    using var groupHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                    foreach (var (name, bytes) in newRootOracle.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                                    {
+                                        var manyEntry = Assert.Single(manyListing.Entries, e => e.RelativePath == name);
+                                        var saved = Assert.IsType<V8PinnedReadScope>(manyEntry.FileScope);
+                                        using var manyReader = await dynamicClient.OpenVerifiedOwnerPinnedFileAsync(dynamicOwner, saved, manyEntry.VerifiedMetadata!,
+                                            manyGroup, dynamicStop, dynamicStop);
+                                        var actual = await ReadAllAsync(manyReader, dynamicStop);
+                                        Assert.Equal(bytes, actual);
+                                        groupHash.AppendData(actual);
+                                    }
+                                    var filled = Assert.IsType<V8OwnerWriterInitialCapacity>(await dynamicClient.ReadNormalWriterInitialCapacityAsync(
+                                        dynamicOwner, dynamicVolumeId, dynamicStop));
+                                    Assert.Equal(0, filled.AvailableInitialRoots);
+                                    using var overflowSigner = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(manyBase, enrollment.Salt, 1, deployment, pin);
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => dynamicClient.PrepareNormalOwnerStreamWithCryptoAsync(dynamicOwner,
+                                        dynamicVolume, enrollment.Card, "normal-root-overflow.bin", 1, null, null, manyListing.CatalogRevision,
+                                        manyGroup, overflowSigner, dynamicStop, dynamicStop));
+                                    Console.WriteLine($"V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES={newRootOracle.Count} OVERFLOW_REFUSED FULL_SHA={Convert.ToHexString(groupHash.GetHashAndReset())}");
+                                }
+                                finally { CryptographicOperations.ZeroMemory(manyBase); CryptographicOperations.ZeroMemory(manyGroup); }
                                 using var dynamicTerminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
                                     ArgumentList = { "-TERM", dynamicHost.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
                                 await dynamicTerminate.WaitForExitAsync(dynamicStop); Assert.Equal(0, dynamicTerminate.ExitCode);
@@ -1653,11 +1714,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #else
                         Assert.Equal(4, dynamicFinalCuts.Length);
 #endif
-#if CISTANAS_PG_BROWSER_QA
-                        Assert.Equal(nativeGui ? 3 : 2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
-#else
-                        Assert.Equal(2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
-#endif
+                        Assert.Equal(practicalRoots + 1, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
                         string dynamicSpool = Path.Combine(root.FullName, "dynamic-active.dump");
                         await using (var output = File.Create(dynamicSpool))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
@@ -1690,6 +1747,35 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             var dynamicSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(dynamicDb, dynamicObjects)
                                 .ListAsync(deployment, dynamicVolumeId, 1, owner, null, dynamicStop));
                             var dynamicRestoredListing = V8NamespaceProjection.Open(dynamicSnapshot, deployment, dynamicVolumeId, 1, pin, enrollment.Card, dynamicRestoredGroup);
+                            Assert.Equal(practicalRoots, dynamicRestoredListing.Entries.Count);
+                            Assert.Equal(practicalRoots + 1, dynamicRestoredListing.CatalogRevision);
+                            using (var groupHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                            {
+                                foreach (var (name, bytes) in newRootOracle.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                                {
+                                    var manyEntry = Assert.Single(dynamicRestoredListing.Entries, e => e.RelativePath == name);
+                                    var manyScope = Assert.IsType<V8PinnedReadScope>(manyEntry.FileScope);
+                                    Assert.Equal(1, manyScope.ContentGeneration);
+                                    var manyDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(dynamicDb)
+                                        .DescribeNamedOwnForAccountAsync(manyScope, owner, dynamicStop));
+                                    var manyLayout = V8ReadManifestCommitment.OpenVerifiedLayout(manyScope, manyEntry.VerifiedMetadata!, manyDescriptor.Dek,
+                                        dynamicRestoredGroup, manyDescriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                    using var manyReader = V8PinnedFileReader.Open(manyScope, manyLayout, dynamicRestoredGroup, async (request, dst, ct) =>
+                                    {
+                                        byte[] body = Assert.IsType<byte[]>(await dynamicObjects.ReadAsync(
+                                            V8SequentialStagingService.ObjectKey(manyDescriptor.Reservation, request.Ordinal), ct));
+                                        body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                    }, dynamicStop);
+                                    var actual = await ReadAllAsync(manyReader, dynamicStop);
+                                    Assert.Equal(bytes, actual);
+                                    groupHash.AppendData(actual);
+                                }
+                                Console.WriteLine($"V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES={newRootOracle.Count} FULL_SHA={Convert.ToHexString(groupHash.GetHashAndReset())}");
+                            }
+                            Assert.Equal(practicalRoots, await dynamicDb.Set<V8FileDescriptorRecord>().CountAsync(f =>
+                                f.DeploymentId == deployment && f.VolumeId == dynamicVolumeId, dynamicStop));
+                            Assert.Equal(practicalRoots + 1, await dynamicDb.Set<V8SequentialAdmissionRecord>().CountAsync(a =>
+                                a.DeploymentId == deployment && a.VolumeId == dynamicVolumeId, dynamicStop));
                             var dynamicRestoredEntry = Assert.Single(dynamicRestoredListing.Entries.Where(e => e.RelativePath == dynamicFileName));
                             var dynamicScope = Assert.IsType<V8PinnedReadScope>(dynamicRestoredEntry.FileScope); Assert.Equal(2, dynamicScope.ContentGeneration);
                             var dynamicDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(dynamicDb)
@@ -1801,7 +1887,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__RequireSignedVolumeCreationProofs"] = "true";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxInitialFileBytes"] = "33554432";
-                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationMaxCiphertextBytes"] = "8589934592";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxRetainedInitialRoots"] = practicalRoots.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxRetainedDifferentialSaves"] = "64";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxDifferentialChangedChunks"] = "32";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxRetainedDifferentialChangedBytes"] = "134217728";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationMaxCiphertextBytes"] = "68719476736";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationTimeoutSeconds"] = "300";
 #if CISTANAS_PG_BROWSER_QA
                             // Same stock-build web root as the independently qualified SQLite browser fixture.
@@ -1846,7 +1936,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             {
                                 foreach (var value in new[] { "--retained-pair", retainedPair, "--cuts-json", pgCutsJson,
                                     "--confirm-source-retained", "--confirm-retained-db-restored-from-dump", "--qualify-compatible-s3" }) spec.ArgumentList.Add(value);
-                                foreach (var value in new[] { "--max-ciphertext-bytes", "8589934592", "--verification-timeout-seconds", "300" })
+                                foreach (var value in new[] { "--max-ciphertext-bytes", "68719476736", "--verification-timeout-seconds", "300" })
                                     spec.ArgumentList.Add(value);
                                 if (writer is Guid w && rev is Guid r)
                                     foreach (var value in new[] { "--expected-writer-id", w.ToString("D"), "--expected-revision", r.ToString("D") }) spec.ArgumentList.Add(value);

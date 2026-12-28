@@ -58,11 +58,13 @@ internal sealed record V8DeltaWriteLimits
     internal int MaxOverlayCandidates { get; }
     internal int MaxChangedChunks { get; }
     internal long RetainedChangedBytes { get; }
+    internal int RetainedAdmissions { get; }
     internal static V8DeltaWriteLimits Default { get; } =
         new(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows);
     internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows, int maxOverlayCandidates = 0,
         int maxChangedChunks = V8DeltaSavePreparation.DefaultChangedChunks,
-        long retainedChangedBytes = V8DeltaSavePreparation.DefaultRetainedChangedBytes)
+        long retainedChangedBytes = V8DeltaSavePreparation.DefaultRetainedChangedBytes,
+        int retainedAdmissions = V8DeltaSavePreparation.DefaultRetainedAdmissions)
     {
         if (maxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength
             || retainedManifestRows < V8DeltaSavePreparation.ChunkCount(maxPlainLength)
@@ -70,10 +72,11 @@ internal sealed record V8DeltaWriteLimits
             || maxOverlayCandidates is < 0 or > V8DeltaOverlayPage.MaxRetainedCandidates
             || maxChangedChunks is < 1 or > V8DeltaSavePreparation.MaxSupportedChangedChunks
             || retainedChangedBytes < (long)maxChangedChunks * (V8DeltaSavePreparation.ChunkBytes + E2eeCrypto.ChunkOverhead) + E2eeCrypto.SaltSize
-            || retainedChangedBytes > V8DeltaSavePreparation.MaxRetainedChangedBytes)
+            || retainedChangedBytes > V8DeltaSavePreparation.MaxRetainedChangedBytes
+            || retainedAdmissions is < 1 or > V8DeltaSavePreparation.MaxRetainedAdmissions)
             throw new ArgumentOutOfRangeException(nameof(maxPlainLength));
-        (MaxPlainLength, RetainedManifestRows, MaxOverlayCandidates, MaxChangedChunks, RetainedChangedBytes) =
-            (maxPlainLength, retainedManifestRows, maxOverlayCandidates, maxChangedChunks, retainedChangedBytes);
+        (MaxPlainLength, RetainedManifestRows, MaxOverlayCandidates, MaxChangedChunks, RetainedChangedBytes, RetainedAdmissions) =
+            (maxPlainLength, retainedManifestRows, maxOverlayCandidates, maxChangedChunks, retainedChangedBytes, retainedAdmissions);
     }
 }
 
