@@ -2,6 +2,7 @@ using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 
 namespace CistaNAS.Client.ViewModels;
 
@@ -12,7 +13,8 @@ public partial class MainViewModel
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8LimitedControlPlane;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8DefaultCreation;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _showLegacyCreation;
-    public bool LegacyCreationVisible => !IsV8LimitedControlPlane && (!IsV8DefaultCreation || ShowLegacyCreation);
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _v8CreationProfileResolved;
+    public bool LegacyCreationVisible => V8CreationProfileResolved && !IsV8LimitedControlPlane && (!IsV8DefaultCreation || ShowLegacyCreation);
     [ObservableProperty] private bool _canWriteV8ExistingControls;
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
@@ -30,10 +32,15 @@ public partial class MainViewModel
 
     private async Task ProbeV8ReceiverAsync(CistaNasApiClient session, string token)
     {
-        if (_connectV8 is null || !IsLoggedIn || !ReferenceEquals(_api, session) || _http?.BaseAddress is not { } origin
-            || origin.Scheme != Uri.UriSchemeHttps
+        if (!IsLoggedIn || !ReferenceEquals(_api, session) || _http?.BaseAddress is not { } origin
             || !Uri.TryCreate(ServerUrl.TrimEnd('/'), UriKind.Absolute, out var selected) || selected != origin)
             return;
+        if (_connectV8 is null || origin.Scheme != Uri.UriSchemeHttps)
+        {
+            V8CreationProfileResolved = true;
+            return;
+        }
+        V8CreationProfileResolved = false;
         var stop = new CancellationTokenSource();
         var lifetime = stop.Token;
         _v8Probe = stop;
@@ -47,9 +54,10 @@ public partial class MainViewModel
             client = null; // The vault login owns the client until logout or endpoint change.
             CanOpenV8PasswordVault = true;
             var state = await vault.Client.GetOwnAsync(lifetime);
-            if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
+            if (lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
                 || !ReferenceEquals(_v8VaultSession, vault))
                 return;
+            if (state is null) { V8CreationProfileResolved = true; return; }
             var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, vault.Client.IsFirstOwnerCommissioningSession ? null : DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession,
                 vault.Client.IsVerifiedNormalWriterSession || vault.Client.IsVerifiedNormalLocalWriterSession));
             _v8Session = current;
@@ -59,6 +67,7 @@ public partial class MainViewModel
             if (vault.Client.IsNormalControlPlaneReadOnly) CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault;
             CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
             CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
+            V8CreationProfileResolved = true;
             if (IsV8LimitedControlPlane)
             {
                 IsAdmin = false;
@@ -83,6 +92,16 @@ public partial class MainViewModel
                 stop.Dispose();
             }
         }
+    }
+
+    [RelayCommand]
+    private async Task RetryV8CreationProfileAsync()
+    {
+        if (V8CreationProfileResolved || !IsLoggedIn || _api is not { } session
+            || _http?.DefaultRequestHeaders.Authorization is not { Scheme: "Bearer", Parameter: { Length: > 0 } token })
+            return;
+        EndV8ReceiverSession();
+        await ProbeV8ReceiverAsync(session, token);
     }
 
     private async Task ProbeV8OwnerRouteAsync(DesktopV8ReceiverSession session)
@@ -159,7 +178,7 @@ public partial class MainViewModel
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
         IsV8NormalReadOnly = IsV8LimitedControlPlane = CanWriteV8ExistingControls = false;
-        IsV8DefaultCreation = ShowLegacyCreation = false;
+        IsV8DefaultCreation = ShowLegacyCreation = V8CreationProfileResolved = false;
         CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;

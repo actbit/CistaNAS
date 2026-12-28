@@ -11,6 +11,24 @@ namespace CistaNAS.Tests;
 
 public sealed class MobileV8SignedOwnerCreateTests
 {
+    [Fact]
+    public void UnknownProfileAndUnavailableV8CannotSilentlyNavigateToLegacyCreation()
+    {
+        using var app = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+        app.Session.ConfigureServer("https://mobile-signature.example/");
+        app.Session.SetToken("synthetic-login");
+        var volumes = new VolumesViewModel(app);
+        var previous = app.Navigation.Current;
+        volumes.CreateVolumeCommand.Execute(null);
+        Assert.Same(previous, app.Navigation.Current);
+        volumes.IsV8DefaultCreation = true;
+        volumes.V8CreationProfileResolved = true;
+        volumes.CreateVolumeCommand.Execute(null);
+        Assert.Same(previous, app.Navigation.Current);
+        volumes.CreateLegacyVolumeCommand.Execute(null);
+        Assert.IsType<CreateVolumeViewModel>(app.Navigation.Current);
+    }
+
     [Theory]
     [InlineData("verified-normal-writer-existing-control-v1", false)]
     [InlineData("verified-normal-writer-signed-volume-control-v1", true)]

@@ -328,6 +328,33 @@ public sealed class DesktopV8ReceiverSessionTests
         Assert.Null(model.CurrentV8ReceiverSession);
     }
 
+    [Fact]
+    public async Task AmbiguousDiscoveryBlocksLegacyCreationUntilAnExplicitLegacyProbe()
+    {
+        int count = 0;
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model = MakeModel((origin, bearer) => new(origin, bearer, new Wire((request, _) =>
+        {
+            Assert.Equal("/api/v8/signing-identity", request.RequestUri!.AbsolutePath);
+            if (Interlocked.Increment(ref count) == 1)
+            {
+                observed.TrySetResult();
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        })), legacyVolume: true);
+        await model.LoginCommand.ExecuteAsync(null);
+        await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(model.V8CreationProfileResolved);
+        Assert.False(model.LegacyCreationVisible);
+        Assert.Single(model.Volumes, v => v.Name == "legacy-v7");
+        await model.RetryV8CreationProfileCommand.ExecuteAsync(null);
+        Assert.True(model.V8CreationProfileResolved);
+        Assert.True(model.LegacyCreationVisible);
+        await model.LogoutCommand.ExecuteAsync(null);
+        Assert.False(model.V8CreationProfileResolved);
+    }
+
     private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8, bool legacyVolume = false) =>
         new(uri => new HttpClient(new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
         {

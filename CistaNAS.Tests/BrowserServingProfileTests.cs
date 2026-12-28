@@ -22,7 +22,44 @@ public sealed class BrowserServingProfileTests
         Assert.Equal(exclusive, await profile.IsPreparedNormalAsync());
         Assert.Equal(mixed, await profile.IsMixedAsync());
         Assert.Equal(v8Default && controls, await profile.HasExistingVolumeControlAsync());
+        Assert.Equal(v8Default, await profile.IsCreationProfileKnownAsync());
         Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task UnknownProbeCannotEnableLegacyCreationAndMixedCannotSilentlyDowngrade()
+    {
+        using var wire = new Responses(
+            () => new(HttpStatusCode.ServiceUnavailable),
+            () => new(HttpStatusCode.NotFound),
+            () =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.NoContent);
+                response.Headers.CacheControl = new() { NoStore = true };
+                response.Headers.Add("X-CistaNAS-V8-Browser-Profile", "prepared-mixed-strict-v1");
+                response.Headers.Add("X-CistaNAS-V8-Control-Plane", "existing-volume-control-v1");
+                return response;
+            },
+            () => new(HttpStatusCode.NotFound));
+        using var http = new HttpClient(wire) { BaseAddress = new Uri("https://test.example/") };
+        var profile = new BrowserServingProfile(http, new Nav());
+        Assert.False(await profile.IsCreationProfileKnownAsync());
+        Assert.False(await profile.UsesV8DefaultAsync());
+        profile.Invalidate();
+        Assert.True(await profile.IsCreationProfileKnownAsync()); // explicitly old server
+        Assert.False(await profile.UsesV8DefaultAsync());
+        profile.Invalidate();
+        Assert.True(await profile.IsCreationProfileKnownAsync());
+        Assert.True(await profile.IsMixedAsync());
+        profile.Invalidate();
+        Assert.False(await profile.IsCreationProfileKnownAsync()); // no silent fallback
+    }
+
+    private sealed class Responses(params Func<HttpResponseMessage>[] responses) : HttpMessageHandler
+    {
+        private int _index;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(responses[_index++]());
     }
 
     private sealed class Nav : NavigationManager

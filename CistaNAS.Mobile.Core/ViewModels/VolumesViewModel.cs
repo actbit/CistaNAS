@@ -14,6 +14,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8NormalReadOnly;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8LimitedControlPlane;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8DefaultCreation;
+    [ObservableProperty] private bool _v8CreationProfileResolved;
     public string EmptyVolumeMessage => IsV8DefaultCreation ? "旧方式のボリュームがありません。新規作成は V8 が既定です。" : IsV8LimitedControlPlane && !IsV8NormalReadOnly ? "V8 専用です。所有・受け取りボリュームを選んでください。" : IsV8NormalReadOnly ? "V8 読み取り専用です。所有・受け取りボリュームを選んでください。" : "ボリュームがありません。「作成」から追加してください。";
     [ObservableProperty] private bool _hasV8ReceiverSlots;
     [ObservableProperty] private bool _hasV8OwnerVolumes;
@@ -23,7 +24,11 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         using var operation = BeginOperation(app, CancellationToken.None);
         using var scope = app.Session.OpenV8EnrollmentSession();
-        if (scope is null) return;
+        if (scope is null)
+        {
+            if (app.Session.BaseAddress?.Scheme == Uri.UriSchemeHttp) operation.Commit(() => V8CreationProfileResolved = true);
+            return;
+        }
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         try
         {
@@ -31,6 +36,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
             operation.Commit(() => { scope.EnsureCurrent(); IsV8NormalReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
                 IsV8LimitedControlPlane = scope.Client.IsExclusiveV8VolumeHome; IsV8DefaultCreation = scope.Client.IsVerifiedMixedV8WriterSession; HasV8SigningIdentity = identity is not null && scope.Client.CanWriteExistingVolumeControlPlane;
                 CanOpenV8Vault = !scope.Client.IsNormalControlPlaneReadOnly || scope.Client.CanUsePasswordVault;
+                V8CreationProfileResolved = true;
                 if (IsV8LimitedControlPlane)
                 {
                     CancelMount();
@@ -120,7 +126,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         base.OnNavigatedFrom();
         CancelMount();
         HasV8SigningIdentity = HasV8ReceiverSlots = HasV8OwnerVolumes = CanOpenV8Vault = false;
-        IsV8NormalReadOnly = IsV8LimitedControlPlane = IsV8DefaultCreation = false;
+        IsV8NormalReadOnly = IsV8LimitedControlPlane = IsV8DefaultCreation = V8CreationProfileResolved = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }
@@ -150,8 +156,11 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         && app.Session.BaseAddress == new Uri(url);
 
     [RelayCommand]
-    private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() =>
-        IsV8LimitedControlPlane ? CheckV8SigningIdentityAsync() : LoadCoreAsync(ct));
+    private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (!V8CreationProfileResolved || IsV8LimitedControlPlane) await CheckV8SigningIdentityAsync();
+        if (!IsV8LimitedControlPlane) await LoadCoreAsync(ct);
+    });
 
     private async Task LoadCoreAsync(CancellationToken ct)
     {
@@ -404,6 +413,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [RelayCommand]
     private void CreateVolume()
     {
+        if (!V8CreationProfileResolved && app.Session.BaseAddress?.Scheme != Uri.UriSchemeHttp) return;
         if (IsV8DefaultCreation)
         {
             // Do not silently fall back to a V7 creation if V8 enrollment or
@@ -418,7 +428,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [RelayCommand]
     private void CreateLegacyVolume()
     {
-        if (IsV8DefaultCreation && !IsV8LimitedControlPlane)
+        if (V8CreationProfileResolved && IsV8DefaultCreation && !IsV8LimitedControlPlane)
             app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
     }
 

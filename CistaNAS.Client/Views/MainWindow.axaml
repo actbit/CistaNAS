@@ -78,6 +78,10 @@
                         <Border IsVisible="{Binding !IsV8LimitedControlPlane}" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                                 BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,0,8">
                             <StackPanel Spacing="4">
+                                <StackPanel IsVisible="{Binding !V8CreationProfileResolved}" Spacing="4">
+                                    <TextBlock Text="新規作成方式を確認してください。" TextWrapping="Wrap"/>
+                                    <Button Content="作成方式を再確認" Command="{Binding RetryV8CreationProfileCommand}" />
+                                </StackPanel>
                                 <CheckBox Content="旧方式で新規作成（任意）" IsChecked="{Binding ShowLegacyCreation}" IsVisible="{Binding IsV8DefaultCreation}" />
                                 <StackPanel Spacing="4" IsVisible="{Binding LegacyCreationVisible}">
                                     <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>

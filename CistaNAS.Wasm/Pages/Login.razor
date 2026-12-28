@@ -70,6 +70,7 @@ else
             string username = _model.Username, password = _model.Password;
             if (await Authentication.LoginAsync(username, password, version, _lifetime.Token))
             {
+                Profile.Invalidate();
                 _preparedNormal = await Profile.UsesV8DefaultAsync();
                 Authentication.EnsureCurrent(version + 1, _lifetime.Token);
                 Nav.NavigateTo(_preparedNormal ? "/v8-owner" : "/volumes", forceLoad: false);

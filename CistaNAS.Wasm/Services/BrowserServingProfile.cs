@@ -8,7 +8,8 @@ namespace CistaNAS.Wasm.Services;
 /// The actual V8 endpoints must independently match their exact capability.</summary>
 public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav)
 {
-    private Task<(bool Prepared, bool ExistingControls, bool Mixed)>? _prepared;
+    private Task<(bool Prepared, bool ExistingControls, bool Mixed, bool Known)>? _prepared;
+    private bool _observedPrepared; // Same-origin, in-memory only; never silently downgrade.
     public async Task<bool> IsPreparedNormalAsync()
     {
         var profile = await (_prepared ??= ProbeAsync());
@@ -17,10 +18,12 @@ public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav
     public async Task<bool> UsesV8DefaultAsync() => (await (_prepared ??= ProbeAsync())).Prepared;
     public async Task<bool> IsMixedAsync() => (await (_prepared ??= ProbeAsync())).Mixed;
     public async Task<bool> HasExistingVolumeControlAsync() => (await (_prepared ??= ProbeAsync())).ExistingControls;
+    public async Task<bool> IsCreationProfileKnownAsync() => (await (_prepared ??= ProbeAsync())).Known;
+    public void Invalidate() => _prepared = null;
 
-    private async Task<(bool Prepared, bool ExistingControls, bool Mixed)> ProbeAsync()
+    private async Task<(bool Prepared, bool ExistingControls, bool Mixed, bool Known)> ProbeAsync()
     {
-        if (new Uri(nav.BaseUri).Scheme != Uri.UriSchemeHttps) return default;
+        if (new Uri(nav.BaseUri).Scheme != Uri.UriSchemeHttps) return (false, false, false, true);
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, "/api/v8/browser-profile");
@@ -29,12 +32,19 @@ public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav
             request.SetBrowserRequestOption("credentials", "omit");
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            // Explicitly absent legacy endpoint (including the old SPA fallback)
+            // is different from a failed or unknown capability probe.
+            if (response.StatusCode == HttpStatusCode.NotFound
+                || response.StatusCode == HttpStatusCode.OK && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                return _observedPrepared ? default : (false, false, false, true);
             if (response.StatusCode != HttpStatusCode.NoContent || response.Headers.CacheControl?.NoStore != true
                 || !response.Headers.TryGetValues("X-CistaNAS-V8-Browser-Profile", out var values)) return default;
             bool existing = response.Headers.TryGetValues("X-CistaNAS-V8-Control-Plane", out var controls)
                 && controls.SequenceEqual(["existing-volume-control-v1"], StringComparer.Ordinal);
-            if (values.SequenceEqual(["prepared-normal-v1"], StringComparer.Ordinal)) return (true, existing, false);
-            if (values.SequenceEqual(["prepared-mixed-strict-v1"], StringComparer.Ordinal) && existing) return (true, true, true);
+            if (values.SequenceEqual(["prepared-normal-v1"], StringComparer.Ordinal))
+            { _observedPrepared = true; return (true, existing, false, true); }
+            if (values.SequenceEqual(["prepared-mixed-strict-v1"], StringComparer.Ordinal) && existing)
+            { _observedPrepared = true; return (true, true, true, true); }
             return default;
         }
         catch (Exception) { return default; }

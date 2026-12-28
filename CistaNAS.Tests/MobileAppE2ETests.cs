@@ -61,15 +61,37 @@ public class MobileAppE2ETests(AspireFixture fixture)
     /// <summary>テスト用 AppServices を構築し、Aspire の webfrontend へ接続済みにする。</summary>
     private AppServices CreateApp()
     {
-        // Aspire の開発証明書は信頼されていないため検証をバイパス
+        // The Aspire-owned disposable loopback cert is deliberately not globally
+        // trusted. Capture its exact certificate on the ordinary test connection;
+        // the separate V8 capability probe must use that same origin and pin,
+        // not an unconditional certificate bypass or a fake capability response.
+        Uri origin = fixture.Http.BaseAddress!;
+        Assert.True(origin.IsLoopback && origin.Scheme == Uri.UriSchemeHttps);
+        string? certificateSha = null;
+        bool SameOrigin(HttpRequestMessage request) => request.RequestUri is { } uri
+            && uri.Scheme == origin.Scheme && uri.Authority == origin.Authority;
         var handler = new HttpClientHandler
         {
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+            AllowAutoRedirect = false, UseCookies = false,
+            ServerCertificateCustomValidationCallback = (request, certificate, _, _) =>
+            {
+                if (!SameOrigin(request) || certificate is null) return false;
+                string sha = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+                string pinned = Interlocked.CompareExchange(ref certificateSha, sha, null) ?? sha;
+                return StringComparer.Ordinal.Equals(pinned, sha);
+            }
         };
         var app = new AppServices(
             new MemorySecureKeyStore(), new MemoryAppSettings(),
             new RecordingFileViewer(), handler);
-        app.Session.ConfigureServer(fixture.Http.BaseAddress!.ToString());
+        app.Session.SmokeV8HandlerFactory = () => new HttpClientHandler
+        {
+            AllowAutoRedirect = false, UseCookies = false,
+            ServerCertificateCustomValidationCallback = (request, certificate, _, _) =>
+                SameOrigin(request) && certificate is not null && Volatile.Read(ref certificateSha) is { } pinned
+                && StringComparer.Ordinal.Equals(pinned, certificate.GetCertHashString(HashAlgorithmName.SHA256))
+        };
+        app.Session.ConfigureServer(origin.ToString());
         return app;
     }
 
@@ -111,6 +133,15 @@ public class MobileAppE2ETests(AspireFixture fixture)
 
         var volumes = Assert.IsAssignableFrom<VolumesViewModel>(app.Navigation.Current);
         await WaitIdleAsync(volumes, "ボリューム一覧の初回ロード");
+        // List loading and the optional HTTPS profile probe are independent.
+        // Use the real refresh path if creation is not yet enabled, as a user
+        // would; do not set the resolved/profile flags directly in the test.
+        if (!volumes.V8CreationProfileResolved)
+            await volumes.RefreshCommand.ExecuteAsync(null);
+        await WaitIdleAsync(volumes, "ボリューム作成方式の確認");
+        Assert.True(volumes.V8CreationProfileResolved, "Legacy creation requires a confirmed serving profile.");
+        Assert.False(volumes.IsV8DefaultCreation);
+        Assert.False(volumes.IsV8LimitedControlPlane);
         return volumes;
     }
 
