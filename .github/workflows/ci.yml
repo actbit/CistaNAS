@@ -1722,6 +1722,7 @@ jobs:
           export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
           export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
+          export CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY=1
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
@@ -1739,6 +1740,10 @@ jobs:
           grep -E 'V8_MIXED_PRACTICAL_ROOTS COUNT=8 SPARSE_G3_ONE_STAGE OVERFLOW_NO_WRITE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -E 'V8_MIXED_PRACTICAL_RETAINED COUNT=8 SPARSE_G3_ONE_CHANGED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_NAMED_INITIAL_HTTP_BEGIN_THEN_SOURCE_FAILURE NO_BODY NO_PUBLICATION CAPACITY_FENCED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_NAMED_INITIAL_HTTP_RESTART SAME_NAME_NEW_FILE OLD_RETRY_REFUSED RETAINED_CHARGE V7_SHA_PRESERVED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_MIXED_NAMED_INITIAL_RECOVERY_INDEPENDENT_G1_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_MIXED_NAMED_INITIAL_RECOVERY_FRESH_PAIR_CLOSED PRIOR_PAIR_RETAINED NO_CREDIT' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_ORDINARY_STOCK_REFUSED DB_ONLY STORAGE_ONLY' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_COMPATIBLE_WRITER_EXPLICIT PER_INSTANCE NO_FIXTURE_BYPASS NO_REPLACE CANONICAL_DISABLED ORDINARY_DISABLED' artifacts/test-results/multi-pg-seaweed.trx

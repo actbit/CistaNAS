@@ -214,6 +214,25 @@ internal static class V8OfflineNamedInitialRecoveryInspection
     internal static Task<bool> VerifyAbsentAsync(IStorageProvider storage, V8SequentialReservation request, CancellationToken ct)
         => AllAbsentAsync(storage, request, Ordinals(request), ct);
 
+    // Runtime may ignore only the exact terminal reservation whose durable
+    // proof was checked during the stopped writer admission. No quota or
+    // object is released. Invalid/missing marker fields stay fenced.
+    internal static async Task<bool> IsVerifiedRuntimeTerminalAsync(AppDbContext db,
+        V8SequentialAdmissionRecord row, CancellationToken ct)
+    {
+        if (row.NamedInitialAbandonedInventorySha256 is not { Length: 32 }
+            || row.NamedInitialAbandonedLogicalCutSha256 is not { Length: 32 }) return false;
+        var authority = await db.V8VolumeAuthorities.AsNoTracking().SingleOrDefaultAsync(v =>
+            v.DeploymentId == row.DeploymentId && v.VolumeId == row.VolumeId
+            && v.KeyEpoch == row.KeyEpoch && v.OwnerId == row.OwnerId && !v.IsRetired
+            && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion, ct);
+        if (authority?.CatalogRevision is not long revision || revision < 0) return false;
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, row.DeploymentId, row.OwnerId, ct);
+        return card is not null && await VerifyTerminalAsync(db, row,
+            new(row.DeploymentId, row.VolumeId, row.KeyEpoch, revision),
+            new(row.OwnerId, card.Fingerprint), ct) is not null;
+    }
+
     private static int Ordinals(V8SequentialReservation request) =>
         checked((int)Math.Max(1L, (request.Length + request.PlainChunkBytes - 1) / request.PlainChunkBytes));
 
