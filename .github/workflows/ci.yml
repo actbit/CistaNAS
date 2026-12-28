@@ -1018,6 +1018,8 @@ jobs:
             --results-directory artifacts/test-results
           grep -E 'V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_MIXED_BROWSER_DEFAULT OLD_V7_VISIBLE LEGACY_CREATE_EXPLICIT SIGNED_V8_CREATE_UPLOAD_PREVIEW NO_LEGACY_WRITES' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_MIXED_BROWSER_RESTORED_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           test -f artifacts/test-results/pg-stock-native-gui.trx

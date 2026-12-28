@@ -19,6 +19,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private readonly string _program, _root, _connection, _prefix, _legacyBucket, _v8Bucket, _owner, _login;
     private readonly Guid _deployment;
     private readonly string _runtime, _pfx, _pfxPassword, _certSha, _jwt;
+#if CISTANAS_PG_BROWSER_QA
+    private readonly string _spki;
+#endif
     private readonly Uri _origin;
     private string? _seedJwt;
     private byte[]? _recipientSeed;
@@ -32,6 +35,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private const string GroupName = "qa-old-v7-mixed", VolumeName = "group__" + GroupName;
     private string? _firstId, _secondId;
     internal Guid NewVolume { get; } = Guid.NewGuid();
+    internal Guid? BrowserVolume { get; private set; }
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
 
@@ -58,6 +62,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
         File.WriteAllBytes(_pfx, cert.Export(X509ContentType.Pfx, _pfxPassword));
         _certSha = cert.GetCertHashString(HashAlgorithmName.SHA256);
+#if CISTANAS_PG_BROWSER_QA
+        _spki = Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo()));
+#endif
         using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         _origin = new Uri($"https://127.0.0.1:{((System.Net.IPEndPoint)listener.LocalEndpoint).Port}");
@@ -171,6 +178,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
         Console.WriteLine("V8_MIXED_SAME_ORIGIN_OLD_JWT V7_RECIPIENT_RETAINED");
         Console.WriteLine("V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN");
+#if CISTANAS_PG_BROWSER_QA
+        BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
+            enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
+#endif
     });
 
     private async Task VerifyRecipientAsync(Uri origin, Func<HttpClientHandler> trust, byte[] expected, CancellationToken ct)
@@ -335,6 +346,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
         else
         {
+#if CISTANAS_PG_BROWSER_QA
+            env["ASPNETCORE_ENVIRONMENT"] = "Production";
+            string browserRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_program)!, "..", "..", "..", "wwwroot"));
+            Assert.True(File.Exists(Path.Combine(browserRoot, "index.html")));
+            env["ASPNETCORE_WEBROOT"] = browserRoot;
+#endif
             env["CistaNas__V8__DeploymentId"] = _deployment.ToString("D");
             const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
             foreach (string option in new[] {"Enabled","PreviousWritersStopped","CompatibleS3OptIn","ExistingVolumeControlPlaneEnabled",

@@ -1,0 +1,134 @@
+#if CISTANAS_PG_BROWSER_QA
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using CistaNAS.Shared.Crypto.V8;
+using Microsoft.Playwright;
+
+namespace CistaNAS.StorageTests;
+
+/// <summary>Real browser on the mixed stock host. Default new volume is V8;
+/// the existing V7 listing remains reachable without silently creating V7.</summary>
+internal static class V8MixedStockBrowserQualification
+{
+    internal const string FileName = "mixed-browser-default.txt";
+    internal const string OracleText = "V7とV8の共存で新規作成はV8です。";
+    internal static readonly byte[] Oracle = Encoding.UTF8.GetBytes(OracleText);
+    internal static async Task<Guid> RunAsync(Uri origin, string spki, Guid deployment,
+        V8ContactIdentityCard card, string login, byte[] volumePassword, byte[] phrase,
+        string legacyVolume, CancellationToken ct)
+    {
+        Assert.Equal("https", origin.Scheme);
+        Assert.Equal("127.0.0.1", origin.Host);
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new()
+        {
+            Headless = true,
+            Args = [$"--ignore-certificate-errors-spki-list={spki}"],
+        });
+        await using var context = await browser.NewContextAsync();
+        var page = await context.NewPageAsync();
+        const int timeout = 60000;
+        int legacyWrites = 0, signedWrites = 0, rateLimited = 0;
+        page.Request += (_, request) =>
+        {
+            if (request.Method is not ("POST" or "PUT" or "DELETE" or "PATCH")) return;
+            string path = new Uri(request.Url).AbsolutePath;
+            if (path.StartsWith("/api/v1/volumes", StringComparison.Ordinal) ||
+                path.StartsWith("/api/v7/groups", StringComparison.Ordinal) ||
+                path.StartsWith("/api/v1/e2ee", StringComparison.Ordinal))
+                Interlocked.Increment(ref legacyWrites);
+            if (path.StartsWith("/api/v8/", StringComparison.Ordinal))
+                Interlocked.Increment(ref signedWrites);
+        };
+        page.Response += (_, response) =>
+        {
+            if (response.Status == 429) Interlocked.Increment(ref rateLimited);
+        };
+        async Task Fill(string selector, string value)
+        {
+            ct.ThrowIfCancellationRequested();
+            await page.Locator(selector).FillAsync(value);
+            await page.Locator(selector).PressAsync("Tab");
+        }
+        var loginResponse = await page.GotoAsync(new Uri(origin, "/login").AbsoluteUri);
+        Assert.Equal(200, loginResponse!.Status);
+        await page.Locator("form input").Nth(0).WaitForAsync(new() { Timeout = timeout });
+        await page.Locator("form input").Nth(0).FillAsync(card.UserId);
+        await page.Locator("form input").Nth(0).PressAsync("Tab");
+        await page.Locator("form input[type=password]").FillAsync(login);
+        await page.Locator("form input[type=password]").PressAsync("Tab");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        Assert.Equal(origin.GetLeftPart(UriPartial.Authority), new Uri(page.Url).GetLeftPart(UriPartial.Authority));
+        await page.GetByRole(AriaRole.Link, new() { Name = "Home", Exact = true }).ClickAsync();
+        var entry = page.Locator("#home-volume-entry");
+        await Assertions.Expect(entry).ToHaveAttributeAsync("href", "v8-owner", new() { Timeout = timeout });
+        await entry.ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        // A mixed session must retain the ordinary legacy volume link.
+        await page.GetByRole(AriaRole.Link, new() { Name = "ボリューム", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/volumes", new() { Timeout = timeout });
+        var createV8 = page.GetByRole(AriaRole.Link, new() { Name = "V8 ボリュームを作成・管理", Exact = true });
+        await createV8.WaitForAsync(new() { Timeout = timeout });
+        await page.Locator("tbody tr").Filter(new() { HasText = legacyVolume }).WaitForAsync(new() { Timeout = timeout });
+        await Assertions.Expect(page.Locator("#chkEncrypted")).ToHaveCountAsync(0);
+        var legacyToggle = page.GetByRole(AriaRole.Button, new() { Name = "旧方式で作成（任意）", Exact = true });
+        await legacyToggle.ClickAsync();
+        await page.Locator("#chkEncrypted").WaitForAsync(new() { Timeout = timeout });
+        await legacyToggle.ClickAsync();
+        await Assertions.Expect(page.Locator("#chkEncrypted")).ToHaveCountAsync(0);
+        Assert.Equal(0, Volatile.Read(ref legacyWrites));
+        await createV8.ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        await Fill("#v8-deployment", deployment.ToString("D"));
+        await Fill("#v8-owner-id", card.UserId);
+        await Fill("#v8-owner-fingerprint", card.Fingerprint);
+        await page.Locator("#v8-owner-connect").ClickAsync();
+        await page.Locator("#v8-owner-confirmed").WaitForAsync(new() { Timeout = timeout });
+        string pass = Encoding.UTF8.GetString(volumePassword), signing = Encoding.UTF8.GetString(phrase);
+        await Fill("#v8-create-password", pass);
+        await Fill("#v8-create-repeat", pass);
+        await Fill("#v8-create-communication", signing);
+        var beforeCreate = Volatile.Read(ref signedWrites);
+        await page.Locator("#v8-create-prepare").ClickAsync();
+        await page.Locator("#v8-create-prepared").WaitForAsync(new() { Timeout = timeout });
+        Assert.Equal(beforeCreate, Volatile.Read(ref signedWrites));
+        var match = Regex.Match(await page.Locator("#v8-create-prepared").TextContentAsync() ?? "",
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+        Assert.True(match.Success);
+        Guid id = Guid.Parse(match.Value);
+        await page.Locator("#v8-create-confirm").ClickAsync();
+        await Assertions.Expect(page.Locator("#v8-create-status")).ToContainTextAsync("読み戻しを確認", new() { Timeout = timeout });
+        Assert.True(Volatile.Read(ref signedWrites) > beforeCreate);
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-unlock").ClickAsync();
+        await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 0", new() { Timeout = timeout });
+        await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
+            { Name = FileName, MimeType = "text/plain", Buffer = Oracle });
+        await Fill("#v8-volume-password", pass);
+        await Fill("#v8-owner-upload-signing-password", signing);
+        var beforeSave = Volatile.Read(ref signedWrites);
+        await page.Locator("#v8-owner-upload-root").ClickAsync();
+        await page.Locator("#v8-owner-upload-prepared").WaitForAsync(new() { Timeout = timeout });
+        Assert.Equal(beforeSave, Volatile.Read(ref signedWrites));
+        await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+        await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。",
+            new() { Exact = true }).WaitForAsync(new() { Timeout = timeout });
+        Assert.True(Volatile.Read(ref signedWrites) > beforeSave);
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-unlock").ClickAsync();
+        await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 1", new() { Timeout = timeout });
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + FileName, Exact = true }).ClickAsync();
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-text-preview").ClickAsync();
+        var preview = page.Locator("#v8-owner-preview-text");
+        await preview.WaitForAsync(new() { Timeout = timeout });
+        Assert.Equal(OracleText, await preview.TextContentAsync());
+        Assert.Equal(0, Volatile.Read(ref legacyWrites));
+        Assert.Equal(0, Volatile.Read(ref rateLimited));
+        Console.WriteLine("V8_MIXED_BROWSER_DEFAULT OLD_V7_VISIBLE LEGACY_CREATE_EXPLICIT SIGNED_V8_CREATE_UPLOAD_PREVIEW NO_LEGACY_WRITES");
+        return id;
+    }
+}
+#endif
