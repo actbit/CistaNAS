@@ -92,15 +92,15 @@ public sealed partial class V8SignedNamespaceRestoreTests
         NpgsqlConnectionStringBuilder? nativeConnection = null;
         if (pg && (!string.IsNullOrEmpty(nativeBin) || !string.IsNullOrEmpty(nativeData)))
         {
-            // Only this explicit, disposable Windows fixture may use native tools.
+            // Only this explicit disposable Windows or Linux fixture may use native tools.
             // Prove the exact separately initialized data directory before touching a database.
-            Assert.True(OperatingSystem.IsWindows() && seaweed && checkMultipleVolumes);
-            Assert.True(GetConsoleProcessList(new uint[1], 1) != 0,
+            Assert.True((OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && seaweed && checkMultipleVolumes);
+            Assert.True(!OperatingSystem.IsWindows() || GetConsoleProcessList(new uint[1], 1) != 0,
                 "Launch the native qualification in a dedicated console so scoped graceful shutdown is available.");
             Assert.True(string.IsNullOrEmpty(container) && !string.IsNullOrEmpty(nativeBin) && !string.IsNullOrEmpty(nativeData));
             Assert.True(Path.IsPathFullyQualified(nativeBin!) && Path.IsPathFullyQualified(nativeData!));
             Assert.True(Directory.Exists(nativeData));
-            foreach (string tool in new[] { "pg_dump.exe", "pg_restore.exe", "createdb.exe" })
+            foreach (string tool in new[] { "pg_dump", "pg_restore", "createdb" }.Select(n => n + (OperatingSystem.IsWindows() ? ".exe" : "")))
                 Assert.True(File.Exists(Path.Combine(nativeBin!, tool)));
             nativeConnection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG"));
             Assert.True(nativeConnection.Host == "127.0.0.1" && nativeConnection.Port is >= 49152 and <= 65535
@@ -998,6 +998,98 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
                         Assert.Equal(3, actualCuts.Length);
+                        if (nativeConnection is not null)
+                        {
+                            // Native isolated PG tools are actual official binaries;
+                            // Docker CI still exercises the identical capture helper.
+                            await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_operator_empty"));
+                            await using var operatorDb = Open("mixed_operator_empty");
+                            string operatorPair = Path.Combine(root.FullName, "mixed-operator-captured");
+                            async Task<int> RunCapture(bool confirmRestore, bool useSourceAsRestore)
+                            {
+                                string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
+                                var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
+                                    RedirectStandardOutput = true, RedirectStandardError = true,
+                                    WorkingDirectory = Path.GetDirectoryName(pgProgram)! };
+                                string exe = OperatingSystem.IsWindows() ? ".exe" : "";
+                                foreach (string arg in new[] { pgProgram, V8MixedStoppedPairCaptureCommand.Name,
+                                    "--pg-dump", Path.Combine(nativeBin!, "pg_dump" + exe),
+                                    "--pg-restore", Path.Combine(nativeBin!, "pg_restore" + exe),
+                                    "--output", operatorPair, "--confirm-all-writers-stopped-and-drained" })
+                                    spec.ArgumentList.Add(arg);
+                                if (confirmRestore) spec.ArgumentList.Add("--confirm-empty-independent-restore");
+                                var env = spec.Environment;
+                                env["CistaNas__Database__Provider"] = "postgresql";
+                                env["CistaNas__Database__ConnectionString"] = candidate.Database.GetConnectionString()!;
+                                env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = (useSourceAsRestore ? candidate : operatorDb).Database.GetConnectionString()!;
+                                env["CistaNas__Storage__Provider"] = "s3";
+                                env["CistaNas__Storage__BucketOrContainer"] = oldBucket;
+                                env["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
+                                env["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+                                env["CistaNas__Storage__EndpointOverride"] = endpoint.AbsoluteUri;
+                                env["CistaNas__Storage__EnableImmutableCreate"] = "true";
+                                env["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+                                env["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+                                env.Remove("AWS_SESSION_TOKEN");
+                                env["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
+                                const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
+                                env[mode + "RequireSignedVolumeCreationProofs"] = "true";
+                                env[mode + "VerificationMaxCiphertextBytes"] = "67108864";
+                                env[mode + "VerificationTimeoutSeconds"] = "120";
+                                env[mode + "MixedLegacy__Enabled"] = "true";
+                                env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
+                                env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
+                                env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";
+                                env[mode + "MixedLegacy__VerificationTimeoutSeconds"] = "120";
+                                for (int i = 0; i < cuts.Length; i++)
+                                {
+                                    var c = cuts[i]; string prefix = mode + "Volumes__" + i + "__";
+                                    env[prefix + "VolumeId"] = c.Expected.VolumeId.ToString("D");
+                                    env[prefix + "Epoch"] = "1";
+                                    env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
+                                    env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
+                                }
+                                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                                using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
+                                try
+                                {
+                                    var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+                                    var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+                                    await Task.WhenAll(process.WaitForExitAsync(timeout.Token), stdout, stderr);
+                                    if (process.ExitCode == 0)
+                                    {
+                                        using var result = JsonDocument.Parse(await stdout);
+                                        Assert.True(result.RootElement.GetProperty("verified").GetBoolean());
+                                    }
+                                    else
+                                    {
+                                        // Operator emits only static phase and exception type, not connection details.
+                                        string reason = (await stderr).Trim();
+                                        if (reason.Length <= 160 && reason.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is ':' or '-'))
+                                            Console.WriteLine("V8_MIXED_OPERATOR_REFUSED " + reason);
+                                    }
+                                    return process.ExitCode;
+                                }
+                                finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+                            }
+                            Assert.Equal(3, await RunCapture(false, false)); Assert.False(Directory.Exists(operatorPair));
+                            Assert.Equal(3, await RunCapture(true, true)); Assert.False(Directory.Exists(operatorPair));
+                            Assert.Equal(0, await RunCapture(true, false));
+                            Assert.True(File.Exists(Path.Combine(operatorPair, V8QuiescedPostgreSqlPair.DumpFile)));
+                            var operatorLegacy = new LocalStorageProvider(Path.Combine(operatorPair, "legacy-objects"));
+                            var operatorV8 = new LocalStorageProvider(Path.Combine(operatorPair, V8QuiescedLocalPair.ObjectsDirectory));
+                            await protocol.VerifyRetainedLegacyAsync(operatorLegacy, operatorDb);
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeAsync(candidate), await V8PostgreSqlLogicalCut.ComputeAsync(operatorDb));
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate), await V8PostgreSqlLogicalCut.ComputeLegacyAsync(operatorDb));
+                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, budget.MaxCiphertextBytes),
+                                await V8MixedLegacyCutVerifier.ComputeObjectsAsync(operatorLegacy, budget.MaxCiphertextBytes));
+                            await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(operatorDb, operatorV8,
+                                Assert.Single(actualCuts, c => c.Expected.VolumeId == protocol.NewVolume).Expected, pin);
+                            Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
+                            Assert.Equal(2, await RunCapture(true, false)); // no replacement of existing pair/restore DB
+                            Console.WriteLine("V8_MIXED_OPERATOR_CAPTURE EXPLICIT_STOP INDEPENDENT_EMPTY_REQUIRED ACTUAL_PG_DUMP_RESTORE BOTH_COPIES SOURCE_ACTIVE_UNCHANGED NO_REPLACE");
+                        }
+
                         string actualDump = Path.Combine(root.FullName, "mixed-actual-active.dump");
                         await using (var output = File.Create(actualDump))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
@@ -3044,7 +3136,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             if (nativeConnection is not null)
             {
                 Assert.True(cmd.Length > 0 && cmd[0] is "pg_dump" or "pg_restore" or "createdb");
-                info = new ProcessStartInfo(Path.Combine(nativeBin!, cmd[0] + ".exe"));
+                info = new ProcessStartInfo(Path.Combine(nativeBin!, cmd[0] + (OperatingSystem.IsWindows() ? ".exe" : "")));
                 foreach (string key in info.Environment.Keys.Where(k => k.StartsWith("PG", StringComparison.OrdinalIgnoreCase)).ToArray())
                     info.Environment.Remove(key);
                 info.Environment["PGPASSWORD"] = nativeConnection.Password!;
