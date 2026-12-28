@@ -11,13 +11,15 @@ namespace CistaNAS.Web.Services.V8;
 
 /// <summary>Explicit stopped mixed capture. Creates a new retained pair and
 /// populates only an explicitly named, independently checked empty restore DB.
-/// Does not stop the host, claim admission, close an active writer, delete data,
-/// select a restore database automatically, or activate either database.</summary>
+/// Does not stop the host, acquire admission, delete existing data, select a
+/// restore database automatically, or activate either database. An optional
+/// exact-active close is explicit and uses the existing verified claim CAS.</summary>
 internal static class V8MixedStoppedPairCaptureCommand
 {
     internal const string Name = "--v8-capture-stopped-mixed-postgresql-pair";
     private const string Stopped = "--confirm-all-writers-stopped-and-drained";
     private const string EmptyRestore = "--confirm-empty-independent-restore";
+    private const string CloseWriter = "--close-expected-writer-id", CloseRevision = "--close-expected-revision";
     private const long MaxDumpBytes = 256L * 1024 * 1024;
     private static readonly string[] Required = ["--pg-dump", "--pg-restore", "--output"];
 
@@ -25,8 +27,8 @@ internal static class V8MixedStoppedPairCaptureCommand
     {
         if (args is [Name, "--help"])
         {
-            Console.WriteLine($"{Name} --pg-dump <absolute-executable> --pg-restore <absolute-executable> --output <new-absolute-directory> {Stopped} {EmptyRestore}");
-            Console.WriteLine("Source: explicit mixed CistaNas PostgreSQL/S3 configuration and independently pinned owners in environment. Empty restore connection: CISTANAS_V8_RETAINED_PG_CONNECTION. No credentials on command line; no writer claim changes.");
+            Console.WriteLine($"{Name} --pg-dump <absolute-executable> --pg-restore <absolute-executable> --output <new-absolute-directory> {Stopped} {EmptyRestore} [{CloseWriter} <uuid> {CloseRevision} <uuid>]");
+            Console.WriteLine("Source: explicit mixed CistaNas PostgreSQL/S3 configuration and independently pinned owners in environment. Empty restore connection: CISTANAS_V8_RETAINED_PG_CONNECTION. No credentials on command line; capture-only unless both exact active-close IDs are supplied.");
             return 0;
         }
         if (args.Length == 0 || args[0] != Name) return Refuse("InvalidArguments", 2);
@@ -40,12 +42,20 @@ internal static class V8MixedStoppedPairCaptureCommand
                 if (!flags.Add(arg)) return Refuse("InvalidArguments", 2);
                 continue;
             }
-            if (!Required.Contains(arg, StringComparer.Ordinal) || ++i >= args.Length ||
-                !Path.IsPathFullyQualified(args[i]) || !values.TryAdd(arg, args[i]))
+            bool path = Required.Contains(arg, StringComparer.Ordinal);
+            if ((!path && arg is not (CloseWriter or CloseRevision)) || ++i >= args.Length
+                || path && !Path.IsPathFullyQualified(args[i]) || !values.TryAdd(arg, args[i]))
                 return Refuse("InvalidArguments", 2);
         }
         if (Required.Any(x => !values.ContainsKey(x))) return Refuse("InvalidArguments", 2);
         if (!flags.Contains(Stopped) || !flags.Contains(EmptyRestore)) return Refuse("OperatorStopOrIndependentRestoreNotConfirmed", 3);
+        bool close = values.ContainsKey(CloseWriter) || values.ContainsKey(CloseRevision);
+        Guid writer = Guid.Empty, revision = Guid.Empty;
+        if (close && (!values.TryGetValue(CloseWriter, out string? writerText)
+            || !values.TryGetValue(CloseRevision, out string? revisionText)
+            || !Guid.TryParseExact(writerText, "D", out writer) || writer == Guid.Empty
+            || !Guid.TryParseExact(revisionText, "D", out revision) || revision == Guid.Empty))
+            return Refuse("ExactActiveCloseIdsRequired", 2);
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += cancelHandler;
@@ -81,6 +91,10 @@ internal static class V8MixedStoppedPairCaptureCommand
                 await RequireEmptyRestoreAsync(empty, ct);
             }
             var storage = options.Storage;
+            if (close && (!storage.EnableImmutableCreate || !storage.S3ConditionalRequests.PutIfNoneMatch
+                || !storage.S3ConditionalRequests.PutIfMatch
+                || (!string.IsNullOrEmpty(storage.EndpointOverride) != mode.CompatibleS3OptIn)))
+                return Refuse("ExplicitQualifiedMixedCloseRequired", 2);
             await using var v8 = new S3StorageProvider(v8Location.Bucket, storage.RegionOrConnectionString ?? "us-east-1",
                 storage.EndpointOverride, v8Location.Prefix, storage.S3ConditionalRequests, storage.EnableImmutableCreate);
             await using var legacy = V8MixedStorageConfiguration.OpenLegacy(options);
@@ -91,10 +105,18 @@ internal static class V8MixedStoppedPairCaptureCommand
             if (before is { Matches: false } || before is null &&
                 (await V8WriterStorageAdmission.ReadAsync(v8, ct) is not null || await V8WriterStorageAdmission.ReadAsync(legacy, ct) is not null))
                 return Refuse("UncertainMixedClaim", 3);
+            if (close && (before is null || before.Value.State.WriterId != writer || before.Value.State.Revision != revision))
+                return Refuse("ExactActiveCloseClaimRequired", 3);
             var pins = mode.Volumes.Select(v => new V8QuiescedLocalPair.VolumeCut(
                 new(options.V8.DeploymentId, v.VolumeId, v.Epoch, 0), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
             var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(source, pins, ct,
                 allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
+            // The current verified signed set may have grown while serving.
+            // Recover only the unique subset matching the existing durable
+            // owner-set digest and all configured independently pinned roots.
+            // The existing close implementation still validates every extension.
+            var prior = close ? FindExactPriorCuts(cuts, pins, before!.Value.State.VerifiedOwnerSetSha256) : null;
+            if (close && prior is null) return Refuse("ExactPriorOwnerSetRequired", 3);
             stage = Path.Combine(parent, ".v8-mixed-dump-" + Guid.NewGuid().ToString("N"));
             if (OperatingSystem.IsWindows()) Directory.CreateDirectory(stage);
             else Directory.CreateDirectory(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -131,8 +153,25 @@ internal static class V8MixedStoppedPairCaptureCommand
             if (before != after || after is { Matches: false } || after is null &&
                 (await V8WriterStorageAdmission.ReadAsync(v8, ct) is not null || await V8WriterStorageAdmission.ReadAsync(legacy, ct) is not null))
                 return Refuse("SourceClaimChangedRetainPairButDoNotClose", 3);
+            bool closed = false;
+            if (close)
+            {
+                phase = "close-exact-active";
+                await using var retainedDb = Open(restoreConnection);
+                var retainedObjects = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(
+                    Path.Combine(output, V8QuiescedLocalPair.ObjectsDirectory)));
+                var retainedLegacy = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(output, "legacy-objects")));
+                closed = await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(source, v8, retainedDb, retainedObjects,
+                    cuts, writer, revision, true, budget, ct, explicitlyQualifyCompatibleS3: mode.CompatibleS3OptIn,
+                    priorPinnedCuts: prior, requireSignedVolumeCreationProofs: true, mixed: mixed with { Retained = retainedLegacy });
+                if (!closed) return Refuse("CapturedPairRetainedExactCloseRefused", 3);
+                var verifiedClosed = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(source, v8, ct, mixed);
+                if (verifiedClosed is not { Matches: true } || verifiedClosed.Value.State.WriterId is not null
+                    || verifiedClosed.Value.State.VerifiedOwnerSetSha256 != V8PostgreSqlWriterAdmission.OwnerSetDigest(cuts))
+                    return Refuse("CapturedPairRetainedCloseWitnessUncertain", 3);
+            }
             Console.WriteLine(JsonSerializer.Serialize(new { verified = true, dumpSha256 = result.DumpSha256,
-                volumes = result.Verified.Length, legacyObjectCopy = true, activeWriterClosed = false,
+                volumes = result.Verified.Length, legacyObjectCopy = true, activeWriterClosed = closed,
                 cuts = cuts.Select(c => new { deploymentId = c.Expected.DeploymentId.ToString("D"),
                     volumeId = c.Expected.VolumeId.ToString("D"), keyEpoch = c.Expected.KeyEpoch,
                     catalogRevision = c.Expected.CatalogRevision, ownerId = c.IndependentlyPinnedOwner.UserId,
@@ -154,6 +193,29 @@ internal static class V8MixedStoppedPairCaptureCommand
                 catch (UnauthorizedAccessException) { }
             }
         }
+    }
+
+    // No unbounded subset search: the strict verifier already caps the
+    // actual set at MaxPairedVolumes. A missing or nonunique digest fails closed.
+    internal static V8QuiescedLocalPair.VolumeCut[]? FindExactPriorCuts(
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> current, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> roots,
+        string digest)
+    {
+        if (current.Count is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes || roots.Count is < 1
+            || roots.Count > current.Count || digest.Length != 64) return null;
+        V8QuiescedLocalPair.VolumeCut[]? result = null;
+        for (int mask = 1; mask < (1 << current.Count); mask++)
+        {
+            var selected = current.Where((_, index) => (mask & (1 << index)) != 0).ToArray();
+            if (selected.Length < roots.Count || roots.Any(root => !selected.Any(c =>
+                c.Expected.DeploymentId == root.Expected.DeploymentId && c.Expected.VolumeId == root.Expected.VolumeId
+                && c.Expected.KeyEpoch == root.Expected.KeyEpoch && c.IndependentlyPinnedOwner == root.IndependentlyPinnedOwner)))
+                continue;
+            if (!string.Equals(V8PostgreSqlWriterAdmission.OwnerSetDigest(selected), digest, StringComparison.Ordinal)) continue;
+            if (result is not null) return null;
+            result = selected;
+        }
+        return result;
     }
 
     private static string RequireBinary(string path, string name)
