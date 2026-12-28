@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
 
 namespace CistaNAS.Tests;
 
@@ -15,6 +17,11 @@ public sealed class V8NamespaceRecordsTests
         var record = V8NamespaceRecords.Seal(name, key, scope, pin, "synthetic test password"u8, salt, 1);
         Assert.Equal(319, record.EncryptedName.Length);
         Assert.Equal(name, V8NamespaceRecords.Open(scope, pin, card, record, key));
+        VerifyPacked(record, 347);
+        var linkedScope = scope with { NodeRevision = 2, OperationId = Guid.NewGuid(),
+            PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(record) };
+        var renamed = V8NamespaceRecords.Seal(new string('b', 255), key, linkedScope, pin, "synthetic test password"u8, salt, 1);
+        VerifyPacked(renamed, 379);
         var reservation = new V8SequentialReservation(
             new(new(scope.DeploymentId, scope.VolumeId, scope.FileId!.Value, scope.KeyEpoch), 1),
             scope.OperationId, 1, V8SequentialSavePreparation.PlainChunkLimit, record);
@@ -29,6 +36,24 @@ public sealed class V8NamespaceRecordsTests
         var remove = V8NamespaceRecords.SealDirectoryUnlink(directory, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
         Assert.True(V8NamespaceRecords.VerifyDirectoryUnlink(remove, pin, card));
         Assert.Throws<ArgumentException>(() => V8NamespaceRecords.Seal(name + "b", key, scope, pin, "synthetic test password"u8, salt, 1));
+
+        void VerifyPacked(V8AuthenticatedNamespaceRecord signed, int expectedLength)
+        {
+            var m = signed.Mutation;
+            var row = new V8NamespaceNodeRecord
+            {
+                DeploymentId = m.DeploymentId, VolumeId = m.VolumeId, NodeId = m.NodeId,
+                NodeRevision = m.NodeRevision, KeyEpoch = m.KeyEpoch, FileId = m.FileId,
+                ParentNodeId = m.ParentNodeId, NameLookupToken = signed.NameLookupToken,
+                EncryptedName = V8AtomicNamedCreate.Pack(signed), OwnerNameSignature = signed.Signature
+            };
+            Assert.Equal(expectedLength, row.EncryptedName.Length);
+            var unpacked = Assert.IsType<V8AuthenticatedNamespaceRecord>(V8AtomicNamedCreate.Unpack(row, signed.OwnerId));
+            Assert.True(V8NamespaceRecords.Verify(m, pin, card, unpacked));
+            Assert.Equal(signed.EncryptedName, unpacked.EncryptedName);
+            row.EncryptedName = row.EncryptedName.Concat(new byte[1]).ToArray();
+            Assert.Null(V8AtomicNamedCreate.Unpack(row, signed.OwnerId));
+        }
     }
 
     [Fact]

@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="CistaNAS.Tests" />
+    <InternalsVisibleTo Include="CistaNAS.Crypto.Tests" />
     <InternalsVisibleTo Include="CistaNAS.Web" />
     <InternalsVisibleTo Include="CistaNAS.Api.Client" />
     <InternalsVisibleTo Include="CistaNAS.StorageTests" />

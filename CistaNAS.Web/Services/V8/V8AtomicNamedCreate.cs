@@ -10,6 +10,7 @@ namespace CistaNAS.Web.Services.V8;
 /// <summary>Internal named create. Only callers holding the canonical volume write fence can publish.</summary>
 internal static class V8AtomicNamedCreate
 {
+    private const int UnlinkedHeaderLength = 28, LinkedHeaderLength = 60;
     internal const int AnyParentDepth = 3; // New route mode, not an exact depth of three.
     internal static bool IsBound(V8AdmissionPlan plan, string owner)
         => plan.NamespaceRecord is { Mutation: { } m, EncryptedName.Length: >= V8NamespaceRecords.MinEncryptedNameLength and <= V8NamespaceRecords.MaxEncryptedNameLength,
@@ -114,7 +115,7 @@ internal static class V8AtomicNamedCreate
     internal static byte[] Pack(V8AuthenticatedNamespaceRecord record)
     {
         bool linked = record.Mutation.PreviousNameSha256 is not null;
-        int headerLength = linked ? 60 : 28;
+        int headerLength = linked ? LinkedHeaderLength : UnlinkedHeaderLength;
         byte[] frame = new byte[headerLength + record.EncryptedName.Length];
         (record.Mutation.IsReplacement ? "C8M\x03"u8 : linked ? "C8M\x02"u8 : "C8M\x01"u8).CopyTo(frame);
         BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(4, 8), record.Mutation.ContentGeneration);
@@ -126,16 +127,18 @@ internal static class V8AtomicNamedCreate
 
     internal static V8AuthenticatedNamespaceRecord? Unpack(V8NamespaceNodeRecord row, string owner)
     {
-        if (row.EncryptedName is not { Length: > 88 and <= 375 } frame) return null;
+        if (row.EncryptedName is not { Length: >= UnlinkedHeaderLength + V8NamespaceRecords.MinEncryptedNameLength
+                and <= LinkedHeaderLength + V8NamespaceRecords.MaxEncryptedNameLength } frame) return null;
         bool replacement = frame.AsSpan().StartsWith("C8M\x03"u8);
         bool linked = replacement || frame.AsSpan().StartsWith("C8M\x02"u8);
-        if (linked ? frame.Length <= 120 || row.NodeRevision < 2
-            : frame.Length > 343 || !frame.AsSpan().StartsWith("C8M\x01"u8)) return null;
+        int headerLength = linked ? LinkedHeaderLength : UnlinkedHeaderLength;
+        if (frame.Length - headerLength is < V8NamespaceRecords.MinEncryptedNameLength or > V8NamespaceRecords.MaxEncryptedNameLength
+            || (linked ? row.NodeRevision < 2 : !frame.AsSpan().StartsWith("C8M\x01"u8))) return null;
         var mutation = new V8NamespaceMutation(row.DeploymentId, row.VolumeId, row.NodeId,
             row.ParentNodeId, row.FileId, row.KeyEpoch, row.NodeRevision,
             BinaryPrimitives.ReadInt64BigEndian(frame.AsSpan(4, 8)), new Guid(frame.AsSpan(12, 16), true),
             linked ? Convert.ToHexString(frame.AsSpan(28, 32)) : null, replacement);
-        return new(mutation, owner, row.NameLookupToken, frame[(linked ? 60 : 28)..], row.OwnerNameSignature.ToArray());
+        return new(mutation, owner, row.NameLookupToken, frame[headerLength..], row.OwnerNameSignature.ToArray());
     }
 
     internal static Task<int> InsertAsync(AppDbContext db, V8AuthenticatedNamespaceRecord record, CancellationToken ct)
