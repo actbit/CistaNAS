@@ -16,8 +16,11 @@ mkdir -p "$results"
 pg="" seaweed="" emulator_pid=""
 cleanup() {
   if [ -n "$emulator_pid" ]; then
-    "$adb" -s emulator-5554 logcat -d -s CistaNASAndroidUi:I AndroidRuntime:E > "$results/android-final.log" 2>/dev/null || true
+    timeout --kill-after=5s 20s "$adb" -s emulator-5554 logcat -d -s CistaNASAndroidUi:I AndroidRuntime:E > "$results/android-final.log" 2>/dev/null || true
+    cp "$RUNNER_TEMP/cista-strict-pg-emulator.log" "$results/emulator-boot.log" 2>/dev/null || true
     kill "$emulator_pid" >/dev/null 2>&1 || true
+    for attempt in {1..10}; do kill -0 "$emulator_pid" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$emulator_pid" 2>/dev/null || true
     wait "$emulator_pid" || true
   fi
   if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
@@ -25,18 +28,27 @@ cleanup() {
 }
 trap cleanup EXIT
 image='system-images;android-35;google_apis;x86_64'
-"$sdkmanager" "$image"
-echo no | "$avdmanager" create avd -n cista-strict-pg-fixture -k "$image" --force
-"$emulator" -avd cista-strict-pg-fixture -port 5554 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/cista-strict-pg-emulator.log" 2>&1 &
+echo QA_ANDROID_INSTALL_IMAGE
+timeout --kill-after=10s 480s "$sdkmanager" "$image"
+echo QA_ANDROID_CREATE_AVD
+echo no | timeout --kill-after=10s 120s "$avdmanager" create avd -n cista-strict-pg-fixture -k "$image" --force
+echo QA_ANDROID_START_EMULATOR
+"$emulator" -avd cista-strict-pg-fixture -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/cista-strict-pg-emulator.log" 2>&1 &
 emulator_pid=$!
-timeout 180 "$adb" -s emulator-5554 wait-for-device
-for attempt in {1..90}; do
-  if [ "$("$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+echo QA_ANDROID_WAIT_DEVICE
+timeout --kill-after=10s 180s "$adb" -s emulator-5554 wait-for-device
+echo QA_ANDROID_WAIT_BOOT
+for attempt in {1..36}; do
+  kill -0 "$emulator_pid" || { echo QA_ANDROID_EMULATOR_EXITED; exit 1; }
+  if [ "$(timeout --kill-after=2s 8s "$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
   sleep 2
 done
-test "$("$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
-"$adb" -s emulator-5554 shell input keyevent 82
-"$adb" -s emulator-5554 install CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
+test "$(timeout --kill-after=2s 8s "$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
+echo QA_ANDROID_BOOT_COMPLETE
+timeout --kill-after=5s 25s "$adb" -s emulator-5554 shell input keyevent 82
+echo QA_ANDROID_INSTALL_APK
+timeout --kill-after=5s 120s "$adb" -s emulator-5554 install CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
+echo QA_ANDROID_APK_INSTALLED
 password="$(openssl rand -hex 24)"
 access="fixture-$(openssl rand -hex 12)"
 secret="fixture-$(openssl rand -hex 24)"
