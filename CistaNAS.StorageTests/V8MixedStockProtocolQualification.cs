@@ -47,12 +47,24 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
     internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
-    internal const int PracticalRoots = 8;
+    internal static int PracticalRoots
+    {
+        get
+        {
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+            // Eight size boundary files plus the existing sparse file in one
+            // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeBoundaryRequested) return 9;
+#endif
+            return 8;
+        }
+    }
     internal static long PracticalMaxLength
     {
         get
@@ -321,6 +333,56 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 ?? throw new InvalidOperationException("Missing isolated Windows GUI fixture project.");
             await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
                 _deployment, windowsVolume, pin, _login, phrase, volumePassword, ct, mixedWindows: true);
+        }
+#endif
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+        if (V8StockPgNativeGuiQualification.NativeBoundaryRequested)
+        {
+            // Verify the same files with a separate ordinary HTTPS login,
+            // independent of either OS's read-buffer behavior.
+            Guid id = LinuxVolume ?? WindowsVolume ?? throw new InvalidDataException("Native boundary volume absent.");
+            string freshToken = await api.LoginAsync(_owner, _login, ct);
+            using var fresh = new CistaNasV8SigningIdentityClient(origin, freshToken, trust());
+            var freshIdentity = Assert.IsType<V8OwnSigningIdentity>(await fresh.GetOwnAsync(ct));
+            var freshSession = fresh.BindOwnerVolumes(freshIdentity, _deployment, pin);
+            var freshVolume = Assert.IsType<V8OwnOwnerVolume>(await fresh.ReadOwnOwnerVolumeAsync(freshSession, id, ct));
+            using var freshUnlock = V8OwnerPasswordBootstrap.Open(freshVolume.Scope, freshVolume.PasswordWrap, volumePassword);
+            byte[] group = freshUnlock.Borrow().ToArray();
+            try
+            {
+                var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
+                    freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
+                Assert.Equal(9, listing.Entries.Count);
+                for (int i = 0; i < V8StockPgNativeGuiQualification.NativeBoundaryLengths.Length; i++)
+                {
+                    byte[] oracle = V8StockPgNativeGuiQualification.NativeBoundaryOracle(i);
+                    var entry = Assert.Single(listing.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeBoundaryName(i));
+                    var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                    Assert.Equal(1, scope.ContentGeneration);
+                    using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, group, ct, ct);
+                    Assert.Equal(oracle.LongLength, reader.Length);
+                    byte[] read = new byte[oracle.Length];
+                    for (int at = 0; at < read.Length;)
+                    {
+                        int count = await reader.ReadAsync(at, read.AsMemory(at), ct);
+                        Assert.InRange(count, 1, read.Length - at); at += count;
+                    }
+                    Assert.Equal(oracle, read);
+                    byte[] eof = [0x5a, 0x5b];
+                    Assert.Equal(0, await reader.ReadAsync(reader.Length, eof, ct));
+                    Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                    Assert.Equal(0, await reader.ReadAsync(reader.Length + 1L, eof, ct));
+                    Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                    if (reader.Length > 0)
+                    {
+                        Assert.Equal(1, await reader.ReadAsync(reader.Length - 1L, eof, ct));
+                        Assert.Equal(oracle[^1], eof[0]);
+                        Assert.Equal((byte)0x5b, eof[1]);
+                    }
+                    Console.WriteLine($"V8_RISK_NATIVE_SIZE_HTTPS ID=R-{i + 1:D3} BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))} EOF");
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
         }
 #endif
     });
@@ -972,6 +1034,100 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         return failed.ToArray();
     }
 
+    // Use a normal login against a disposable stock server with an explicit
+    // one-minute JWT. No new expiry policy, stored credentials or fake clock.
+    internal Task VerifyTokenExpiryAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
+        V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] volumePassword, byte[] phrase)
+        => RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+        {
+            Assert.True(TokenExpiryRequested);
+            var tokenParts = token.Split('.');
+            Assert.Equal(3, tokenParts.Length);
+            string payload = tokenParts[1].Replace('-', '+').Replace('_', '/');
+            payload = payload.PadRight((payload.Length + 3) / 4 * 4, '=');
+            using var jwtPayload = JsonDocument.Parse(Convert.FromBase64String(payload));
+            var expires = DateTimeOffset.FromUnixTimeSeconds(jwtPayload.RootElement.GetProperty("exp").GetInt64());
+            Assert.InRange((expires - DateTimeOffset.UtcNow).TotalSeconds, 30, 60);
+            using var observed = new MixedWriterObserver(trust());
+            using var client = new CistaNasV8SigningIdentityClient(origin, token, observed);
+            var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+            var session = client.BindOwnerVolumes(identity, _deployment, pin);
+            var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, NewVolume, ct));
+            using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+            byte[] group = unlock.Borrow().ToArray();
+            try
+            {
+                var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                    session, card, NewVolume, 1, group, ct, 0, ct));
+                var prior = Assert.Single(before.Entries, e => e.RelativePath == NewV8Name);
+                var scope = Assert.IsType<V8PinnedReadScope>(prior.FileScope);
+                Assert.Equal(1, scope.ContentGeneration);
+                var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                    await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+                // Prepare while authorized but do not submit a reservation or
+                // source. Check rejected stale-token save after expiry.
+                using var draft = await client.PrepareNormalOwnerStreamAsync(session, volume, card,
+                    NewV8Name, NewV8Bytes.Length, NewV8Name, scope, before.CatalogRevision,
+                    volumePassword, phrase, ct, ct);
+                Assert.Equal(2, draft.Target.ContentGeneration);
+                Assert.Equal(scope.File, draft.Target.File);
+                int writes = observed.Writes, stages = observed.Stages, denied = observed.UnauthorizedResponses;
+                async Task WaitUntil(DateTimeOffset when)
+                {
+                    var remaining = when - DateTimeOffset.UtcNow;
+                    Assert.True(remaining > TimeSpan.Zero, "Fixture missed the requested JWT time boundary.");
+                    await Task.Delay(remaining, ct);
+                }
+                await WaitUntil(expires.AddSeconds(-5));
+                Assert.True(DateTimeOffset.UtcNow < expires);
+                Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+                await WaitUntil(expires.AddSeconds(5));
+                Assert.InRange((DateTimeOffset.UtcNow - expires).TotalSeconds, 0, 25);
+                Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+                await WaitUntil(expires.AddSeconds(35));
+                Assert.True(DateTimeOffset.UtcNow > expires.AddSeconds(30));
+                var expired = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetOwnAsync(ct));
+                Assert.Equal(System.Net.HttpStatusCode.Unauthorized, expired.StatusCode);
+                using var body = new PatternSource(NewV8Bytes.Length, 171, 1);
+                int beforeSaveDenied = observed.UnauthorizedResponses;
+                var failed = await Record.ExceptionAsync(() => draft.SaveAsync(body, ct));
+                Assert.True(failed is HttpRequestException or InvalidDataException, "Stale save was not rejected by the authenticated transport.");
+                Assert.True(observed.UnauthorizedResponses > beforeSaveDenied);
+                Assert.True(observed.UnauthorizedResponses > denied);
+                Assert.Equal(0, body.BytesRead);
+                Assert.Equal(writes, observed.Writes);
+                Assert.Equal(stages, observed.Stages);
+                Assert.False(draft.CanConfirmFinal);
+
+                // A fresh ordinary login must see the same authenticated old
+                // generation and byte content, not a partially published draft.
+                string freshToken = await api.LoginAsync(_owner, _login, ct);
+                using var fresh = new CistaNasV8SigningIdentityClient(origin, freshToken, trust());
+                var freshIdentity = Assert.IsType<V8OwnSigningIdentity>(await fresh.GetOwnAsync(ct));
+                var freshSession = fresh.BindOwnerVolumes(freshIdentity, _deployment, pin);
+                var after = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
+                    freshSession, card, NewVolume, 1, group, ct, before.CatalogRevision, ct));
+                Assert.Equal(before.CatalogRevision, after.CatalogRevision);
+                Assert.Equal(before.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope),
+                    after.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope));
+                var freshCapacity = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                    await fresh.ReadNormalWriterInitialCapacityAsync(freshSession, NewVolume, ct));
+                Assert.Equal(capacity, freshCapacity);
+                var entry = Assert.Single(after.Entries, e => e.RelativePath == NewV8Name);
+                using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, group, ct, ct);
+                Assert.Equal(NewV8Bytes.LongLength, reader.Length);
+                byte[] read = new byte[NewV8Bytes.Length];
+                for (int offset = 0; offset < read.Length;)
+                {
+                    int count = await reader.ReadAsync(offset, read.AsMemory(offset), ct);
+                    Assert.InRange(count, 1, read.Length - offset); offset += count;
+                }
+                Assert.Equal(NewV8Bytes, read);
+                Console.WriteLine($"V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA={Convert.ToHexString(SHA256.HashData(read))}");
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }, tokenMinutes: 1);
+
     private static string BoundaryOracleSha(BoundaryCase item)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -1257,8 +1413,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
-        internal int Writes, Stages;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        internal int Writes, Stages, UnauthorizedResponses;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.Method == HttpMethod.Post
                 && request.RequestUri!.AbsolutePath.StartsWith("/api/v8/owner/resolved-", StringComparison.Ordinal))
@@ -1266,7 +1422,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Writes++;
                 if (request.RequestUri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal)) Stages++;
             }
-            return base.SendAsync(request, ct);
+            var response = await base.SendAsync(request, ct);
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) UnauthorizedResponses++;
+            return response;
         }
     }
 
@@ -1398,11 +1556,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     }
 
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false)
+        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null)
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+            mixed && V8StockPgNativeGuiQualification.NativeBoundaryRequested ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
             mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
@@ -1437,6 +1595,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         env["CistaNas__Volume__ChunkStorage"] = "auto";
         env["CistaNas__Backup__Enabled"] = "false";
         env["CistaNas__Jwt__SigningKey"] = _jwt;
+        if (tokenMinutes is not null)
+        {
+            Assert.Equal(1, tokenMinutes.Value);
+            Assert.True(TokenExpiryRequested && mixed && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            env["CistaNas__Jwt__AccessTokenMinutes"] = "1";
+            Console.WriteLine("V8_RISK_TOKEN_ISOLATED_JWT_MINUTES=1");
+        }
 #if CISTANAS_PG_BROWSER_QA
         // The ordinary default 30-minute JWT expired after G1 of the actual
         // 2GiB+1 fixture. Qualify size independently from expiry. No product
@@ -1444,6 +1610,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         // uses its supported explicit duration and still requires normal login.
         if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
         {
+            Assert.Null(tokenMinutes);
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
             env["CistaNas__Jwt__AccessTokenMinutes"] = "180";

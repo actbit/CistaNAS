@@ -54,6 +54,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
         bool dense = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_DENSE") == "1";
         Assert.False(dense && !mixed);
+        bool riskBoundaries = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES") == "1";
+        Assert.False(riskBoundaries && (!mixed || dense));
         bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
         bool twoGibBoundary = gib && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY") == "1";
         long size = dense ? (twoGibBoundary ? (1L << 31) + 1 : (gib ? 1024L : 96L) * 1048576) : (mixed ? 17 : 1) * 1048576 + 37;
@@ -68,14 +70,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense ? 10 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries ? 10 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), dense ? "pg-mixed-linux-dense.bin" : mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                initialSha, size, stop.Token), createNew: true, mixed: mixed, dense: dense);
+                initialSha, size, stop.Token), createNew: true, mixed: mixed, dense: dense, riskBoundaries: riskBoundaries);
         }
         finally
         {
@@ -111,7 +113,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             fixture.VolumePassword, fixture.CommunicationPassword, fixture.Patch, fixture.Offset,
             fixture.ExpectedSha, fixture.Size, fixture.Stop), createNew: false);
 
-    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false, bool dense = false)
+    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew, bool mixed = false, bool dense = false, bool riskBoundaries = false)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
@@ -222,6 +224,49 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     string marker = dense ? $"V8_DENSE_LINUX_NATIVE_G{iteration + 1}_SHA" : mixed ? $"V8_MIXED_LINUX_NATIVE_G{iteration + 1}_SHA"
                         : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
+                }
+                if (riskBoundaries)
+                {
+                    int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
+                    for (int i = 0; i < lengths.Length; i++)
+                    {
+                        int length = lengths[i];
+                        string path = Path.Combine(mount.FullName, $"risk-native-{i + 1:D3}.bin");
+                        byte[] oracle = new byte[length];
+                        for (int n = 0; n < length; n++)
+                            oracle[n] = unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3));
+                        if (iteration == 0)
+                        {
+                            using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                            if (length != 0) RandomAccess.Write(write, oracle, 0);
+                            RandomAccess.FlushToDisk(write);
+                        }
+                        Assert.Contains(Path.GetFileName(path), Directory.EnumerateFiles(mount.FullName).Select(Path.GetFileName));
+                        Assert.False(Directory.Exists(path));
+                        using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        Assert.Equal((long)length, RandomAccess.GetLength(read));
+                        byte[] actual = new byte[length];
+                        for (int at = 0; at < length;)
+                        {
+                            int count = RandomAccess.Read(read, actual.AsSpan(at), at);
+                            Assert.InRange(count, 1, length - at); at += count;
+                        }
+                        Assert.Equal(oracle, actual);
+                        byte[] eof = [0x5a, 0x5b];
+                        Assert.Equal(0, RandomAccess.Read(read, eof, length));
+                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        Assert.Equal(0, RandomAccess.Read(read, eof, length + 1L));
+                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        if (length > 0)
+                        {
+                            Assert.Equal(1, RandomAccess.Read(read, eof, length - 1L));
+                            Assert.Equal(oracle[^1], eof[0]);
+                            Assert.Equal((byte)0x5b, eof[1]);
+                        }
+                        Console.WriteLine($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
+                    }
+                    Assert.False(File.Exists(Path.Combine(mount.FullName, "risk-native-absent.bin")));
+                    Assert.False(Directory.Exists(Path.Combine(mount.FullName, "risk-native-absent.bin")));
                 }
                 if (iteration == 0)
                 {
