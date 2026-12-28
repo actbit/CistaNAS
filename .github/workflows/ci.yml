@@ -1819,6 +1819,10 @@ jobs:
           done
           grep -F 'V8_RISK_BOUNDARY_LIVE ID=R-014 BYTES=33554433 REFUSED_BEFORE_BODY_NO_WRITE_NO_RESERVATION' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_RISK_BOUNDARY_RESTORED ID=R-014 NO_PUBLICATION_EXISTING_SHA_UNCHANGED' artifacts/test-results/multi-pg-seaweed.trx
+          for row in 017:-1 018:9223372036854775807 015:2147483647 015:2147483648 015:2147483649 016:4294967295 016:4294967296 016:4294967297; do
+            IFS=: read -r id bytes <<< "$row"
+            grep -F "V8_RISK_INVALID_LENGTH ID=R-${id} BYTES=${bytes} CLIENT_REFUSED HTTP=409 CAPACITY_UNCHANGED NAMESPACE_UNCHANGED" artifacts/test-results/multi-pg-seaweed.trx
+          done
           for row in 001:0:1 002:1:1 003:1048575:1 004:1048576:1 005:1048577:2 006:2097151:2 007:2097152:2 008:2097153:3; do
             IFS=: read -r id bytes chunks <<< "$row"
             grep -E "V7_RISK_BOUNDARY_LIVE ID=R-${id} BYTES=${bytes} SHA=[0-9A-F]{64} CHUNKS=${chunks} RELOGIN" artifacts/test-results/multi-pg-seaweed.trx
