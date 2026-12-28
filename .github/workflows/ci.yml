@@ -1128,7 +1128,8 @@ jobs:
           path: artifacts/test-results/*.trx
           retention-days: 14
 
-  object-storage-and-postgres:
+  storage-general:
+    name: Storage general and stopped inventory
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -1185,7 +1186,113 @@ jobs:
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
           grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
-      - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
+      - name: Verify the SeaweedFS Compose bucket survives container replacement
+        env:
+          SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
+          SEAWEEDFS_SECRET_KEY: cistanas-compose-secret-not-for-deployment
+        run: |
+          compose=(docker compose -p cistanas-seaweedfs-ci -f docker-compose.yml -f docker-compose.seaweedfs.yml)
+          cleanup() {
+            "${compose[@]}" logs seaweedfs >&2 || true
+            "${compose[@]}" down --volumes || true
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up -d seaweedfs
+          "${compose[@]}" run --rm --no-deps seaweedfs-ready
+          probe() {
+            "${compose[@]}" run --rm --no-deps seaweedfs-ready "$1"
+          }
+          probe 'printf "persistent SeaweedFS fixture" >/tmp/value; aws --endpoint-url http://seaweedfs:8333 s3api put-object --bucket cistanas --key ci/restart --body /tmp/value'
+          "${compose[@]}" up -d --force-recreate seaweedfs
+          "${compose[@]}" run --rm --no-deps seaweedfs-ready
+          probe 'aws --endpoint-url http://seaweedfs:8333 s3api get-object --bucket cistanas --key ci/restart /tmp/value && test "$(cat /tmp/value)" = "persistent SeaweedFS fixture"'
+      - name: Run the same S3 regressions against SeaweedFS
+        env:
+          CISTANAS_TEST_SEAWEEDFS: "1"
+          SEAWEEDFS_ACCESS_KEY: cistanas-ci-access
+          SEAWEEDFS_SECRET_KEY: cistanas-ci-secret-not-for-deployment
+        run: >-
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build
+          --filter "FullyQualifiedName~RustFsStorageE2ETests"
+          --logger "console;verbosity=normal"
+          --logger "trx;LogFileName=seaweedfs.trx" --results-directory artifacts/test-results
+      - name: Verify stopped V8 reservation inventory with isolated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          container="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          port="$(docker port "$container" 5432/tcp | cut -d: -f2)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$container"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=stopped-inventory-pg.trx' --results-directory artifacts/test-results
+          grep -F 'V8_STOPPED_INVENTORY_PG PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_PG MATCHED [0-9A-F]{64}' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_SQLITE MATCHED [0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_PG ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_SQLITE ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_PG CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_SQLITE CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_PG RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_SQLITE RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_PG RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_SQLITE RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/storage.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_PG AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_LARGE_BUDGET_SQLITE BYTES=[0-9]+ FILES=20 FULL_SHA DEFAULT_DENIED INDEPENDENT_RESTORE' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_LARGE_BUDGET_SQLITE_ACTUAL_PROGRAM EXPLICIT_LIMIT OBJECTS=85' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg.trx' --results-directory artifacts/test-results
+          grep -F 'CANONICAL_WRAP_PG_CURRENT_SCHEMA_ATOMIC_PUBLICATION' artifacts/test-results/canonical-wrap-pg.trx
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-general
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-sequential-a:
+    name: Storage sequential history A
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
+        run: |
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+      - name: Verify V8 named sequential PostgreSQL and SeaweedFS (part 1)
         shell: bash
         run: |
           set -euo pipefail
@@ -1347,6 +1454,84 @@ jobs:
             grep -F 'V8_MOVES_ALTERED_INTERMEDIATE_RECEIPT_DENIED' "$report"
           done
           docker exec "$pg" createdb -U fixture sequential_store_file_unlinks
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-sequential-a
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-sequential-b:
+    name: Storage sequential history B and differential
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
+        run: |
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+      - name: Verify V8 named sequential PostgreSQL and SeaweedFS (part 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedFileUnlinksRestore" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=file-unlinks-pg.trx" \
@@ -1463,11 +1648,6 @@ jobs:
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleCompletedInitialOverlayRoots" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-multi-pg.trx" \
             --results-directory artifacts/test-results
-          for report in artifacts/test-results/initial-overlay-multi-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_MULTI_OVERLAY_PENDING_THIRD_DENIED_RETAINED_CHARGE_NO_CREDIT' "$report"
-            grep -E 'V8_MULTI_OVERLAY_(SQLITE|PG_SEAWEED)_INDEPENDENT_TWO_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 0C433C21D644BE5BB0B46324E830880011059685FEED78951566152360156C4C BYTES=2097165 G2' "$report"
-          done
-          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
         shell: bash
         run: |
@@ -1549,83 +1729,35 @@ jobs:
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/storage.trx
-      - name: Verify the SeaweedFS Compose bucket survives container replacement
-        env:
-          SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
-          SEAWEEDFS_SECRET_KEY: cistanas-compose-secret-not-for-deployment
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-sequential-b
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-multi:
+    name: Storage full mixed PostgreSQL/Seaweed restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
         run: |
-          compose=(docker compose -p cistanas-seaweedfs-ci -f docker-compose.yml -f docker-compose.seaweedfs.yml)
-          cleanup() {
-            "${compose[@]}" logs seaweedfs >&2 || true
-            "${compose[@]}" down --volumes || true
-          }
-          trap cleanup EXIT
-          "${compose[@]}" up -d seaweedfs
-          "${compose[@]}" run --rm --no-deps seaweedfs-ready
-          probe() {
-            "${compose[@]}" run --rm --no-deps seaweedfs-ready "$1"
-          }
-          probe 'printf "persistent SeaweedFS fixture" >/tmp/value; aws --endpoint-url http://seaweedfs:8333 s3api put-object --bucket cistanas --key ci/restart --body /tmp/value'
-          "${compose[@]}" up -d --force-recreate seaweedfs
-          "${compose[@]}" run --rm --no-deps seaweedfs-ready
-          probe 'aws --endpoint-url http://seaweedfs:8333 s3api get-object --bucket cistanas --key ci/restart /tmp/value && test "$(cat /tmp/value)" = "persistent SeaweedFS fixture"'
-      - name: Run the same S3 regressions against SeaweedFS
-        env:
-          CISTANAS_TEST_SEAWEEDFS: "1"
-          SEAWEEDFS_ACCESS_KEY: cistanas-ci-access
-          SEAWEEDFS_SECRET_KEY: cistanas-ci-secret-not-for-deployment
-        run: >-
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build
-          --filter "FullyQualifiedName~RustFsStorageE2ETests"
-          --logger "console;verbosity=normal"
-          --logger "trx;LogFileName=seaweedfs.trx" --results-directory artifacts/test-results
-      - name: Verify stopped V8 reservation inventory with isolated PostgreSQL
-        shell: bash
-        run: |
-          set -euo pipefail
-          password="$(openssl rand -hex 24)"
-          echo "::add-mask::$password"
-          container="$(docker run -d --rm -p 127.0.0.1::5432 \
-            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
-            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          for attempt in {1..30}; do
-            if docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
-            sleep 1
-          done
-          docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src
-          port="$(docker port "$container" 5432/tcp | cut -d: -f2)"
-          [[ "$port" =~ ^[0-9]+$ ]]
-          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
-          export CISTANAS_QA_PAIRED_PG_CONTAINER="$container"
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs" \
-            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=stopped-inventory-pg.trx' --results-directory artifacts/test-results
-          grep -F 'V8_STOPPED_INVENTORY_PG PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_REFERENCE_SET_PG MATCHED [0-9A-F]{64}' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_REFERENCE_SET_SQLITE MATCHED [0-9A-F]{64}' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_ALL_ABSENT_PG ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_ALL_ABSENT_SQLITE ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_PG CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_SQLITE CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_CREDIT_REVIEW_PG RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_CREDIT_REVIEW_SQLITE RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/storage.trx
-          grep -F 'V8_STOPPED_CREDIT_USED_PG RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/stopped-inventory-pg.trx
-          grep -F 'V8_STOPPED_CREDIT_USED_SQLITE RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/storage.trx
-          grep -F 'V8_ORDINARY_BACKUP_GUARD_PG AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/stopped-inventory-pg.trx
-          grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
-          grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_LARGE_BUDGET_SQLITE BYTES=[0-9]+ FILES=20 FULL_SHA DEFAULT_DENIED INDEPENDENT_RESTORE' artifacts/test-results/storage.trx
-          grep -F 'V8_STOPPED_LARGE_BUDGET_SQLITE_ACTUAL_PROGRAM EXPLICIT_LIMIT OBJECTS=85' artifacts/test-results/storage.trx
-          grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
-          grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
-          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
-          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication" \
-            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg.trx' --results-directory artifacts/test-results
-          grep -F 'CANONICAL_WRAP_PG_CURRENT_SCHEMA_ATOMIC_PUBLICATION' artifacts/test-results/canonical-wrap-pg.trx
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
       - name: Verify stopped multi-volume PostgreSQL and SeaweedFS pair
         shell: bash
         run: |
@@ -1760,6 +1892,50 @@ jobs:
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-multi
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  object-storage-and-postgres:
+    name: object-storage-and-postgres
+    runs-on: ubuntu-latest
+    needs: [storage-general, storage-sequential-a, storage-sequential-b, storage-multi]
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Require all storage shards
+        env:
+          GENERAL: ${{ needs.storage-general.result }}
+          SEQUENTIAL_A: ${{ needs.storage-sequential-a.result }}
+          SEQUENTIAL_B: ${{ needs.storage-sequential-b.result }}
+          MULTI: ${{ needs.storage-multi.result }}
+        run: |
+          set -euo pipefail
+          test "$GENERAL" = success
+          test "$SEQUENTIAL_A" = success
+          test "$SEQUENTIAL_B" = success
+          test "$MULTI" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: storage-test-results-shard-*
+          path: artifacts/storage-shards
+      - name: Require exact storage report inventory and passing test evidence
+        run: python3 .github/scripts/verify-storage-shards.py artifacts/storage-shards artifacts/test-results
+      - name: Verify the original cross-fixture V8 markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for report in artifacts/test-results/initial-overlay-multi-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_MULTI_OVERLAY_PENDING_THIRD_DENIED_RETAINED_CHARGE_NO_CREDIT' "$report"
+            grep -E 'V8_MULTI_OVERLAY_(SQLITE|PG_SEAWEED)_INDEPENDENT_TWO_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 0C433C21D644BE5BB0B46324E830880011059685FEED78951566152360156C4C BYTES=2097165 G2' "$report"
+          done
+          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Require container tests to execute
         if: success()
         shell: pwsh
