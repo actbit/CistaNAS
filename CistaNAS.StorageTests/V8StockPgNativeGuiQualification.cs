@@ -26,15 +26,38 @@ internal static class V8StockPgNativeGuiQualification
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_TRUNCATE") == "1")
         || (MixedWindowsRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1");
-    internal static bool NativeRandomRequested => NativeTruncateRequested || (MixedLinuxRequested
+    internal static bool NativeHandlesRequested => (MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_HANDLES") == "1")
+        || (MixedWindowsRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1");
+    internal static bool NativeRandomRequested => NativeHandlesRequested || NativeTruncateRequested || (MixedLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_RANDOM") == "1")
         || (MixedWindowsRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1");
-    internal static int[] NativeRandomIds => NativeTruncateRequested ? [30, 31, 32, 33, 34] : [21, 22, 23, 24, 25, 26, 27, 29];
+    internal static int[] NativeRandomIds => NativeHandlesRequested ? [28, 35, 36, 37] : NativeTruncateRequested ? [30, 31, 32, 33, 34] : [21, 22, 23, 24, 25, 26, 27, 29];
     internal static string NativeRandomName(int id) => $"risk-random-{id:D3}.bin";
     internal static byte[] NativeRandomOracle(int id, int generation)
     {
         const int page = 1048576;
+        if (id == 28)
+        {
+            if (generation == 1) return [];
+            byte[] result = new byte[generation == 2 ? page + 1 : page + 2];
+            for (int i = 0; i < page + 1; i++) result[i] = unchecked((byte)(i * 17 + (i >> 10) * 7 + 19));
+            if (generation == 3) result[^1] = 0x6b;
+            return result;
+        }
+        if (id is >= 35 and <= 37)
+        {
+            byte[] result = new byte[2 * page + 1];
+            for (int i = 0; i < result.Length; i++)
+            {
+                byte b = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+                result[i] = (generation >= 2 && i == 12345) || (generation == 3 && i == page + 77)
+                    ? (byte)(b ^ 0xff) : b;
+            }
+            return result;
+        }
         if (id is >= 30 and <= 34)
         {
             int original = id == 30 ? page - 1 : 2 * page;
@@ -79,7 +102,7 @@ internal static class V8StockPgNativeGuiQualification
     internal static int[] NativeRandomChangedOrdinals(int id) => id switch
     {
         21 => [1], 22 => [0, 1], 23 => [2], 24 => [0], 25 => [5],
-        26 => [], 27 => [2], 29 => [2, 3], 30 => [0, 1], 31 => [0], 32 => [], 33 => [0, 1, 2], 34 => [0], _ => throw new InvalidOperationException()
+        26 => [], 27 => [2], 29 => [2, 3], 30 => [0, 1], 31 => [0], 32 => [], 33 => [0, 1, 2], 34 => [0], 28 or 35 or 36 or 37 => [1], _ => throw new InvalidOperationException()
     };
     internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
@@ -182,6 +205,8 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
         if (mixed && !dense && NativeRandomRequested) Set("RISK_RANDOM", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_RANDOM");
+        if (mixed && !dense && NativeHandlesRequested) Set("RISK_HANDLES", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_HANDLES");
         if (mixed && !dense && NativeTruncateRequested) Set("RISK_TRUNCATE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_TRUNCATE");
         if (mixed) Set("MIXED_SPARSE", "1");

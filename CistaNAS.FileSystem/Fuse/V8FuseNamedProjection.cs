@@ -217,6 +217,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
 
     // Called with the lifecycle gate held, before any remote open or mutation.
     // Never share uncommitted data between handles, even through a case alias.
+    // A confirmed writer may admit a separate independently pinned reader.
+    // An unconfirmed or newly dirtied writer and all second writers stay fenced.
     private void CheckOpenCapacity(string name, bool write, bool create, bool concurrentReaders)
     {
         int max = _allowVolumeDifferential ? MaxVolumeHandles : concurrentReaders ? MaxReadOnlyHandles : 1;
@@ -224,7 +226,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 && string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase)))
             throw new E2eeFileExistsException();
         if (_handles.Count >= max || _allowVolumeDifferential &&
-            _handles.Values.Any(h => string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase) && (write || h.Write)))
+            _handles.Values.Any(h => string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase)
+                && (write || h.Write && (!h.PeerReadable || _openRead is null || create))))
             throw new E2eeConflictException("The bounded V8 open-handle or exclusive file limit was reached.");
     }
 
@@ -471,6 +474,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         => WithVolumeMutationAsync(async () =>
         {
             var active = await RebaseCreatedFileForMutationAsync(handle, ct);
+            // Close the admission fence before potentially staging any new bytes.
+            if (active.PeerReadable) _handles[handle] = active = active with { PeerReadable = false };
             await (active.Random is { } random ? (active.Append ? random.AppendAsync(buffer, ct) : random.WriteAsync(buffer, offset, ct))
                 : active.Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
                 : RequireWrite(handle).WriteAsync(buffer, offset, ct));
@@ -480,6 +485,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         => WithVolumeMutationAsync(async () =>
         {
             var active = await RebaseCreatedFileForMutationAsync(handle, ct);
+            // Close the admission fence before potentially staging any new bytes.
+            if (active.PeerReadable) _handles[handle] = active = active with { PeerReadable = false };
             await (active.Random is { } random ? random.SetLengthAsync(length, ct)
                 : active.Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
                 : RequireWrite(handle).SetLengthAsync(length, ct));
@@ -542,6 +549,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
 
     private async Task ConfirmRandomAsync(OpenHandle active, IV8FuseRandomWriteHandle random, CancellationToken ct)
     {
+        // Only a successful confirmed save opens the peer read fence. The
+        // lifecycle gate is nested under this same volume mutation gate, so
+        // a peer cannot race an uncertain or in-progress publication.
+        if (active.PeerReadable) _handles[active.Id] = active = active with { PeerReadable = false };
         var confirmed = await random.FsyncAsync(ct);
         if (active.NewIdentity is { } created)
         {
@@ -549,6 +560,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
             RegisterCreatedFile(active, created);
         }
+        if (_allowVolumeDifferential && _openRead is not null)
+            _handles[active.Id] = active with { PeerReadable = true };
     }
 
     public Task FlushAsync(ulong handle, CancellationToken ct = default)
@@ -889,5 +902,5 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             directory ? 0x41C0u : 0x8180u);
 
     private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator? Writer,
-        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null, IV8FuseRandomWriteHandle? Random = null, bool Append = false);
+        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null, IV8FuseRandomWriteHandle? Random = null, bool Append = false, bool PeerReadable = false);
 }
