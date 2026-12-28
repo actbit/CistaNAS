@@ -247,28 +247,53 @@ public sealed partial class CistaNasV8SigningIdentityClient
         {
             if (json.Length > V8PrivateDifferentialHttp.MaxIntentBytes)
                 throw new InvalidDataException("The private differential intent exceeds its wire bound.");
-            // An interrupted response repeats the identical final request.
+            // Compact final re-verifies every referenced immutable object, not
+            // only the changed ones. Give just the validated compact final a
+            // geometry-bounded budget, including the small response body.
+            bool boundedFinal = compact && path.EndsWith("/draft/final-compact", StringComparison.Ordinal);
+            if (boundedFinal && (intent.Length is < 0 or > V8DeltaSavePreparation.MaxSupportedLength))
+                throw new InvalidDataException("Invalid compact differential final length.");
+            const long allowanceBytes = 8L * 1024 * 1024;
+            long seconds = boundedFinal ? Math.Min(900L, 30 + (intent.Length + allowanceBytes - 1) / allowanceBytes) : 30;
+            bool qa = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_FUSE_DIAGNOSTICS") == "1";
+            // An unknown response repeats the identical final statement, never
+            // another operation, changed ciphertext, or generation.
             for (int attempt = 0; ; attempt++)
             {
-                using var deadline = ReceiverDeadline(token);
-                using var final = await SendPrivateDifferentialExactAsync(login, path, json, "application/json", deadline.Token, resolvedScope: resolvedScope);
-                if (final.StatusCode != HttpStatusCode.OK)
-                    throw new InvalidDataException("Unexpected differential completion response.");
-                V8PinnedReadScope completed;
-                try { completed = await ReadReceiverJsonAsync<V8PinnedReadScope>(final, 4096, deadline.Token).ConfigureAwait(false); }
-                catch (IOException) when (attempt == 0 && !token.IsCancellationRequested) { continue; }
-                catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
-                    && ex.HttpRequestError == HttpRequestError.ResponseEnded) { continue; }
-                if (completed != intent.Target) throw new InvalidDataException("The differential completion does not match the requested generation.");
-                return completed;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    using var final = await SendPrivateDifferentialExactAsync(login, path, json, "application/json",
+                        deadline.Token, resolvedScope: resolvedScope, boundedFinal: boundedFinal);
+                    if (final.StatusCode != HttpStatusCode.OK)
+                        throw new InvalidDataException("Unexpected differential completion response.");
+                    V8PinnedReadScope completed;
+                    try { completed = await ReadReceiverJsonAsync<V8PinnedReadScope>(final, 4096, deadline.Token).ConfigureAwait(false); }
+                    catch (IOException) when (attempt == 0 && !token.IsCancellationRequested) { continue; }
+                    catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
+                        && ex.HttpRequestError == HttpRequestError.ResponseEnded) { continue; }
+                    if (completed != intent.Target) throw new InvalidDataException("The differential completion does not match the requested generation.");
+                    if (qa && boundedFinal) Console.Error.WriteLine($"V8_QA_DELTA_FINAL HTTP={(int)final.StatusCode} ELAPSED_MS={elapsed.ElapsedMilliseconds} BUDGET_SECONDS={seconds}");
+                    return completed;
+                }
+                catch (OperationCanceledException e) when (boundedFinal && attempt == 0 && !token.IsCancellationRequested
+                    && (deadline.IsCancellationRequested || e.InnerException is TimeoutException))
+                {
+                    if (qa) Console.Error.WriteLine($"V8_QA_DELTA_FINAL UNKNOWN_TIMEOUT ELAPSED_MS={elapsed.ElapsedMilliseconds} BUDGET_SECONDS={seconds}");
+                    continue;
+                }
             }
         }
         finally { CryptographicOperations.ZeroMemory(json); }
     }
 
     private async Task<HttpResponseMessage> SendPrivateDifferentialExactAsync(V8OwnerVolumesSession login,
-        string path, ReadOnlyMemory<byte> payload, string contentType, CancellationToken token, string? ciphertextHash = null, bool resolvedScope = false)
+        string path, ReadOnlyMemory<byte> payload, string contentType, CancellationToken token, string? ciphertextHash = null, bool resolvedScope = false, bool boundedFinal = false)
     {
+        if (boundedFinal && !path.EndsWith("/draft/final-compact", StringComparison.Ordinal))
+            throw new InvalidOperationException("Long request budget is restricted to the exact compact final.");
         for (int attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
@@ -278,11 +303,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
             request.Content.Headers.ContentType = new(contentType);
             if (ciphertextHash is not null) request.Headers.Add(V8PrivateDifferentialHttp.HashHeader, ciphertextHash);
             HttpResponseMessage response;
-            try { response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
+            try { response = await (boundedFinal ? _sequentialFinalHttp : _http).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
             catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
                 && ex.HttpRequestError is HttpRequestError.ResponseEnded or HttpRequestError.ConnectionError)
             { continue; }
-            catch (OperationCanceledException) when (attempt == 0 && !token.IsCancellationRequested)
+            catch (OperationCanceledException) when (!boundedFinal && attempt == 0 && !token.IsCancellationRequested)
             { continue; }
             // Retry only an uncertain transient response, never conflict,
             // authentication failure, redirect, or the stopped-writer policy.

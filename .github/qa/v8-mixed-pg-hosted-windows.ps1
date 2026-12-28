@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -105,6 +105,9 @@ try {
     $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
     $env:CISTANAS_QA_PG_GUI_RESULTS = $results
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES = '1'
+    }
     $testArgs = @('test','CistaNAS.StorageTests/CistaNAS.StorageTests.csproj','--no-build','-c','Release','-p:V8PgNativeQualification=true',
         '--filter','FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume',
         '--logger','"console;verbosity=normal"','--logger','"trx;LogFileName=pg-stock-windows.trx"','--results-directory',('"' + $results + '"'))
@@ -132,6 +135,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native unrelated-handle namespace qualification failed.' }
     $namespaceNative = Get-Content (Join-Path $results 'namespace-native-dokan.trx') -Raw
     if (-not $namespaceNative.Contains('V8_NAMESPACE_RISK_DOKAN_NATIVE_MOVE_REPLACE_UNLINK_UNRELATED_PINNED_READ')) { throw 'No native unrelated-handle namespace proof.' }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
+        $boundaryGui = Get-Content -Raw -LiteralPath (Join-Path $results 'pg-mixed-windows-native-gui.trx')
+        foreach ($i in 1..8) {
+            $risk = 'R-{0:D3}' -f $i
+            foreach ($iteration in 0..2) {
+                if ($boundaryGui -notmatch "V8_RISK_NATIVE_SIZE ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} ITERATION=$iteration EOF") { throw "Missing native boundary $risk iteration $iteration" }
+            }
+            if ($report -notmatch "V8_RISK_NATIVE_SIZE_RESTORED ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing independent boundary $risk" }
+            if ($report -notmatch "V8_RISK_NATIVE_SIZE_HTTPS ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} EOF") { throw "Missing direct HTTPS boundary $risk" }
+        }
+    }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'
 }
 finally {

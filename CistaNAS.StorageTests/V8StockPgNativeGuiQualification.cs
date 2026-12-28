@@ -14,6 +14,14 @@ internal static class V8StockPgNativeGuiQualification
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
     internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
     internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
+    internal static bool NativeBoundaryRequested => (MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES") == "1")
+        || (MixedWindowsRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES") == "1");
+    internal static readonly int[] NativeBoundaryLengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
+    internal static string NativeBoundaryName(int i) => $"risk-native-{i + 1:D3}.bin";
+    internal static byte[] NativeBoundaryOracle(int i) => Enumerable.Range(0, NativeBoundaryLengths[i])
+        .Select(n => unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3))).ToArray();
     internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
     internal static bool FourGibBoundaryRequested => GigabyteLinuxRequested
@@ -117,6 +125,8 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_FOUR_GIB_BOUNDARY");
         if (dense && TwoGibBoundaryRequested) Set("TWO_GIB_BOUNDARY", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
+        if (mixed && !dense && NativeBoundaryRequested) Set("RISK_BOUNDARIES", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
         Set("ORIGIN", origin.AbsoluteUri);
@@ -162,6 +172,11 @@ internal static class V8StockPgNativeGuiQualification
                     Assert.Contains($"V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED {i}", evidence, StringComparison.Ordinal);
                 }
             }
+            if (mixed && !dense && NativeBoundaryRequested)
+                for (int i = 0; i < NativeBoundaryLengths.Length; i++)
+                    for (int iteration = 0; iteration < 3; iteration++)
+                        Assert.Contains($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={NativeBoundaryLengths[i]} SHA={Convert.ToHexString(SHA256.HashData(NativeBoundaryOracle(i)))} ITERATION={iteration} EOF",
+                            evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH", evidence, StringComparison.Ordinal);
             Assert.Contains("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH", evidence, StringComparison.Ordinal);

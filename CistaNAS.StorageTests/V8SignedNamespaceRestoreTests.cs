@@ -1269,8 +1269,46 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
                                     .ListAsync(deployment, nativeVolume, 1, owner, null, liveRead.Token));
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
-                                var entry = Assert.Single(names.Entries);
-                                Assert.Equal(nativeName, entry.RelativePath);
+                                bool boundaries = (linux || windows) && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
+                                Assert.Equal(boundaries ? 9 : 1, names.Entries.Count);
+                                var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
+                                if (boundaries)
+                                {
+                                    for (int i = 0; i < V8StockPgNativeGuiQualification.NativeBoundaryLengths.Length; i++)
+                                    {
+                                        var boundary = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeBoundaryName(i));
+                                        var bscope = Assert.IsType<V8PinnedReadScope>(boundary.FileScope);
+                                        Assert.Equal(1, bscope.ContentGeneration);
+                                        byte[] oracle = V8StockPgNativeGuiQualification.NativeBoundaryOracle(i);
+                                        var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
+                                            .DescribeNamedOwnForAccountAsync(bscope, owner, liveRead.Token));
+                                        Assert.Equal(Math.Max(1, (oracle.Length + 1048575) / 1048576), descriptor.Objects.Count);
+                                        var blayout = V8ReadManifestCommitment.OpenVerifiedLayout(bscope, boundary.VerifiedMetadata!, descriptor.Dek,
+                                            group, descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                        using var breader = V8PinnedFileReader.Open(bscope, blayout, group, async (request, target, ct) =>
+                                        {
+                                            byte[] data = Assert.IsType<byte[]>(await actualV8.ReadAsync(
+                                                V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
+                                            data.AsSpan().CopyTo(target.Span); return new(request, data.Length);
+                                        }, liveRead.Token);
+                                        Assert.Equal(oracle.LongLength, breader.Length);
+                                        // Validate even the authenticated empty chunk; not merely the empty stream SHA.
+                                        for (int ordinal = 0; ordinal < descriptor.Objects.Count; ordinal++)
+                                        {
+                                            int at = ordinal * 1048576;
+                                            int count = Math.Min(1048576, oracle.Length - at);
+                                            Assert.True(await breader.MatchesVerifiedChunkAsync(ordinal, oracle.AsMemory(at, count), liveRead.Token));
+                                        }
+                                        byte[] actual = new byte[oracle.Length];
+                                        for (int at = 0; at < actual.Length;)
+                                        {
+                                            int count = await breader.ReadAsync(at, actual.AsMemory(at), liveRead.Token);
+                                            Assert.InRange(count, 1, actual.Length - at); at += count;
+                                        }
+                                        Assert.Equal(oracle, actual);
+                                        Console.WriteLine($"V8_RISK_NATIVE_SIZE_RESTORED ID=R-{i + 1:D3} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+                                    }
+                                }
                                 var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
                                 Assert.Equal(3, scope.ContentGeneration);
                                 var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
@@ -1442,6 +1480,83 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 mixed: mixed with { Retained = actualLegacy }));
                         }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
+
+                        if (V8MixedStockProtocolQualification.TokenExpiryRequested)
+                        {
+                            // Restart only the isolated disposable server with a
+                            // one-minute token. Preserve the prior independent pair
+                            // and verify both the database and every data object.
+                            Assert.Null(nativeConnection);
+                            Assert.False(includeRetainedDeltaHistory);
+                            var previous = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(previous.Matches); Assert.Null(previous.State.WriterId);
+                            var dbCut = await V8PostgreSqlLogicalCut.ComputeAsync(candidate);
+                            var dataCut = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes);
+                            var oldCut = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes);
+                            await protocol.VerifyTokenExpiryAsync(actualCuts, pin, enrollment.Card, stockVolumePassword, phrase);
+                            var expiryActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(expiryActive.Matches); Assert.NotNull(expiryActive.State.WriterId);
+                            Assert.Equal(dbCut, await V8PostgreSqlLogicalCut.ComputeAsync(candidate));
+                            Assert.Equal(dataCut, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes));
+                            Assert.Equal(oldCut, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes));
+                            var expiryCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, actualCuts, default,
+                                allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
+                            Assert.Equal(V8PostgreSqlWriterAdmission.OwnerSetDigest(actualCuts), V8PostgreSqlWriterAdmission.OwnerSetDigest(expiryCuts));
+                            string expiryDump = Path.Combine(root.FullName, "mixed-token-expiry.dump");
+                            await using (var output = File.Create(expiryDump))
+                                await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                            string expiryPair = Path.Combine(root.FullName, "mixed-token-expiry-pair");
+                            await using (var archive = File.OpenRead(expiryDump))
+                                await V8QuiescedPostgreSqlPair.CaptureManyAsync(archive, liveV8, expiryPair,
+                                    (staged, ct) => RestoreMulti(staged, "mixed_expiry_captured", ct), expiryCuts, budget: budget,
+                                    mixed: new(candidate, liveLegacy, legacyBudget));
+                            await using var expiryArchive = File.OpenRead(Path.Combine(expiryPair, V8QuiescedPostgreSqlPair.DumpFile));
+                            await using var expiryDb = await RestoreMulti(expiryArchive, "mixed_expiry_independent", default);
+                            var expiryObjects = new LocalStorageProvider(Path.Combine(expiryPair, V8QuiescedLocalPair.ObjectsDirectory));
+                            var expiryLegacy = new LocalStorageProvider(Path.Combine(expiryPair, "legacy-objects"));
+                            Assert.Equal(dbCut, await V8PostgreSqlLogicalCut.ComputeAsync(expiryDb));
+                            await protocol.VerifyRetainedLegacyAsync(expiryLegacy, expiryDb);
+                            var expiryProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(expiryDb)
+                                .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, liveRead.Token));
+                            using var expiryUnlock = V8OwnerPasswordBootstrap.Open(expiryProof.Proof.Scope, expiryProof.PasswordWrap, stockVolumePassword);
+                            byte[] expiryGroup = expiryUnlock.Borrow().ToArray();
+                            try
+                            {
+                                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(expiryDb, expiryObjects)
+                                    .ListAsync(deployment, protocol.NewVolume, 1, owner, null, liveRead.Token));
+                                var names = V8NamespaceProjection.Open(snapshot, deployment, protocol.NewVolume, 1, pin, enrollment.Card, expiryGroup);
+                                var entry = Assert.Single(names.Entries, e => e.RelativePath == V8MixedStockProtocolQualification.NewV8Name);
+                                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                                Assert.Equal(1, scope.ContentGeneration);
+                                var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(expiryDb)
+                                    .DescribeNamedOwnForAccountAsync(scope, owner, liveRead.Token));
+                                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek, expiryGroup,
+                                    descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                using var reader = V8PinnedFileReader.Open(scope, layout, expiryGroup, async (request, dst, ct) =>
+                                {
+                                    byte[] bytes = Assert.IsType<byte[]>(await expiryObjects.ReadAsync(V8SequentialStagingService.ObjectKey(
+                                        descriptor.Reservation, request.Ordinal), ct));
+                                    bytes.AsSpan().CopyTo(dst.Span); return new(request, bytes.Length);
+                                }, liveRead.Token);
+                                Assert.Equal(protocol.NewV8Bytes.LongLength, reader.Length);
+                                byte[] read = new byte[protocol.NewV8Bytes.Length];
+                                for (int offset = 0; offset < read.Length;)
+                                {
+                                    int count = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token);
+                                    Assert.InRange(count, 1, read.Length - offset); offset += count;
+                                }
+                                Assert.Equal(protocol.NewV8Bytes, read);
+                                Console.WriteLine("V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
+                                await protocol.VerifyRetainedPracticalAsync(expiryDb, expiryObjects, names, owner, expiryGroup, liveRead.Token);
+                            }
+                            finally { CryptographicOperations.ZeroMemory(expiryGroup); }
+                            Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, expiryDb,
+                                expiryObjects, expiryCuts, expiryActive.State.WriterId!.Value, expiryActive.State.Revision, true, budget,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: actualCuts, requireSignedVolumeCreationProofs: true,
+                                mixed: mixed with { Retained = expiryLegacy }));
+                            Assert.Equal(dbCut, await V8PostgreSqlLogicalCut.ComputeAsync(independent));
+                            Console.WriteLine("V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE");
+                        }
 
                         if (V8MixedStockProtocolQualification.NamedInitialRecoveryRequested)
                         {

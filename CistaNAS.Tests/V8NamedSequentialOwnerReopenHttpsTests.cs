@@ -857,6 +857,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(wire.DraftCompactFinalBodies[0], wire.DraftCompactFinalBodies[1]);
                             Assert.All(wire.DraftCompactFinalBodies, b => Assert.InRange(b.Length, 1, 8 * 1024));
                             Console.WriteLine($"V8_DELTA_COMPACT_FINAL_HEADER NO_CHUNK_ARRAY EXACT_RETRY MAX_BYTES={wire.DraftCompactFinalBodies.Max(b => b.Length)}");
+                            Console.WriteLine("V8_DELTA_FINAL_TIMEOUT_EXACT_REPLAY");
                             Console.WriteLine($"V8_DELTA_STREAMING_HTTPS_PRE_ADMISSION BEGIN={wire.DraftBegins} STAGES={wire.DraftStages} FINAL={wire.DraftFinals} EXACT_STAGE_RETRY BEGIN_STAGE_FINAL_LOSS=1");
                         }
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
@@ -5747,7 +5748,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     DraftFinalDropped++;
                     response.Dispose();
-                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost draft final response.");
+                    throw new TaskCanceledException("Synthetic compact differential final response timeout.", new TimeoutException());
                 }
             }
             if (path?.StartsWith(V8PrivateDifferentialHttp.Route + "/stage/", StringComparison.Ordinal) == true)
