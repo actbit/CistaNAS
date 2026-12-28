@@ -427,8 +427,8 @@ jobs:
           name: cistanas-viewer-${{ matrix.rid }}
           path: artifacts/cistanas-viewer-${{ matrix.rid }}.tar.gz
 
-  linux-fuse:
-    name: Linux FUSE mount
+  linux-fuse-smoke:
+    name: Linux FUSE smoke and desktop
     runs-on: ubuntu-24.04
     # The accumulated real FUSE and independent restore cases need a complete run.
     # Expanded native stock writer/restart/independent restore coverage; individual test fences remain unchanged.
@@ -563,8 +563,66 @@ jobs:
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
             --self-contained false -o artifacts/fuse
+      - name: Preserve desktop mount test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: v8-desktop-mount-results
+          path: |
+            artifacts/test-results/v8-desktop-mount.trx
+            artifacts/test-results/v8-desktop-writer.trx
+          if-no-files-found: warn
+      - name: Package the standalone command
+        run: |
+          artifacts/fuse/cistanas-fuse --help
+          tar -czf artifacts/cistanas-fuse-linux-x64.tar.gz -C artifacts/fuse .
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cistanas-fuse-linux-x64
+          path: artifacts/cistanas-fuse-linux-x64.tar.gz
+
+  linux-fuse-kernel:
+    name: Linux FUSE kernel shard (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    # The accumulated real FUSE and independent restore cases need a complete run.
+    # Expanded native stock writer/restart/independent restore coverage; individual test fences remain unchanged.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Install FUSE3
+        run: |
+          # These packages are from Ubuntu; do not depend on preinstalled third-party APT feeds.
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" update -qq
+          sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+      - name: Build qualified Linux-x64 managed V8 FUSE artifact
+        run: |
+          sh CistaNAS.FileSystem/Fuse/Native/publish-v8-fuse314-linux-x64.sh "$RUNNER_TEMP/v8-fuse-artifact"
+          qualified="$RUNNER_TEMP/v8-fuse-artifact/runtimes/linux-x64/native/v8-fuse314-linux-x64.so"
+          test -f "$qualified"
+          ldd "$qualified" | grep -E 'libfuse3\.so\.3'
+      - name: Build stock server for real write fixture
+        run: dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+      - name: Build standalone CLI for real write fixture
+        run: |
+          dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
+            --self-contained false -o artifacts/fuse
       - name: Verify bounded consecutive native V8 sequential saves over localhost HTTPS
         shell: bash
+        env:
+          V8_KERNEL_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           mkdir QaV8NamedSequential
@@ -587,11 +645,12 @@ jobs:
           </Project>
           EOF
           mkdir -p artifacts/test-results
+          filter="$(python3 .github/scripts/verify-v8-kernel-shards.py filter "$V8_KERNEL_SHARD")"
           test_exit=0
           console=artifacts/test-results/v8-sequential-kernel.log
           CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll" \
             dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
-            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsWriterMobileForwardOnlyUploadReplacementAndRecovery|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.DefaultChangedCapRejectsSeventeenthBeforeOverlayStage|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OverlayTruncateReextendMustNotReviveEvictedSuffix|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenMovedDirectoriesAndEmptyRemovalsAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenAtomicFileReplacementAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeNamedInitialStreamAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeInitialStreamContinuationAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeInitialStreamDeltaAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenTwoLargeInitialStreamsAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenUnknownLengthInitialOverlayAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenUnknownLengthInitialOverlayContinuationAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenUnknownLengthInitialOverlayDeltaAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenInitialOverlaySameHandleAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenInitialOverlayCloseOnlyAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnersResolveLiveInitialAndContinuationScopesThroughG3|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalProgramServesIndependentlyRestoredV8Pair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StoppedV8LocalWriterAdmissionRequiresMatchingDurableClaimsAndDrain|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalLocalWriterProgramEditsThenGracefullyReopensVerifiedG4|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsWriterProgramEditsThenGracefullyReopensVerifiedG4|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenMultipleInitialOverlayFilesAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.UnknownInitialRandomHandleEvictsEncryptsTruncatesAndFreezesExactStream|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadNestedUnlinksAcrossGenerationsAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRepeatedFileMovesAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.AbandonedKnownLengthBeginRemainsChargedAndCannotSilentlyPublish|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenNestedHierarchyAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientBootstrapFourNamedFilesAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenTwoDifferentialFilesAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenExpandedChangedFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeOverlayFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeDifferentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeNamedSequentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientPinnedReadDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadRenamedThenUnlinkedDifferentialAfterIndependentRestart" \
+            --filter "$filter" \
             --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
             --results-directory "$PWD/artifacts/test-results" > "$console" 2>&1 || test_exit=$?
           # Keep complete test evidence on failure, but avoid sending tens of
@@ -619,7 +678,47 @@ jobs:
           PYDIAG
             exit "$test_exit"
           fi
-          report=artifacts/test-results/v8-sequential-kernel.trx
+          python3 .github/scripts/verify-v8-kernel-shards.py shard "$V8_KERNEL_SHARD" artifacts/test-results/v8-sequential-kernel.trx
+      - name: Preserve kernel shard evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: v8-sequential-kernel-results-${{ matrix.shard }}
+          path: |
+            artifacts/test-results/v8-sequential-kernel.trx
+            artifacts/test-results/v8-sequential-kernel.log
+          if-no-files-found: warn
+
+  linux-fuse:
+    name: Linux FUSE mount
+    runs-on: ubuntu-24.04
+    needs: [linux-fuse-smoke, linux-fuse-kernel]
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Require every native shard and desktop smoke
+        env:
+          SMOKE_RESULT: ${{ needs.linux-fuse-smoke.result }}
+          KERNEL_RESULT: ${{ needs.linux-fuse-kernel.result }}
+        run: |
+          test "$SMOKE_RESULT" = success
+          test "$KERNEL_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: v8-sequential-kernel-results-*
+          path: artifacts/kernel-shards
+      - name: Verify exact native test set and all original kernel assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify-v8-kernel-shards.py aggregate artifacts/kernel-shards
+          report="$RUNNER_TEMP/v8-sequential-kernel-combined.txt"
+          # Every original assertion searches for a V8_ marker on a single line.
+          # Preserve those complete raw TRX lines, not a subset of markers.
+          grep -hF 'V8_' artifacts/kernel-shards/v8-sequential-kernel-results-{1,2,3,4}/v8-sequential-kernel.trx > "$report"
           grep -oF 'V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G3' "$report"
           grep -oE 'V8_DELTA_ORDINARY_OWNER_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829' "$report"
           grep -oE 'V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829' "$report"
@@ -840,25 +939,6 @@ jobs:
           grep -oF 'V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT=2 OBJECTS=6' "$report"
           grep -oE 'V8_SEQ_STANDALONE_CLI_RESTORE_SHA [0-9A-F]{64} BYTES=5242899' "$report"
           grep -oE 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G4' "$report"
-      - name: Preserve sequential and random kernel test evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: v8-sequential-kernel-results
-          path: |
-            artifacts/test-results/v8-sequential-kernel.trx
-            artifacts/test-results/v8-sequential-kernel.log
-            artifacts/test-results/v8-desktop-mount.trx
-            artifacts/test-results/v8-desktop-writer.trx
-          if-no-files-found: warn
-      - name: Package the standalone command
-        run: |
-          artifacts/fuse/cistanas-fuse --help
-          tar -czf artifacts/cistanas-fuse-linux-x64.tar.gz -C artifacts/fuse .
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: cistanas-fuse-linux-x64
-          path: artifacts/cistanas-fuse-linux-x64.tar.gz
 
   browser-tests:
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
