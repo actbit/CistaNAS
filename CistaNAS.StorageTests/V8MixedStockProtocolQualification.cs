@@ -60,7 +60,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
-            if (V8StockPgNativeGuiQualification.NativeBoundaryRequested) return 9;
+            if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
 #endif
             return 8;
         }
@@ -336,6 +336,41 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
 #endif
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+        if (V8StockPgNativeGuiQualification.NativeRandomRequested)
+        {
+            Guid id = LinuxVolume ?? WindowsVolume ?? throw new InvalidDataException("Native random volume absent.");
+            string freshToken = await api.LoginAsync(_owner, _login, ct);
+            using var fresh = new CistaNasV8SigningIdentityClient(origin, freshToken, trust());
+            var freshIdentity = Assert.IsType<V8OwnSigningIdentity>(await fresh.GetOwnAsync(ct));
+            var freshSession = fresh.BindOwnerVolumes(freshIdentity, _deployment, pin);
+            var freshVolume = Assert.IsType<V8OwnOwnerVolume>(await fresh.ReadOwnOwnerVolumeAsync(freshSession, id, ct));
+            using var freshUnlock = V8OwnerPasswordBootstrap.Open(freshVolume.Scope, freshVolume.PasswordWrap, volumePassword);
+            byte[] group = freshUnlock.Borrow().ToArray();
+            try
+            {
+                var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
+                    freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
+                Assert.Equal(9, listing.Entries.Count);
+                foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
+                {
+                    byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3);
+                    var entry = Assert.Single(listing.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
+                    var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                    Assert.Equal(risk == 26 ? 2 : 3, scope.ContentGeneration);
+                    using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, group, ct, ct);
+                    Assert.Equal(oracle.LongLength, reader.Length);
+                    byte[] read = new byte[oracle.Length];
+                    for (int at = 0; at < read.Length;)
+                    {
+                        int count = await reader.ReadAsync(at, read.AsMemory(at), ct);
+                        Assert.InRange(count, 1, read.Length - at); at += count;
+                    }
+                    Assert.Equal(oracle, read);
+                    Console.WriteLine($"V8_RISK_RANDOM_HTTPS ID=R-{risk:D3} GENERATION={scope.ContentGeneration} BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))}");
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }
         if (V8StockPgNativeGuiQualification.NativeBoundaryRequested)
         {
             // Verify the same files with a separate ordinary HTTPS login,
@@ -1560,10 +1595,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.NativeBoundaryRequested ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.NativeBoundaryRequested ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
