@@ -8,6 +8,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // Only invoked from the explicit disposable native GUI risk profile.
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_HANDLES") == "1")
+        {
+            ExerciseNativeHandleRisks(mount, iteration);
+            return;
+        }
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_TRUNCATE") == "1")
         {
             ExerciseNativeTruncateRisks(mount, iteration);
@@ -122,4 +127,108 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+
+    private static void ExerciseNativeHandleRisks(string mount, int iteration)
+    {
+        const int page = 1048576;
+        foreach (int id in new[] { 28, 35, 36, 37 })
+        {
+            string path = Path.Combine(mount, $"risk-random-{id:D3}.bin");
+            if (id == 28)
+            {
+                byte[] append = Enumerable.Range(0, page + 1)
+                    .Select(i => unchecked((byte)(i * 17 + (i >> 10) * 7 + 19))).ToArray();
+                if (iteration == 0)
+                {
+                    using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    RandomAccess.FlushToDisk(write);
+                    Assert.Equal(0L, RandomAccess.GetLength(write));
+                    VerifyHandleRisk(path, id, 0, []);
+                    RandomAccess.Write(write, append, 0);
+                    RandomAccess.FlushToDisk(write);
+                    VerifyHandleRisk(path, id, 1, append);
+                    Console.WriteLine("V8_RISK_HANDLE_EMPTY_APPEND_SAME_HANDLE");
+                }
+                else if (iteration == 1)
+                {
+                    VerifyHandleRisk(path, id, 1, append);
+                    using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    RandomAccess.Write(write, new byte[] { 0x6b }, append.Length);
+                    RandomAccess.FlushToDisk(write);
+                }
+                else
+                {
+                    Array.Resize(ref append, append.Length + 1);
+                    append[^1] = 0x6b;
+                    VerifyHandleRisk(path, id, 2, append);
+                }
+                continue;
+            }
+
+            byte[] expected = new byte[2 * page + 1];
+            for (int i = 0; i < expected.Length; i++)
+                expected[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+            if (iteration == 0)
+            {
+                using (var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    RandomAccess.Write(write, expected, 0);
+                    RandomAccess.FlushToDisk(write);
+                }
+            }
+            else if (iteration == 1)
+            {
+                expected[12345] ^= 0xff;
+                using (var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    RandomAccess.Write(write, expected.AsSpan(12345, 1), 12345);
+                    RandomAccess.FlushToDisk(write);
+                    if (id == 35)
+                    {
+                        VerifyHandleRisk(path, id, 1, expected);
+                        expected[page + 77] ^= 0xff;
+                        RandomAccess.Write(write, expected.AsSpan(page + 77, 1), page + 77);
+                        RandomAccess.FlushToDisk(write);
+                        VerifyHandleRisk(path, id, 2, expected);
+                        Console.WriteLine("V8_RISK_HANDLE_TWO_FSYNC_SAME_HANDLE");
+                    }
+                }
+                if (id == 35) continue;
+            }
+            else
+            {
+                expected[12345] ^= 0xff;
+                expected[page + 77] ^= 0xff;
+                if (id != 35)
+                {
+                    using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    RandomAccess.Write(write, expected.AsSpan(page + 77, 1), page + 77);
+                    if (id == 37)
+                    {
+                        RandomAccess.FlushToDisk(write);
+                        VerifyHandleRisk(path, id, 2, expected);
+                        Console.WriteLine("V8_RISK_HANDLE_FLUSH_PEER_READ_BEFORE_CLOSE");
+                    }
+                    // R036 intentionally does not flush: only close releases the writer.
+                }
+                if (id == 36) Console.WriteLine("V8_RISK_HANDLE_CLOSE_ONLY_REOPEN");
+            }
+            VerifyHandleRisk(path, id, iteration, expected);
+        }
+    }
+
+    private static void VerifyHandleRisk(string path, int id, int iteration, byte[] expected)
+    {
+        using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Assert.Equal(expected.LongLength, RandomAccess.GetLength(read));
+        byte[] actual = new byte[expected.Length];
+        for (int at = 0; at < actual.Length;)
+        {
+            int got = RandomAccess.Read(read, actual.AsSpan(at), at);
+            Assert.InRange(got, 1, actual.Length - at);
+            at += got;
+        }
+        Assert.Equal(expected, actual);
+        Console.WriteLine($"V8_RISK_RANDOM_NATIVE ID=R-{id:D3} ITERATION={iteration} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+    }
 }
