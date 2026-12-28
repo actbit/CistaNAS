@@ -21,3 +21,11 @@ V8 を新規作成の既定とし、既存 V7 ボリュームを同じサーバ�
 `--v8-capture-stopped-mixed-postgresql-pair --pg-dump <公式バイナリの絶対パス> --pg-restore <公式バイナリの絶対パス> --output <未作成の絶対パス> --confirm-all-writers-stopped-and-drained --confirm-empty-independent-restore`
 
 通常の明示的な mixed PostgreSQL/S3 構成と独立確認済み pin を環境変数で指定し、別名・別 OID の空 PostgreSQL データベース接続を `CISTANAS_V8_RETAINED_PG_CONNECTION` で指定する。既存 writer と全リクエストを停止し、DB の独立性・空状態を確認する。公式 pg_dump と pg_restore は同一の staged archive を処理し、パスワードをコマンドラインに渡さない。復元先を自動作成・削除・上書きせず、外部で準備する。出力の新規 pair には検証済み dump と V7/V8 の暗号文をまとめる。既存 pair や source claim を変更せず、自動 close や復元稼働はしない。成功時の情報と独立 pin を照合して、既存の明示的 close 操作を行う。
+
+
+取得と停止資格の終了を一回にする場合は、事前の inspect で確認した正確な active writer ID と revision を
+`--close-expected-writer-id <uuid> --close-expected-revision <uuid>` の両方で明示する。
+新規の独立ペアが完成した後に限り、停止時の三面 claim を既存の比較交換で閉じる。
+以前の所有者集合は現行の独立検証済み署名付きカットの中から、active claim の既知の digest と完全一致する
+唯一の集合を選び、設定済み独立 pin の全てを含むことと、新規署名付き拡張の既存検証を必須にする。
+不一致・復元不全・不確実な close の場合は失敗扱いで、保有済みペアを保持する。ID なしは従来どおり取得のみ。

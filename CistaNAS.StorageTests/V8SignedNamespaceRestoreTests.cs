@@ -998,6 +998,82 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
                         Assert.Equal(protocol.BrowserVolume.HasValue ? 4 : 3, actualCuts.Length);
+                        async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
+                        {
+                            string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
+                            var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
+                                RedirectStandardOutput = true, RedirectStandardError = true,
+                                WorkingDirectory = Path.GetDirectoryName(pgProgram)! };
+                            string exe = OperatingSystem.IsWindows() ? ".exe" : "";
+                            foreach (string arg in new[] { pgProgram, V8MixedStoppedPairCaptureCommand.Name,
+                                "--pg-dump", Path.Combine(nativeBin!, "pg_dump" + exe),
+                                "--pg-restore", Path.Combine(nativeBin!, "pg_restore" + exe),
+                                "--output", operatorPair, "--confirm-all-writers-stopped-and-drained" })
+                                spec.ArgumentList.Add(arg);
+                            if (confirmRestore) spec.ArgumentList.Add("--confirm-empty-independent-restore");
+                            if (closeWriter.HasValue && closeRevision.HasValue)
+                            {
+                                spec.ArgumentList.Add("--close-expected-writer-id");
+                                spec.ArgumentList.Add(closeWriter.Value.ToString("D"));
+                                spec.ArgumentList.Add("--close-expected-revision");
+                                spec.ArgumentList.Add(closeRevision.Value.ToString("D"));
+                            }
+                            var env = spec.Environment;
+                            env["CistaNas__Database__Provider"] = "postgresql";
+                            env["CistaNas__Database__ConnectionString"] = candidate.Database.GetConnectionString()!;
+                            env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = (useSourceAsRestore ? candidate : operatorDb).Database.GetConnectionString()!;
+                            env["CistaNas__Storage__Provider"] = "s3";
+                            env["CistaNas__Storage__BucketOrContainer"] = oldBucket;
+                            env["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
+                            env["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+                            env["CistaNas__Storage__EndpointOverride"] = endpoint.AbsoluteUri;
+                            env["CistaNas__Storage__EnableImmutableCreate"] = "true";
+                            env["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+                            env["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+                            env.Remove("AWS_SESSION_TOKEN");
+                            env["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
+                            const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
+                            env[mode + "RequireSignedVolumeCreationProofs"] = "true";
+                            env[mode + "CompatibleS3OptIn"] = "true";
+                            env[mode + "VerificationMaxCiphertextBytes"] = "67108864";
+                            env[mode + "VerificationTimeoutSeconds"] = "120";
+                            env[mode + "MixedLegacy__Enabled"] = "true";
+                            env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
+                            env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
+                            env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";
+                            env[mode + "MixedLegacy__VerificationTimeoutSeconds"] = "120";
+                            for (int i = 0; i < cuts.Length; i++)
+                            {
+                                var c = cuts[i]; string prefix = mode + "Volumes__" + i + "__";
+                                env[prefix + "VolumeId"] = c.Expected.VolumeId.ToString("D");
+                                env[prefix + "Epoch"] = "1";
+                                env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
+                                env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
+                            }
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                            using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
+                            try
+                            {
+                                var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+                                var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+                                await Task.WhenAll(process.WaitForExitAsync(timeout.Token), stdout, stderr);
+                                if (process.ExitCode == 0)
+                                {
+                                    using var result = JsonDocument.Parse(await stdout);
+                                    Assert.True(result.RootElement.GetProperty("verified").GetBoolean());
+                                    Assert.Equal(closeWriter.HasValue, result.RootElement.GetProperty("activeWriterClosed").GetBoolean());
+                                }
+                                else
+                                {
+                                    // Operator emits only static phase and exception type, not connection details.
+                                    string reason = (await stderr).Trim();
+                                    if (reason.Length <= 160 && reason.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is ':' or '-'))
+                                        Console.WriteLine("V8_MIXED_OPERATOR_REFUSED " + reason);
+                                }
+                                return process.ExitCode;
+                            }
+                            finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+                        }
                         if (nativeConnection is not null)
                         {
                             // Native isolated PG tools are actual official binaries;
@@ -1005,76 +1081,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_operator_empty"));
                             await using var operatorDb = Open("mixed_operator_empty");
                             string operatorPair = Path.Combine(root.FullName, "mixed-operator-captured");
-                            async Task<int> RunCapture(bool confirmRestore, bool useSourceAsRestore)
-                            {
-                                string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
-                                var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
-                                    RedirectStandardOutput = true, RedirectStandardError = true,
-                                    WorkingDirectory = Path.GetDirectoryName(pgProgram)! };
-                                string exe = OperatingSystem.IsWindows() ? ".exe" : "";
-                                foreach (string arg in new[] { pgProgram, V8MixedStoppedPairCaptureCommand.Name,
-                                    "--pg-dump", Path.Combine(nativeBin!, "pg_dump" + exe),
-                                    "--pg-restore", Path.Combine(nativeBin!, "pg_restore" + exe),
-                                    "--output", operatorPair, "--confirm-all-writers-stopped-and-drained" })
-                                    spec.ArgumentList.Add(arg);
-                                if (confirmRestore) spec.ArgumentList.Add("--confirm-empty-independent-restore");
-                                var env = spec.Environment;
-                                env["CistaNas__Database__Provider"] = "postgresql";
-                                env["CistaNas__Database__ConnectionString"] = candidate.Database.GetConnectionString()!;
-                                env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = (useSourceAsRestore ? candidate : operatorDb).Database.GetConnectionString()!;
-                                env["CistaNas__Storage__Provider"] = "s3";
-                                env["CistaNas__Storage__BucketOrContainer"] = oldBucket;
-                                env["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
-                                env["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
-                                env["CistaNas__Storage__EndpointOverride"] = endpoint.AbsoluteUri;
-                                env["CistaNas__Storage__EnableImmutableCreate"] = "true";
-                                env["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
-                                env["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
-                                env.Remove("AWS_SESSION_TOKEN");
-                                env["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
-                                const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
-                                env[mode + "RequireSignedVolumeCreationProofs"] = "true";
-                                env[mode + "VerificationMaxCiphertextBytes"] = "67108864";
-                                env[mode + "VerificationTimeoutSeconds"] = "120";
-                                env[mode + "MixedLegacy__Enabled"] = "true";
-                                env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
-                                env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
-                                env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";
-                                env[mode + "MixedLegacy__VerificationTimeoutSeconds"] = "120";
-                                for (int i = 0; i < cuts.Length; i++)
-                                {
-                                    var c = cuts[i]; string prefix = mode + "Volumes__" + i + "__";
-                                    env[prefix + "VolumeId"] = c.Expected.VolumeId.ToString("D");
-                                    env[prefix + "Epoch"] = "1";
-                                    env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
-                                    env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
-                                }
-                                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                                using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
-                                try
-                                {
-                                    var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-                                    var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
-                                    await Task.WhenAll(process.WaitForExitAsync(timeout.Token), stdout, stderr);
-                                    if (process.ExitCode == 0)
-                                    {
-                                        using var result = JsonDocument.Parse(await stdout);
-                                        Assert.True(result.RootElement.GetProperty("verified").GetBoolean());
-                                    }
-                                    else
-                                    {
-                                        // Operator emits only static phase and exception type, not connection details.
-                                        string reason = (await stderr).Trim();
-                                        if (reason.Length <= 160 && reason.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is ':' or '-'))
-                                            Console.WriteLine("V8_MIXED_OPERATOR_REFUSED " + reason);
-                                    }
-                                    return process.ExitCode;
-                                }
-                                finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
-                            }
-                            Assert.Equal(3, await RunCapture(false, false)); Assert.False(Directory.Exists(operatorPair));
-                            Assert.Equal(3, await RunCapture(true, true)); Assert.False(Directory.Exists(operatorPair));
-                            Assert.Equal(0, await RunCapture(true, false));
+                            Assert.Equal(3, await RunCapture(operatorPair, operatorDb, false, false)); Assert.False(Directory.Exists(operatorPair));
+                            Assert.Equal(3, await RunCapture(operatorPair, operatorDb, true, true)); Assert.False(Directory.Exists(operatorPair));
+                            Assert.Equal(0, await RunCapture(operatorPair, operatorDb, true, false));
                             Assert.True(File.Exists(Path.Combine(operatorPair, V8QuiescedPostgreSqlPair.DumpFile)));
                             var operatorLegacy = new LocalStorageProvider(Path.Combine(operatorPair, "legacy-objects"));
                             var operatorV8 = new LocalStorageProvider(Path.Combine(operatorPair, V8QuiescedLocalPair.ObjectsDirectory));
@@ -1086,7 +1095,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(operatorDb, operatorV8,
                                 Assert.Single(actualCuts, c => c.Expected.VolumeId == protocol.NewVolume).Expected, pin);
                             Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
-                            Assert.Equal(2, await RunCapture(true, false)); // no replacement of existing pair/restore DB
+                            Assert.Equal(2, await RunCapture(operatorPair, operatorDb, true, false)); // no replacement of existing pair/restore DB
                             Console.WriteLine("V8_MIXED_OPERATOR_CAPTURE EXPLICIT_STOP INDEPENDENT_EMPTY_REQUIRED ACTUAL_PG_DUMP_RESTORE BOTH_COPIES SOURCE_ACTIVE_UNCHANGED NO_REPLACE");
                         }
 
@@ -1164,10 +1173,34 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             finally { CryptographicOperations.ZeroMemory(groupKey); }
                         }
 #endif
-                        Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
-                            actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
-                            explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
-                            mixed: mixed with { Retained = actualLegacy }));
+                        if (nativeConnection is not null)
+                        {
+                            await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_operator_close_empty"));
+                            await using var closeDb = Open("mixed_operator_close_empty");
+                            string closePair = Path.Combine(root.FullName, "mixed-operator-closed");
+                            Guid activeWriter = actualActive.State.WriterId!.Value, activeRevision = actualActive.State.Revision;
+                            Assert.Equal(3, await RunCapture(closePair, closeDb, true, false, activeWriter, Guid.NewGuid()));
+                            Assert.False(Directory.Exists(closePair));
+                            Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
+                            Assert.Equal(0, await RunCapture(closePair, closeDb, true, false, activeWriter, activeRevision));
+                            var operatorClosed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(operatorClosed.Matches); Assert.Null(operatorClosed.State.WriterId);
+                            Assert.Equal(V8PostgreSqlWriterAdmission.OwnerSetDigest(actualCuts), operatorClosed.State.VerifiedOwnerSetSha256);
+                            var retainedActive = await closeDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync();
+                            Assert.Equal(activeWriter, retainedActive.WriterId); Assert.Equal(activeRevision, retainedActive.Revision);
+                            await protocol.VerifyRetainedLegacyAsync(new LocalStorageProvider(Path.Combine(closePair, "legacy-objects")), closeDb);
+                            var closeObjects = new LocalStorageProvider(Path.Combine(closePair, V8QuiescedLocalPair.ObjectsDirectory));
+                            await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(closeDb, closeObjects,
+                                Assert.Single(actualCuts, c => c.Expected.VolumeId == protocol.NewVolume).Expected, pin);
+                            Console.WriteLine("V8_MIXED_OPERATOR_CAPTURE_CLOSE WRONG_ID_REFUSED EXACT_ACTIVE_FRESH_PAIR_CLOSED RETAINED_ACTIVE_UNCHANGED DERIVED_PRIOR_OWNER_SET");
+                        }
+                        else
+                        {
+                            Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
+                                actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                                mixed: mixed with { Retained = actualLegacy }));
+                        }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
                     }
                     try
