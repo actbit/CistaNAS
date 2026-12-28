@@ -1343,6 +1343,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("BLOB");
 
+                    b.Property<byte[]>("NamedInitialAbandonedLogicalCutSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
                     b.Property<string>("OwnerId")
                         .IsRequired()
                         .HasMaxLength(256)
@@ -1367,7 +1371,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Length", "\"ExpectedPlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 68721311760");
 
-                            t.HasCheckConstraint("CK_V8SequentialAdmissions_NamedInitialAbandonment", "\"NamedInitialAbandonedInventorySha256\" IS NULL OR (length(\"NamedInitialAbandonedInventorySha256\") = 32 AND \"InitialAuthenticatedName\" IS NOT NULL AND \"InitialCommittedCompact\" IS NULL AND \"InitialOverlayDraftId\" IS NULL AND \"ExpectedGeneration\" = 0 AND \"ReadyCommitSha256\" IS NULL AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL)");
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_NamedInitialAbandonment", "(\"NamedInitialAbandonedInventorySha256\" IS NULL AND \"NamedInitialAbandonedLogicalCutSha256\" IS NULL) OR (\"NamedInitialAbandonedInventorySha256\" IS NOT NULL AND \"NamedInitialAbandonedLogicalCutSha256\" IS NOT NULL AND length(\"NamedInitialAbandonedLogicalCutSha256\") = 32 AND length(\"NamedInitialAbandonedInventorySha256\") = 32 AND \"InitialAuthenticatedName\" IS NOT NULL AND \"InitialCommittedCompact\" IS NULL AND \"InitialOverlayDraftId\" IS NULL AND \"ExpectedGeneration\" = 0 AND \"ReadyCommitSha256\" IS NULL AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL)");
 
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");
 

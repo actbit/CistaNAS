@@ -29,11 +29,20 @@ internal static class V8PostgreSqlLogicalCut
     internal static Task<string> ComputeLegacyAsync(AppDbContext db, CancellationToken ct = default)
         => ComputeMappedAsync(db, legacy: true, ct);
 
-    private static async Task<string> ComputeMappedAsync(AppDbContext db, bool legacy, CancellationToken ct)
+    // Only stopped named-initial recovery uses the exact single-row exclusion.
+    // The ordinary full digest and its domain remain byte-for-byte unchanged.
+    internal static Task<string> ComputeNamedInitialRecoveryAsync(AppDbContext db,
+        CistaNAS.Shared.Crypto.V8.V8SequentialReservation? excluded, CancellationToken ct = default)
+        => ComputeMappedAsync(db, legacy: false, ct, excluded);
+
+    private static async Task<string> ComputeMappedAsync(AppDbContext db, bool legacy, CancellationToken ct,
+        CistaNAS.Shared.Crypto.V8.V8SequentialReservation? excluded = null)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null
             || db.Database.GetDbConnection() is not NpgsqlConnection connection || connection.State != ConnectionState.Closed)
             throw new InvalidOperationException("A fresh PostgreSQL context is required for the stopped V8 digest.");
+        if (legacy && excluded is not null)
+            throw new InvalidOperationException("A V8 recovery exclusion cannot apply to legacy tables.");
         bool Included(string name) => legacy ? !name.StartsWith("V8", StringComparison.Ordinal)
             : name.StartsWith("V8", StringComparison.Ordinal) && name != ClaimTable;
         var tables = db.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n && Included(n))
@@ -83,6 +92,14 @@ internal static class V8PostgreSqlLogicalCut
             try
             {
                 Field(0, legacy ? "CistaNAS/mixed/legacy-postgresql-logical-cut/v1" : "CistaNAS/v8/postgresql-logical-cut/v1");
+                const string exact = "\"DeploymentId\" = @deployment AND \"VolumeId\" = @volume AND \"FileId\" = @file AND \"SaveId\" = @save";
+                if (excluded is not null)
+                {
+                    await using var count = new NpgsqlCommand("SELECT count(*) FROM public.\"V8SequentialAdmissions\" WHERE " + exact, connection, tx);
+                    BindCandidate(count);
+                    if (await count.ExecuteScalarAsync(ct) is not long n || n != 1)
+                        throw new InvalidDataException("The exact inspected logical candidate is missing.");
+                }
                 foreach (var table in tables)
                 {
                     Field(1, table.Name);
@@ -91,7 +108,10 @@ internal static class V8PostgreSqlLogicalCut
                     // never needs to be materialized in managed memory. Fixed network-order
                     // encodings and explicit UTF-8/C ordering are locale independent.
                     string select = string.Join(',', table.Columns.Select(c => $"coalesce(pg_catalog.octet_length({c.Binary}), -1), {c.Binary}"));
-                    await using var command = new NpgsqlCommand($"SELECT {select} FROM public.{Quote(table.Name)} ORDER BY {string.Join(',', table.Order)}", connection, tx);
+                    bool excludeCandidate = excluded is not null && table.Name == "V8SequentialAdmissions";
+                    string filter = excludeCandidate ? " WHERE NOT (" + exact + ")" : "";
+                    await using var command = new NpgsqlCommand($"SELECT {select} FROM public.{Quote(table.Name)}{filter} ORDER BY {string.Join(',', table.Order)}", connection, tx);
+                    if (excludeCandidate) BindCandidate(command);
                     await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
                     while (await reader.ReadAsync(ct))
                     {
@@ -154,6 +174,15 @@ internal static class V8PostgreSqlLogicalCut
                     }
                 }
                 return Convert.ToHexString(hash.GetHashAndReset());
+
+                void BindCandidate(NpgsqlCommand command)
+                {
+                    var f = excluded!.Target.File;
+                    command.Parameters.AddWithValue("deployment", f.DeploymentId);
+                    command.Parameters.AddWithValue("volume", f.VolumeId);
+                    command.Parameters.AddWithValue("file", f.FileId);
+                    command.Parameters.AddWithValue("save", excluded.SaveId);
+                }
             }
             finally { CryptographicOperations.ZeroMemory(buffer); }
 

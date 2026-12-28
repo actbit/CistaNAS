@@ -707,6 +707,30 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(10, inspected.UnstagedOrdinals);
                         Assert.Equal(anchor.ReservedCiphertextBytes, inspected.StillReservedCiphertextBytes);
                         Assert.Equal(priorReport.ReferencedCiphertextSetSha256, inspected.VerifiedReferenceSetSha256);
+                        string priorLogical = await V8StoppedNamedInitialLogicalCut.ComputeAsync(prior, null, login.Token);
+                        Assert.Equal(priorLogical, inspected.VerifiedLogicalCutSha256);
+                        Assert.Equal(priorLogical, await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, streamRequest, login.Token));
+
+                        // A different encrypted bootstrap wrap in an otherwise
+                        // identical same-cut prior can leave the reference report
+                        // unchanged. Exact logical DB comparison must still refuse.
+                        await RestoreCopyAsync("initial_prior_bad", "initial_inspection_prior");
+                        await using (var alteredPrior = Open(phase: "initial_prior_bad"))
+                        {
+                            var originalWrap = Assert.IsType<V8OwnerPasswordWrap>(JsonSerializer.Deserialize<V8OwnerPasswordWrap>(
+                                (await alteredPrior.V8VolumeAuthorities.AsNoTracking().SingleAsync()).OwnerPasswordWrappedGroupKey!));
+                            byte[] changedWrap = originalWrap.WrappedMasterKey.Ciphertext.ToArray();
+                            changedWrap[0] ^= 1;
+                            byte[] changedEnvelope = JsonSerializer.SerializeToUtf8Bytes(originalWrap with
+                            { WrappedMasterKey = originalWrap.WrappedMasterKey with { Ciphertext = changedWrap } });
+                            Assert.Equal(1, await alteredPrior.V8VolumeAuthorities.ExecuteUpdateAsync(
+                                u => u.SetProperty(v => v.OwnerPasswordWrappedGroupKey, changedEnvelope), login.Token));
+                            Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                                alteredPrior, inspectionObjects, inspectionCut, pin, login.Token));
+                            Assert.NotEqual(priorLogical, await V8StoppedNamedInitialLogicalCut.ComputeAsync(alteredPrior, null, login.Token));
+                            Assert.Null(await V8OfflineNamedInitialRecoveryInspection.InspectAsync(
+                                db, storage, alteredPrior, inspectionObjects, inspectionCut, pin, streamRequest, true, login.Token));
+                        }
 
                         // A separate disposable provider with exact committed bytes,
                         // plus an unexpected body at one candidate key, must refuse.
@@ -737,6 +761,7 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(inspectionCut.CatalogRevision, inspectionTerminalRow.AbsenceObservedCatalogRevision);
                         Assert.Equal(Convert.FromHexString(priorReport.ReferencedCiphertextSetSha256!), inspectionTerminalRow.AbsenceObservedReferenceSetSha256);
                         Assert.Equal(32, inspectionTerminalRow.NamedInitialAbandonedInventorySha256!.Length);
+                        Assert.Equal(Convert.FromHexString(priorLogical), inspectionTerminalRow.NamedInitialAbandonedLogicalCutSha256);
                         Assert.Equal(anchor.ReservedCiphertextBytes, inspectionTerminalRow.ReservedCiphertextBytes);
                         Assert.Null(inspectionTerminalRow.ReadyCommitSha256);
                         Assert.Null(inspectionTerminalRow.AdmissionOnlyCreditCatalogRevision);
@@ -756,6 +781,9 @@ public sealed class V8SequentialCommittedStoreTests
                             inspectionTerminalPair, storage, inspectionTerminalObjects, inspectionCut, pin, login.Token));
                         Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                             inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(await V8StoppedNamedInitialLogicalCut.ComputeAsync(inspectionTerminalDb, null, login.Token),
+                            await V8StoppedNamedInitialLogicalCut.ComputeAsync(inspectionTerminalPair, null, login.Token));
+                        Console.WriteLine($"V8_NAMED_INITIAL_LOGICAL_CUT_{(seaweed ? "PG_SEAWEED" : "SQLITE")} MATCH_EXCEPT_EXACT_CANDIDATE CHANGED_WRAP_REFUSED FULL_POST_MARKER_DB_EQUAL");
                         // The marker is not dropped on downgrade.
                         string inspectionPreviousMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
                         await Assert.ThrowsAnyAsync<DbException>(() => inspectionTerminalPair.Database.GetService<IMigrator>().MigrateAsync(inspectionPreviousMigration, login.Token));
@@ -771,6 +799,12 @@ public sealed class V8SequentialCommittedStoreTests
                             inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
                         Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
                             u => u.SetProperty(r => r.NamedInitialAbandonedInventorySha256, inspectionTerminalRow.NamedInitialAbandonedInventorySha256), login.Token));
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedLogicalCutSha256, new byte[32]), login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            inspectionTerminalPair, inspectionTerminalObjects, inspectionCut, pin, login.Token));
+                        Assert.Equal(1, await inspectionTerminalPair.Set<V8SequentialAdmissionRecord>().ExecuteUpdateAsync(
+                            u => u.SetProperty(r => r.NamedInitialAbandonedLogicalCutSha256, inspectionTerminalRow.NamedInitialAbandonedLogicalCutSha256), login.Token));
                         using (var rogue = new MemoryStream(new byte[] { 1 }, writable: false))
                             Assert.True(await inspectionTerminalObjects.TryCreateImmutableAsync(V8SequentialStagingService.ObjectKey(streamRequest, 0), rogue, login.Token));
                         await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(

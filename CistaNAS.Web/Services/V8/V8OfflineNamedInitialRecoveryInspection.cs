@@ -15,7 +15,8 @@ internal static class V8OfflineNamedInitialRecoveryInspection
 {
     internal const int MaxInspectedOrdinals = 128;
     internal sealed record Proposal(V8SequentialReservation Request, string ReferenceSetSha256);
-    internal sealed record Result(int UnstagedOrdinals, long StillReservedCiphertextBytes, string VerifiedReferenceSetSha256);
+    internal sealed record Result(int UnstagedOrdinals, long StillReservedCiphertextBytes, string VerifiedReferenceSetSha256,
+        string VerifiedLogicalCutSha256);
     internal enum Certification { Recorded, AlreadyRecorded, Refused }
 
 
@@ -42,9 +43,11 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         var prior = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
             independentlyRestoredPrior, priorObjects, expected, pin, ct, budget);
         if (prior.ReferencedCiphertextSetSha256 is not { Length: 64 } digest) return null;
+        string priorLogical = await V8StoppedNamedInitialLogicalCut.ComputeAsync(independentlyRestoredPrior, null, ct);
 
         var row = await FindAsync(live, request, ct);
-        if (row is null || !await MatchesUnstagedAsync(live, row, expected, pin, request, ct))
+        if (row is null || !await MatchesUnstagedAsync(live, row, expected, pin, request, ct)
+            || await V8StoppedNamedInitialLogicalCut.ComputeAsync(live, request, ct) != priorLogical)
             return null;
         int count = Ordinals(request);
         if (!await AllAbsentAsync(liveObjects, request, count, ct)
@@ -64,9 +67,11 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         if (after is null || !await MatchesUnstagedAsync(live, after, expected, pin, request, ct)
             || !await NoCandidateStateAsync(independentlyRestoredPrior, request, includeAdmission: true, ct)
             || !await AllAbsentAsync(liveObjects, request, count, ct)
-            || !await AllAbsentAsync(priorObjects, request, count, ct))
+            || !await AllAbsentAsync(priorObjects, request, count, ct)
+            || await V8StoppedNamedInitialLogicalCut.ComputeAsync(independentlyRestoredPrior, null, ct) != priorLogical
+            || await V8StoppedNamedInitialLogicalCut.ComputeAsync(live, request, ct) != priorLogical)
             return null;
-        return new(count, after.ReservedCiphertextBytes, digest);
+        return new(count, after.ReservedCiphertextBytes, digest, priorLogical);
     }
 
     /// <summary>Offline terminal marker for one exact never-staged directly
@@ -101,6 +106,10 @@ internal static class V8OfflineNamedInitialRecoveryInspection
                 || !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(priorDigest), existing.AbsenceObservedReferenceSetSha256!)
                 || !await VerifyAbsentAsync(priorObjects, request, ct))
                 return Certification.Refused;
+            string priorLogical = await V8StoppedNamedInitialLogicalCut.ComputeAsync(independentlyRestoredPrior, null, ct);
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(priorLogical), existing.NamedInitialAbandonedLogicalCutSha256!)
+                || await V8StoppedNamedInitialLogicalCut.ComputeAsync(live, request, ct) != priorLogical)
+                return Certification.Refused;
             return Certification.AlreadyRecorded;
         }
         var evidence = await InspectAsync(live, liveObjects, independentlyRestoredPrior, priorObjects, expected,
@@ -133,15 +142,17 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         if (!await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(live, f, pin.UserId, otherRows, ct))
             return Certification.Refused;
         byte[] reference = Convert.FromHexString(evidence.VerifiedReferenceSetSha256);
-        byte[] inventory = InventoryDigest(row, expected.CatalogRevision, reference);
+        byte[] logical = Convert.FromHexString(evidence.VerifiedLogicalCutSha256);
+        byte[] inventory = InventoryDigest(row, expected.CatalogRevision, reference, logical);
         if (await rows.Where(r => r.ReadyCommitSha256 == null && r.AbandonedCatalogRevision == null
                 && r.AbandonedPriorRevision == null && r.NamedInitialAbandonedInventorySha256 == null
-                && r.AbsenceObservedCatalogRevision == null && r.AdmissionOnlyCreditCatalogRevision == null)
+                && r.NamedInitialAbandonedLogicalCutSha256 == null && r.AbsenceObservedCatalogRevision == null && r.AdmissionOnlyCreditCatalogRevision == null)
             .ExecuteUpdateAsync(u => u.SetProperty(r => r.AbandonedCatalogRevision, expected.CatalogRevision)
                 .SetProperty(r => r.AbandonedPriorRevision, expected.CatalogRevision)
                 .SetProperty(r => r.AbsenceObservedCatalogRevision, expected.CatalogRevision)
                 .SetProperty(r => r.AbsenceObservedReferenceSetSha256, reference)
-                .SetProperty(r => r.NamedInitialAbandonedInventorySha256, inventory), ct) != 1)
+                .SetProperty(r => r.NamedInitialAbandonedInventorySha256, inventory)
+                .SetProperty(r => r.NamedInitialAbandonedLogicalCutSha256, logical), ct) != 1)
             return Certification.Refused;
         await tx.CommitAsync(ct);
         return Certification.Recorded;
@@ -158,6 +169,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
             || row.AbandonedPriorRevision != cut || row.AbsenceObservedCatalogRevision != cut
             || row.AbsenceObservedReferenceSetSha256 is not { Length: 32 } reference
             || row.NamedInitialAbandonedInventorySha256 is not { Length: 32 } inventory
+            || row.NamedInitialAbandonedLogicalCutSha256 is not { Length: 32 } logical
             || row.AdmissionOnlyCreditCatalogRevision is not null || row.AdmissionOnlyCreditPriorSetSha256 is not null
             || V8SequentialInitialNameBinding.Decode(row.InitialAuthenticatedName) is not { } name)
             return null;
@@ -166,7 +178,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
             V8SequentialSavePreparation.PlainChunkLimit, name);
         if (!ValidRequest(request, expected)
             || row.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(request.Length, request.PlainChunkBytes)
-            || !CryptographicOperations.FixedTimeEquals(InventoryDigest(row, cut, reference), inventory))
+            || !CryptographicOperations.FixedTimeEquals(InventoryDigest(row, cut, reference, logical), inventory))
             return null;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, f.DeploymentId, pin.UserId, ct);
         // The abandoned name was never published. Verify its original signature,
@@ -182,7 +194,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         return request;
     }
 
-    private static byte[] InventoryDigest(V8SequentialAdmissionRecord row, long cut, byte[] reference)
+    private static byte[] InventoryDigest(V8SequentialAdmissionRecord row, long cut, byte[] reference, byte[] logical)
     {
         using var bytes = new MemoryStream();
         using var writer = new BinaryWriter(bytes, Encoding.UTF8, leaveOpen: true);
@@ -194,6 +206,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         writer.Write(cut);
         writer.Write(row.InitialAuthenticatedName!.Length); writer.Write(row.InitialAuthenticatedName);
         writer.Write(reference);
+        writer.Write(logical);
         writer.Flush();
         return SHA256.HashData(bytes.ToArray());
     }
@@ -236,7 +249,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
             || row.ReadyCommitSha256 is not null || row.AbandonedCatalogRevision is not null || row.AbandonedPriorRevision is not null
             || row.AbsenceObservedCatalogRevision is not null || row.AbsenceObservedReferenceSetSha256 is not null
             || row.AdmissionOnlyCreditCatalogRevision is not null || row.AdmissionOnlyCreditPriorSetSha256 is not null
-            || row.NamedInitialAbandonedInventorySha256 is not null
+            || row.NamedInitialAbandonedInventorySha256 is not null || row.NamedInitialAbandonedLogicalCutSha256 is not null
             || !V8SequentialInitialNameBinding.Matches(row, request))
             return false;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, pin.UserId, ct);

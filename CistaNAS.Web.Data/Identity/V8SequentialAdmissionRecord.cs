@@ -36,6 +36,7 @@ public sealed class V8SequentialAdmissionRecord
     // Exact stopped same-cut proof for one never-staged directly named G1.
     // The initial reservation remains charged; this is not the legacy credit marker.
     public byte[]? NamedInitialAbandonedInventorySha256 { get; set; }
+    public byte[]? NamedInitialAbandonedLogicalCutSha256 { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
@@ -59,7 +60,7 @@ public sealed class V8SequentialAdmissionRecord
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_AdmissionOnlyCredit",
                     "(\"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL) OR (\"AdmissionOnlyCreditCatalogRevision\" IS NOT NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NOT NULL AND length(\"AdmissionOnlyCreditPriorSetSha256\") = 32 AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" = \"AbsenceObservedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_NamedInitialAbandonment",
-                    "\"NamedInitialAbandonedInventorySha256\" IS NULL OR (length(\"NamedInitialAbandonedInventorySha256\") = 32 AND \"InitialAuthenticatedName\" IS NOT NULL AND \"InitialCommittedCompact\" IS NULL AND \"InitialOverlayDraftId\" IS NULL AND \"ExpectedGeneration\" = 0 AND \"ReadyCommitSha256\" IS NULL AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL)");
+                    "(\"NamedInitialAbandonedInventorySha256\" IS NULL AND \"NamedInitialAbandonedLogicalCutSha256\" IS NULL) OR (\"NamedInitialAbandonedInventorySha256\" IS NOT NULL AND \"NamedInitialAbandonedLogicalCutSha256\" IS NOT NULL AND length(\"NamedInitialAbandonedLogicalCutSha256\") = 32 AND length(\"NamedInitialAbandonedInventorySha256\") = 32 AND \"InitialAuthenticatedName\" IS NOT NULL AND \"InitialCommittedCompact\" IS NULL AND \"InitialOverlayDraftId\" IS NULL AND \"ExpectedGeneration\" = 0 AND \"ReadyCommitSha256\" IS NULL AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" = \"AbandonedCatalogRevision\" AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL)");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Length",
                     "\"ExpectedPlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 68721311760");
             });
@@ -73,6 +74,7 @@ public sealed class V8SequentialAdmissionRecord
             row.Property(r => r.AbsenceObservedReferenceSetSha256).HasMaxLength(32);
             row.Property(r => r.AdmissionOnlyCreditPriorSetSha256).HasMaxLength(32);
             row.Property(r => r.NamedInitialAbandonedInventorySha256).HasMaxLength(32);
+            row.Property(r => r.NamedInitialAbandonedLogicalCutSha256).HasMaxLength(32);
         });
         builder.Entity<V8SequentialOrdinalRecord>(row =>
         {
