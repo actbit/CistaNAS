@@ -10,7 +10,9 @@ public sealed class ApiSession : IDisposable
 {
     private readonly AuthHeaderHandler _authHandler;
     private readonly HttpClient _http;
-#if CISTANAS_ANDROID_SMOKE
+#if CISTANAS_ANDROID_SMOKE || CISTANAS_MANAGED_MOBILE_TEST_FIXTURES
+    // The separate fixture-only builds may provide an origin-pinned handler.
+    // This member is absent from every ordinary/release mobile binary.
     internal Func<HttpMessageHandler>? SmokeV8HandlerFactory { get; set; }
 #endif
     // The destination and its credential must be observed as one state. Separate
@@ -80,8 +82,15 @@ public sealed class ApiSession : IDisposable
         var state = Volatile.Read(ref _authorization);
         if (state.Server is not { Scheme: "https" } origin || string.IsNullOrWhiteSpace(state.Token))
             return null;
+#if CISTANAS_ANDROID_SMOKE || CISTANAS_MANAGED_MOBILE_TEST_FIXTURES
+        // Android smoke uses the explicitly compiled emulator bridge; managed
+        // test fixtures can only target a loopback origin.
 #if CISTANAS_ANDROID_SMOKE
-        var session = SmokeV8HandlerFactory is { } factory
+        bool fixtureOrigin = true;
+#else
+        bool fixtureOrigin = origin.IsLoopback;
+#endif
+        var session = fixtureOrigin && SmokeV8HandlerFactory is { } factory
             ? new V8EnrollmentSession(this, origin, state.Version, new CistaNasV8SigningIdentityClient(origin, state.Token, factory()))
             : new V8EnrollmentSession(this, origin, state.Token, state.Version);
 #else
