@@ -14,8 +14,10 @@ internal static class V8StockPgNativeGuiQualification
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
     internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
     internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
-    internal static bool NativeBoundaryRequested => MixedLinuxRequested
-        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES") == "1";
+    internal static bool NativeBoundaryRequested => (MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES") == "1")
+        || (MixedWindowsRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES") == "1");
     internal static readonly int[] NativeBoundaryLengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
     internal static string NativeBoundaryName(int i) => $"risk-native-{i + 1:D3}.bin";
     internal static byte[] NativeBoundaryOracle(int i) => Enumerable.Range(0, NativeBoundaryLengths[i])
@@ -117,7 +119,7 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_GIB");
         if (dense && TwoGibBoundaryRequested) Set("TWO_GIB_BOUNDARY", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
-        if (mixedLinux && !dense && NativeBoundaryRequested) Set("RISK_BOUNDARIES", "1");
+        if (mixed && !dense && NativeBoundaryRequested) Set("RISK_BOUNDARIES", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
@@ -164,7 +166,7 @@ internal static class V8StockPgNativeGuiQualification
                     Assert.Contains($"V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED {i}", evidence, StringComparison.Ordinal);
                 }
             }
-            if (mixedLinux && !dense && NativeBoundaryRequested)
+            if (mixed && !dense && NativeBoundaryRequested)
                 for (int i = 0; i < NativeBoundaryLengths.Length; i++)
                     for (int iteration = 0; iteration < 3; iteration++)
                         Assert.Contains($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={NativeBoundaryLengths[i]} SHA={Convert.ToHexString(SHA256.HashData(NativeBoundaryOracle(i)))} ITERATION={iteration} EOF",

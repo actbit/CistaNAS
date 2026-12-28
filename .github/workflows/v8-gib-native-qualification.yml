@@ -128,6 +128,9 @@ jobs:
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-gib-native.trx" \
             --results-directory artifacts/test-results
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
+            grep -F 'V8_RISK_GIB_ISOLATED_JWT_MINUTES=180' artifacts/test-results/pg-stock-gib-native.trx
+          fi
           grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
           grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
           grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx

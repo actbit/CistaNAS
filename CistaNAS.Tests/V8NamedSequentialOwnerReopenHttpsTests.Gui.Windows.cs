@@ -41,6 +41,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] volumePassword = Convert.FromBase64String(Required("VOLUME_PASSWORD"));
         byte[] communicationPassword = Convert.FromBase64String(Required("COMMUNICATION_PASSWORD"));
         bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
+        bool riskBoundaries = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES") == "1";
+        Assert.False(riskBoundaries && !mixed);
         // Only the separate hosted synthetic mixed case expands the oracle.
         if (mixed) Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
             && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
@@ -50,14 +52,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         patch.CopyTo(oracle, 0);
         patch.CopyTo(oracle, size - patch.Length);
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(mixed ? 6 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries ? 10 : mixed ? 6 : 3));
         try
         {
             await UseWindowsStockPgGuiAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), mixed ? "pg-mixed-windows-sparse.bin" : "pg-native-gui-sparse.bin",
                 volumePassword, communicationPassword, patch, size - patch.Length,
-                SHA256.HashData(oracle), size, stop.Token), ca, mixed);
+                SHA256.HashData(oracle), size, stop.Token), ca, mixed, riskBoundaries);
         }
         finally
         {
@@ -66,7 +68,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed)
+    private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries)
     {
         // Refuse every already-assigned drive, including not-ready and protected
         // drives. Only an otherwise unused T-Z drive can be touched.
@@ -168,6 +170,49 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine(mixed
                         ? $"V8_MIXED_WINDOWS_NATIVE_G{iteration + 1}_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}"
                         : $"V8_PG_NORMAL_GUI_NATIVE_G1_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
+                }
+                if (riskBoundaries)
+                {
+                    int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
+                    for (int i = 0; i < lengths.Length; i++)
+                    {
+                        int length = lengths[i];
+                        string boundaryPath = Path.Combine(mount, $"risk-native-{i + 1:D3}.bin");
+                        byte[] oracle = new byte[length];
+                        for (int n = 0; n < length; n++)
+                            oracle[n] = unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3));
+                        if (iteration == 0)
+                        {
+                            using var write = new FileStream(boundaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                            if (length != 0) write.Write(oracle);
+                            write.Flush(flushToDisk: true);
+                        }
+                        Assert.Contains(Path.GetFileName(boundaryPath), Directory.EnumerateFiles(mount).Select(Path.GetFileName));
+                        Assert.False(Directory.Exists(boundaryPath));
+                        using var read = File.OpenHandle(boundaryPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        Assert.Equal((long)length, RandomAccess.GetLength(read));
+                        byte[] actual = new byte[length];
+                        for (int at = 0; at < length;)
+                        {
+                            int count = RandomAccess.Read(read, actual.AsSpan(at), at);
+                            Assert.InRange(count, 1, length - at); at += count;
+                        }
+                        Assert.Equal(oracle, actual);
+                        byte[] eof = [0x5a, 0x5b];
+                        Assert.Equal(0, RandomAccess.Read(read, eof, length));
+                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        Assert.Equal(0, RandomAccess.Read(read, eof, length + 1L));
+                        Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        if (length > 0)
+                        {
+                            Assert.Equal(1, RandomAccess.Read(read, eof, length - 1L));
+                            Assert.Equal(oracle[^1], eof[0]);
+                            Assert.Equal((byte)0x5b, eof[1]);
+                        }
+                        Console.WriteLine($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
+                    }
+                    Assert.False(File.Exists(Path.Combine(mount, "risk-native-absent.bin")));
+                    Assert.False(Directory.Exists(Path.Combine(mount, "risk-native-absent.bin")));
                 }
                 if (iteration == 0)
                 {

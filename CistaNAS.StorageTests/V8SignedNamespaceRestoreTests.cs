@@ -1267,7 +1267,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
                                     .ListAsync(deployment, nativeVolume, 1, owner, null, liveRead.Token));
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
-                                bool boundaries = linux && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
+                                bool boundaries = (linux || windows) && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
                                 Assert.Equal(boundaries ? 9 : 1, names.Entries.Count);
                                 var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
                                 if (boundaries)

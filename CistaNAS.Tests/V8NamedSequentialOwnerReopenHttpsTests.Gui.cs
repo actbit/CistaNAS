@@ -257,6 +257,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
                         Assert.Equal(0, RandomAccess.Read(read, eof, length + 1L));
                         Assert.Equal(new byte[] { 0x5a, 0x5b }, eof);
+                        if (length > 0)
+                        {
+                            Assert.Equal(1, RandomAccess.Read(read, eof, length - 1L));
+                            Assert.Equal(oracle[^1], eof[0]);
+                            Assert.Equal((byte)0x5b, eof[1]);
+                        }
                         Console.WriteLine($"V8_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
                     }
                     Assert.False(File.Exists(Path.Combine(mount.FullName, "risk-native-absent.bin")));
