@@ -997,7 +997,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(protocol.BrowserVolume.HasValue ? 4 : 3, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0), actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1173,6 +1173,47 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Console.WriteLine("V8_MIXED_BROWSER_RESTORED_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
                             }
                             finally { CryptographicOperations.ZeroMemory(groupKey); }
+                        }
+#endif
+#if CISTANAS_PG_NATIVE_QA
+                        if (protocol.AndroidVolume is Guid androidVolume)
+                        {
+                            var proof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
+                                .ReadVerifiedCreationAsync(deployment, androidVolume, pin, liveRead.Token));
+                            using var unlocked = V8OwnerPasswordBootstrap.Open(proof.Proof.Scope, proof.PasswordWrap, stockVolumePassword);
+                            byte[] group = unlocked.Borrow().ToArray();
+                            try
+                            {
+                                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
+                                    .ListAsync(deployment, androidVolume, 1, owner, null, liveRead.Token));
+                                var names = V8NamespaceProjection.Open(snapshot, deployment, androidVolume, 1, pin, enrollment.Card, group);
+                                var entry = Assert.Single(names.Entries);
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedFileName, entry.RelativePath);
+                                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                                Assert.Equal(3, scope.ContentGeneration);
+                                var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
+                                    .DescribeNamedOwnForAccountAsync(independent, scope, owner, liveRead.Token));
+                                Assert.Single(delta.Intent.Chunks.Where(c => c.Changed));
+                                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, delta.Intent.Dek, group,
+                                    delta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                                using var reader = V8PinnedFileReader.Open(scope, layout, group, async (request, target, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(delta.Objects[request.Ordinal].Key, ct));
+                                    body.AsSpan().CopyTo(target.Span); return new(request, body.Length);
+                                }, liveRead.Token);
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedLength, reader.Length);
+                                byte[] expected = V8StockPgNativeAndroidQualification.MixedOracle(3);
+                                for (int offset = 0, ordinal = 0; offset < expected.Length; ordinal++)
+                                {
+                                    int length = Math.Min(1048576, expected.Length - offset);
+                                    Assert.True(await reader.MatchesVerifiedChunkAsync(ordinal, expected.AsMemory(offset, length), liveRead.Token));
+                                    offset += length;
+                                }
+                                string sha = Convert.ToHexString(SHA256.HashData(expected));
+                                Assert.Equal(V8StockPgNativeAndroidQualification.MixedFinalSha, sha);
+                                Console.WriteLine($"V8_MIXED_NATIVE_ANDROID_RESTORED_G3_ONE_CHANGED FULL_SHA={sha}");
+                            }
+                            finally { CryptographicOperations.ZeroMemory(group); }
                         }
 #endif
                         if (nativeConnection is not null)

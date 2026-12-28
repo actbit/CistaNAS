@@ -22,6 +22,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA
     private readonly string _spki;
 #endif
+#if CISTANAS_PG_NATIVE_QA
+    private readonly byte[] _nativeCert, _nativeRoot;
+#endif
     private readonly Uri _origin;
     private string? _seedJwt;
     private byte[]? _recipientSeed;
@@ -36,6 +39,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private string? _firstId, _secondId;
     internal Guid NewVolume { get; } = Guid.NewGuid();
     internal Guid? BrowserVolume { get; private set; }
+    internal Guid? AndroidVolume { get; private set; }
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal const int PracticalRoots = 8;
@@ -64,7 +68,32 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         var req = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var san = new SubjectAlternativeNameBuilder(); san.AddIpAddress(System.Net.IPAddress.Loopback);
         req.CertificateExtensions.Add(san.Build());
-        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        X509Certificate2? nativeLeaf = null;
+#if CISTANAS_PG_NATIVE_QA
+        byte[]? nativeRoot = null;
+        if (V8StockPgNativeAndroidQualification.MixedSparseRequested)
+        {
+            // The dedicated Android smoke package trusts only this ephemeral CA
+            // and exact loopback leaf, never modifying device or OS trust.
+            using var caRsa = RSA.Create(2048);
+            var caRequest = new CertificateRequest("CN=CistaNAS mixed Android fixture CA", caRsa,
+                HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+            using var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddHours(2));
+            req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+            using var issued = req.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1), RandomNumberGenerator.GetBytes(16));
+            nativeLeaf = issued.CopyWithPrivateKey(rsa);
+            nativeRoot = ca.RawData;
+        }
+#endif
+        using var cert = nativeLeaf ?? req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+#if CISTANAS_PG_NATIVE_QA
+        _nativeCert = cert.RawData;
+        _nativeRoot = nativeRoot ?? cert.RawData;
+#endif
         File.WriteAllBytes(_pfx, cert.Export(X509ContentType.Pfx, _pfxPassword));
         _certSha = cert.GetCertHashString(HashAlgorithmName.SHA256);
 #if CISTANAS_PG_BROWSER_QA
@@ -188,6 +217,21 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA
         BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
+#endif
+#if CISTANAS_PG_NATIVE_QA
+        if (V8StockPgNativeAndroidQualification.MixedSparseRequested)
+        {
+            // A distinct empty signed volume avoids exhausting the practical
+            // eight-root capacity used by the ordinary mixed protocol proof.
+            Guid androidVolume = Guid.NewGuid();
+            var androidDraft = secondV8.PrepareSignedOwnerVolume(secondSession, androidVolume, volumePassword, phrase);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await secondV8.CreateSignedOwnerVolumeAsync(secondSession, androidDraft, ct));
+            var androidCreated = await secondV8.ConfirmCreatedSignedOwnerVolumeAsync(secondSession, androidDraft, ct);
+            Assert.Equal(androidVolume, androidCreated.Scope.VolumeId);
+            AndroidVolume = androidVolume;
+            await V8StockPgNativeAndroidQualification.RunAsync(origin, _nativeCert, _nativeRoot,
+                _deployment, androidVolume, pin, _login, phrase, volumePassword, ct, mixed: true);
+        }
 #endif
     });
 
@@ -547,7 +591,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
         Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise)
     {
+#if CISTANAS_PG_NATIVE_QA
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
+            mixed && V8StockPgNativeAndroidQualification.MixedSparseRequested ? 12 : 4));
+#else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+#endif
         var ct = timeout.Token;
         string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;
         var origin = _origin;

@@ -39,14 +39,15 @@ internal sealed class AndroidUiFixture
     private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
     private bool IsOwnerNestedStream => _config.Mode == "normal-owner-nested-stream";
     private bool IsStrictPg => _config.Mode == "normal-owner-strict-pg-stream";
-    private bool IsOwnerStream => _config.Mode == "normal-owner-stream" || IsOwnerNamespace || IsOwnerNestedStream || IsStrictPg;
+    private bool IsMixedPg => _config.Mode == "normal-owner-mixed-pg-sparse";
+    private bool IsOwnerStream => _config.Mode == "normal-owner-stream" || IsOwnerNamespace || IsOwnerNestedStream || IsStrictPg || IsMixedPg;
     private AndroidUiFixture(Config config)
     {
         _config = config;
         _origin = new Uri(config.Origin, UriKind.Absolute);
         _certificate = Convert.FromBase64String(config.Certificate);
         _trustCertificate = IsOwnerStream ? Convert.FromBase64String(config.RootCertificate ?? "") : _certificate;
-        bool ownerFixture = IsOwnerStream && _origin.Host == "localhost"
+        bool ownerFixture = IsOwnerStream && !IsStrictPg && !IsMixedPg && _origin.Host == "localhost"
             && config.Username == "v8-dokan-synthetic-owner" && config.OwnerAccount == config.Username
             && config.LoginPassword == "Synthetic-dokan-Fixture-18!"
             && config.VolumePassword == "synthetic separately entered volume password"
@@ -70,12 +71,22 @@ internal sealed class AndroidUiFixture
             && config.ExpectedSha == "A74B410741F94229F51BC701D326C9E7840679787805A4113E37F2F5829A5B73"
             && config.VolumeId != Guid.Empty && config.Deployment != Guid.Empty && config.OwnerFingerprint.Length == 64
             && _trustCertificate.Length > 0;
+        bool mixedPgFixture = IsMixedPg && _origin.Host == "127.0.0.1"
+            && config.Username == "qa-snapshot-owner" && config.OwnerAccount == config.Username
+            && config.LoginPassword == "synthetic-PG-login9!"
+            && config.VolumePassword == "synthetic PG volume password"
+            && config.CommunicationPassword == "synthetic fixture signed snapshot backup"
+            && config.OwnerFiles is ["qa-v8-pg-android-sparse-g1.bin", "qa-v8-pg-android-sparse-g2.bin", "qa-v8-pg-android-sparse-g3.bin"]
+            && config.OwnerLengths is [17825829L, 17825829L, 17825829L]
+            && config.ExpectedSha == "85FA598FBA3749E24E49E19CAAD6FD882B10B04A034B92F4E4280A79D7E757B9"
+            && config.VolumeId != Guid.Empty && config.Deployment != Guid.Empty && config.OwnerFingerprint.Length == 64
+            && _trustCertificate.Length > 0;
         bool videoFixture = config.Mode is null && _origin.Host == "127.0.0.1"
             && config.Username == "other-fixture" && config.LoginPassword == "Synthetic-fixture-Password-8!"
             && config.SlotPassword == "recipient-slot-fixture-only";
         if (_origin.Scheme != Uri.UriSchemeHttps || _origin.AbsolutePath != "/" || _origin.UserInfo.Length != 0 ||
             _origin.Query.Length != 0 || _origin.Fragment.Length != 0 || _origin.Port < 1024 ||
-            !(ownerFixture || videoFixture || strictPgFixture) || Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
+            !(ownerFixture || videoFixture || strictPgFixture || mixedPgFixture) || Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
             config.ExpectedSha.Length != 64)
             throw new InvalidDataException("Invalid isolated Android fixture.");
     }
@@ -226,6 +237,25 @@ internal sealed class AndroidUiFixture
         string stage = "connect";
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var ct = deadline.Token;
+        async Task VerifyOwnerHomeAsync()
+        {
+            if (IsMixedPg)
+            {
+                await WaitAsync(() => services.Navigation.Current is VolumesViewModel
+                        { HasV8OwnerVolumes: true, V8CreationProfileResolved: true, IsV8DefaultCreation: true } mixed
+                    && mixed.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")
+                    && root.GetVisualDescendants().OfType<ListBox>().Any(x => x.Name == "VolumesList" && x.IsEffectivelyVisible)
+                    && root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed")
+                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."))
+                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）")), ct);
+                Log("ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE");
+            }
+            else
+                await WaitAsync(() => root.GetVisualDescendants().OfType<TextBlock>()
+                        .Any(x => x.Name == "MobileV8VolumeHome" && x.IsVisible)
+                    && root.GetVisualDescendants().OfType<ListBox>()
+                        .Any(x => x.Name == "VolumesList" && !x.IsVisible), ct);
+        }
         try
         {
             await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
@@ -239,17 +269,14 @@ internal sealed class AndroidUiFixture
             await FillAsync(root, "パスワード", _config.LoginPassword, ct);
             await ClickAsync(root, "ログイン", ct);
             await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
-            await WaitAsync(() => root.GetVisualDescendants().OfType<TextBlock>()
-                    .Any(x => x.Name == "MobileV8VolumeHome" && x.IsVisible)
-                && root.GetVisualDescendants().OfType<ListBox>()
-                    .Any(x => x.Name == "VolumesList" && !x.IsVisible), ct);
-            Log("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME");
+            await VerifyOwnerHomeAsync();
+            if (!IsMixedPg) Log("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME");
             Log("ANDROID_OWNER_LOGIN_TO_VOLUMES");
             stage = "owner-pin";
-            await ClickAsync(root, "V8 所有ボリューム", ct);
+            await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
             await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel { Available: true, IsBusy: false }, ct);
             var vm = (V8OwnerVolumesViewModel)services.Navigation.Current!;
-            if (vm.IsReadOnly || (IsStrictPg ? vm.IsControlReadOnly || !vm.UsesSignedCreation : !vm.IsControlReadOnly))
+            if (vm.IsReadOnly || ((IsStrictPg || IsMixedPg) ? vm.IsControlReadOnly || !vm.UsesSignedCreation : !vm.IsControlReadOnly))
                 throw new InvalidOperationException("Expected explicit verified normal writer and control-plane mode.");
             await FillNamedAsync(root, "OwnerDeploymentInput", _config.Deployment.ToString("D"), ct);
             await FillNamedAsync(root, "OwnerFingerprintInput", _config.OwnerFingerprint, ct);
@@ -345,9 +372,9 @@ internal sealed class AndroidUiFixture
             await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
             await ClickAsync(root, "ログアウト", ct);
             await WaitAsync(() => services.Navigation.Current is LoginViewModel or ConnectViewModel, ct);
-            if (IsStrictPg)
+            if (IsStrictPg || IsMixedPg)
             {
-                stage = "strict-relogin";
+                stage = "pg-relogin";
                 if (services.Navigation.Current is ConnectViewModel)
                 {
                     await FillAsync(root, "接続先の名前（任意）", "Android owner UI fixture", ct);
@@ -359,7 +386,8 @@ internal sealed class AndroidUiFixture
                 await FillAsync(root, "パスワード", _config.LoginPassword, ct);
                 await ClickAsync(root, "ログイン", ct);
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
-                await ClickAsync(root, "V8 所有ボリューム", ct);
+                if (IsMixedPg) await VerifyOwnerHomeAsync();
+                await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
                 await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel
                     { Available: true, IsBusy: false, UsesSignedCreation: true, IsControlReadOnly: false, IsReadOnly: false }, ct);
                 var reopened = (V8OwnerVolumesViewModel)services.Navigation.Current!;
@@ -375,12 +403,14 @@ internal sealed class AndroidUiFixture
                 await WaitAsync(() => !reopened.IsBusy && reopened.ExistingFiles.Any(e => e.Path == initialName), ct);
                 if (scope is null || reopened.ExistingFiles.Single(e => e.Path == initialName).Scope != scope)
                     throw new InvalidDataException("Strict signed file scope changed after relogin.");
-                Log("ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE");
+                Log(IsMixedPg ? "ANDROID_OWNER_MIXED_PG_RELOGIN_SIGNED_SCOPE" : "ANDROID_OWNER_STRICT_PG_RELOGIN_SIGNED_SCOPE");
                 await ClickAsync(root, "<", ct);
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
                 await ClickAsync(root, "ログアウト", ct);
                 await WaitAsync(() => services.Navigation.Current is LoginViewModel or ConnectViewModel, ct);
-                Log($"ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
+                Log(IsMixedPg
+                    ? $"ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID={Android.OS.Process.MyPid()} LOGOUT"
+                    : $"ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
             }
             else Log($"ANDROID_OWNER_PATH_PASS G1_G2_G3 SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
         }
