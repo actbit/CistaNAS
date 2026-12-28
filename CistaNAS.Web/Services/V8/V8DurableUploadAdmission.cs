@@ -15,6 +15,15 @@ internal enum V8AdmissionResult { Bound, AlreadyBound, Invalid, Denied, StaleGen
 internal sealed record V8AdmissionLimits(int ActiveCount, long ActiveBytes, int RetainedCount, long RetainedBytes)
 {
     internal static V8AdmissionLimits Default { get; } = new(4, 16 * 1024 * 1024, 16, 64 * 1024 * 1024);
+    internal const int MaxRetainedCount = 256;
+    internal const long MaxRetainedBytes = 1024L * 1024 * 1024;
+    internal void Validate()
+    {
+        if (ActiveCount is < 1 or > 64 || RetainedCount < ActiveCount
+            || RetainedCount > MaxRetainedCount || ActiveBytes <= 0
+            || RetainedBytes < ActiveBytes || RetainedBytes > MaxRetainedBytes)
+            throw new ArgumentOutOfRangeException(nameof(V8AdmissionLimits));
+    }
 }
 
 /// <summary>Internal database-only admission. Callers supply canonical owner from authentication.
@@ -33,10 +42,7 @@ internal sealed class V8DurableUploadAdmission
         _limits = limits ?? V8AdmissionLimits.Default;
         _clock = clock ?? TimeProvider.System;
         _lifetime = lifetime ?? TimeSpan.FromMinutes(5);
-        if (_limits.ActiveCount is < 1 or > 64 || _limits.RetainedCount < _limits.ActiveCount
-            || _limits.RetainedCount > 256 || _limits.ActiveBytes <= 0
-            || _limits.RetainedBytes < _limits.ActiveBytes || _limits.RetainedBytes > 1024L * 1024 * 1024)
-            throw new ArgumentOutOfRangeException(nameof(limits));
+        _limits.Validate();
         if (_lifetime < TimeSpan.FromMilliseconds(1) || _lifetime > TimeSpan.FromMinutes(30))
             throw new ArgumentOutOfRangeException(nameof(lifetime));
     }

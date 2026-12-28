@@ -18,7 +18,8 @@ env:
   DOTNET_NOLOGO: '1'
 
 jobs:
-  windows-tests:
+  windows-ui:
+    name: Windows native UI
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -134,21 +135,60 @@ jobs:
             throw 'Missing repeat mobile V8 MP4 handoff evidence.'
           }
           Select-String -Path artifacts/test-results/windows-v8-recipient.trx -Pattern 'V8_MOBILE_VIDEO_MANAGED_REOPEN FULL_SHA=[0-9A-F]{64} OPENS=2 CLOSED'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: windows-ui-test-results
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  windows-core:
+    name: Windows core regressions
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            global.json
+      - name: Prepare the same isolated V8 recipient video fixture
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $v8Clip = Join-Path $env:RUNNER_TEMP 'v8-received-smoke.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 22 -map_metadata -1 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -c:a aac -movflags +faststart $v8Clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CISTANAS_V8_MP4_FIXTURE=$v8Clip" >> $env:GITHUB_ENV
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: >-
-          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
-          --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
+          --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests&FullyQualifiedName!~CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests."
           --logger "trx;LogFileName=windows.trx" --results-directory artifacts/test-results
-      - name: Require real stopped writer provider-drain result
+      - name: Require verified V8 and canonical regression evidence
         shell: pwsh
         run: |
-          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED')) {
-            throw 'Stopped sequential provider-drain fixture did not execute.'
+          [xml]$trx = Get-Content -LiteralPath artifacts/test-results/windows.trx -Raw
+          if ([int]$trx.TestRun.ResultSummary.Counters.executed -le 0) { throw 'Empty Windows core regression shard.' }
+          if (@($trx.TestRun.TestDefinitions.UnitTest | Where-Object { $_.TestMethod.className -eq 'CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests' }).Count -ne 0) {
+            throw 'Windows core regression unexpectedly contains history tests.'
           }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128 OWNER_RECEIVER_FULL_NAMES SHA_EQUAL OLD_512K_EXCEEDED 129_REFUSED EXACT_REPLAY')) {
             throw 'Missing expanded namespace HTTPS proof'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_INLINE_CAPACITY RETAINED=36 NEW_FILES=33 OVERFLOW_REFUSED OWNER_RECEIVER_HASH_SET_SHA=')) {
+            throw 'Missing expanded inline owner/receiver capacity proof'
           }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128_DOKAN_CALLBACK_ROOT_ALL_NAMES')) {
             throw 'Missing expanded namespace Dokan projection proof'
@@ -207,6 +247,87 @@ jobs:
           name: windows-test-results
           path: artifacts/test-results/*.trx
           retention-days: 14
+
+  # Keep the original required check name as a fail-closed summary of all
+  # Windows jobs. Each history shard has its own runner and process.
+  windows-v8-history:
+    name: Windows V8 history (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [large, other]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            global.json
+      - name: Run isolated Windows V8 history regression shard
+        shell: pwsh
+        env:
+          CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          HISTORY_SHARD: ${{ matrix.shard }}
+        run: |
+          $base = 'Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests'
+          $class = 'CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.'
+          # Measured from the full 46-result history class. A positive OR and
+          # its exact negative AND complement include future methods once.
+          $large = @(
+            'OwnerAndRecipientReopenLarge'
+            'OwnerAndRecipientReopenUnknownLength'
+            'OwnerAndRecipientReopenTwoLargeInitialStreams'
+            'OwnerAndRecipientReopenExpandedChangedFile'
+            'OwnerAndRecipientReopenTwoDifferentialFiles'
+            'OwnerAndRecipientReopenRenamedDifferential'
+          )
+          if ($env:HISTORY_SHARD -eq 'large') {
+            $selection = '(' + (($large | ForEach-Object { 'FullyQualifiedName~' + $class + $_ }) -join '|') + ')'
+          } elseif ($env:HISTORY_SHARD -eq 'other') {
+            $selection = '(' + (($large | ForEach-Object { 'FullyQualifiedName!~' + $class + $_ }) -join '&') + ')'
+          } else { throw 'Unknown Windows V8 history shard.' }
+          $filter = $base + '&FullyQualifiedName~' + $class + '&' + $selection
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false --filter $filter --logger "trx;LogFileName=windows-v8-history-$env:HISTORY_SHARD.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = "artifacts/test-results/windows-v8-history-$env:HISTORY_SHARD.trx"
+          [xml]$trx = Get-Content -LiteralPath $report -Raw
+          if ([int]$trx.TestRun.ResultSummary.Counters.executed -le 0) { throw 'Empty Windows V8 history shard.' }
+          foreach ($definition in $trx.TestRun.TestDefinitions.UnitTest) {
+            $method = $definition.TestMethod
+            $fullyQualified = $method.className + '.' + $method.name
+            if (-not $fullyQualified.StartsWith($class, [StringComparison]::Ordinal)) { throw 'Unexpected history test class.' }
+            $isLarge = @($large | Where-Object { $fullyQualified.StartsWith($class + $_, [StringComparison]::Ordinal) }).Count -gt 0
+            if ($isLarge -ne ($env:HISTORY_SHARD -eq 'large')) { throw 'Windows V8 history shard overlap.' }
+          }
+          if ($env:HISTORY_SHARD -eq 'other' -and -not (Select-String -Path $report -SimpleMatch 'V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED' -Quiet)) {
+            throw 'Stopped sequential provider-drain fixture did not execute.'
+          }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: windows-v8-history-${{ matrix.shard }}-test-results
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  windows-tests:
+    needs: [windows-ui, windows-core, windows-v8-history]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all Windows UI and regression shards
+        env:
+          UI: ${{ needs.windows-ui.result }}
+          CORE: ${{ needs.windows-core.result }}
+          HISTORY: ${{ needs.windows-v8-history.result }}
+        run: |
+          test "$UI" = success && test "$CORE" = success && test "$HISTORY" = success
 
   desktop-viewer:
     name: Desktop viewer (${{ matrix.rid }})
@@ -913,6 +1034,8 @@ jobs:
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=(30|31) OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=(30|31) FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS_INDEPENDENT INLINE=17 STREAMED=32 INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -1499,6 +1622,8 @@ jobs:
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/multi-pg-seaweed.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=31 OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=31 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS_INDEPENDENT INLINE=17 STREAMED=32 INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \

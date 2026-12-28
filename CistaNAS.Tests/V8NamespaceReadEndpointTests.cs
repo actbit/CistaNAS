@@ -127,10 +127,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8NamespaceRenames(deployment);
         app.MapV8NamespaceUnlinks(deployment);
         app.MapV8PinnedFileReads(deployment, storage);
-        app.MapV8SignedAdmittedFileWrites(deployment, storage);
-        app.MapV8NamedAdmittedFileWrites(deployment, storage);
-        app.MapV8NamedChildAdmittedFileWrites(deployment, storage);
-        app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage);
+        const int expandedInlineLimit = 36;
+        var inlinePolicy = checkExpandedCapacity
+            ? V8AdmissionLimits.Default with { RetainedCount = expandedInlineLimit }
+            : V8AdmissionLimits.Default;
+        app.MapV8SignedAdmittedFileWrites(deployment, storage, admissionLimits: inlinePolicy);
+        app.MapV8NamedAdmittedFileWrites(deployment, storage, admissionLimits: inlinePolicy);
+        app.MapV8NamedChildAdmittedFileWrites(deployment, storage, admissionLimits: inlinePolicy);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage, admissionLimits: inlinePolicy);
         byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
         byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
         byte[] volumePass = "synthetic owner volume password"u8.ToArray();
@@ -539,9 +543,50 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 Assert.Equal(1, await authority.ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, (long?)initialListing.CatalogRevision)));
                             }
                         }
-                        var firstExpanded = CreateDirectory(initialListing.Entries.Count);
+                        // Real small-file admission and exact immutable publication,
+                        // through the public client route. Keep the original namespace
+                        // boundary test, but use actual files for part of the 128 names.
+                        int initialAdmissions;
+                        await using (var initialScope = app.Services.CreateAsyncScope())
+                            initialAdmissions = await initialScope.ServiceProvider.GetRequiredService<AppDbContext>()
+                                .Set<V8UploadAdmissionRecord>().CountAsync(a => a.DeploymentId == deployment && a.VolumeId == volume);
+                        var expandedFiles = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                        for (int n = initialAdmissions; n < expandedInlineLimit; n++)
+                        {
+                            string inlineName = $"inline-capacity-{n:D2}.bin";
+                            byte[] inlineBytes = Enumerable.Range(0, 101 + n).Select(i => (byte)(i * 31 + n * 7)).ToArray();
+                            using var inlineSource = new MemoryStream(inlineBytes, writable: false);
+                            var inlineDraft = await ownerClient.PrepareNamedOwnerRootFileAsync(ownerBinding, volumeState, inlineName,
+                                inlineSource, inlineBytes.Length, volumePass, ownerPass, lifetime.Token);
+                            await ownerClient.BeginOwnerFileSaveAsync(ownerBinding, inlineDraft, lifetime.Token);
+                            for (int ordinal = 0; ordinal < inlineDraft.ChunkCount; ordinal++)
+                                await ownerClient.StageOwnerFileChunkAsync(ownerBinding, inlineDraft, ordinal, lifetime.Token);
+                            Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, false),
+                                await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, inlineDraft, lifetime.Token));
+                            if (n == expandedInlineLimit - 1)
+                                Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, true),
+                                    await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, inlineDraft, lifetime.Token));
+                            expandedFiles.Add(inlineName, inlineBytes);
+                        }
+                        Assert.Equal(33, expandedFiles.Count);
+                        using (var overflowSource = new MemoryStream([0x31], writable: false))
+                        {
+                            var overflow = await ownerClient.PrepareNamedOwnerRootFileAsync(ownerBinding, volumeState, "inline-capacity-overflow.bin",
+                                overflowSource, 1, volumePass, ownerPass, lifetime.Token);
+                            var keys = (await storage.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                            using var overflowBody = overflow.Admission();
+                            using var rejected = await ownerHttp.PutAsync($"/api/v8/owner/volumes/{volume:D}/files/{overflow.File.FileId:D}/named-saves/{overflow.SaveId:D}/admission?epoch=1", overflowBody, lifetime.Token);
+                            Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
+                            Assert.Equal(keys, (await storage.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal));
+                            await using var deniedScope = app.Services.CreateAsyncScope();
+                            var db = deniedScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                            Assert.Equal(expandedInlineLimit, await db.Set<V8UploadAdmissionRecord>()
+                                .CountAsync(a => a.DeploymentId == deployment && a.VolumeId == volume));
+                            Assert.False(await db.Set<V8FileDescriptorRecord>().AnyAsync(f => f.FileId == overflow.File.FileId));
+                        }
+                        var firstExpanded = CreateDirectory(initialListing.Entries.Count + expandedFiles.Count);
                         Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, firstExpanded, lifetime.Token));
-                        for (int index = initialListing.Entries.Count + 1; index < V8NamespaceProjection.MaxEntries; index++)
+                        for (int index = initialListing.Entries.Count + expandedFiles.Count + 1; index < V8NamespaceProjection.MaxEntries; index++)
                             Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, CreateDirectory(index), lifetime.Token));
                         var full = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                             ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
@@ -559,6 +604,24 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         var sharedFull = Assert.IsType<V8VerifiedNamespace>(await receiverClient.ListVerifiedReceiverNamespaceAsync(
                             receiverBinding, received, slotPass, lifetime.Token, full.CatalogRevision));
                         Assert.Equal(full.Entries.Select(e => (e.RelativePath, e.FileScope)), sharedFull.Entries.Select(e => (e.RelativePath, e.FileScope)));
+                        using (var hashSet = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                        {
+                            foreach (var (name, expectedBytes) in expandedFiles.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                            {
+                                var inlineOwnerEntry = Assert.Single(full.Entries, e => e.RelativePath == name);
+                                var inlineReceiverEntry = Assert.Single(sharedFull.Entries, e => e.RelativePath == name);
+                                var hash = SHA256.HashData(expectedBytes);
+                                using var inlineReader = await ownerClient.OpenVerifiedOwnerPinnedFileAsync(ownerBinding,
+                                    inlineOwnerEntry.FileScope!, inlineOwnerEntry.VerifiedMetadata!, group, lifetime.Token, lifetime.Token);
+                                byte[] actualBytes = new byte[expectedBytes.Length];
+                                Assert.Equal(expectedBytes.Length, await inlineReader.ReadAsync(0, actualBytes));
+                                Assert.Equal(expectedBytes, actualBytes);
+                                Assert.Equal(0, await inlineReader.ReadAsync(expectedBytes.Length, new byte[1]));
+                                Assert.Equal(hash, await ReadPlainAsync(inlineReceiverEntry, expectedBytes.Length));
+                                hashSet.AppendData(hash);
+                            }
+                            Console.WriteLine($"V8_INLINE_CAPACITY RETAINED=36 NEW_FILES={expandedFiles.Count} OVERFLOW_REFUSED OWNER_RECEIVER_HASH_SET_SHA={Convert.ToHexString(hashSet.GetHashAndReset())}");
+                        }
                         var sharedEntry = Assert.Single(sharedFull.Entries.Where(e => e.FileScope?.File == file));
                         Assert.Equal(SHA256.HashData(changed), await ReadPlainAsync(sharedEntry, changed.Length));
 #if WINDOWS

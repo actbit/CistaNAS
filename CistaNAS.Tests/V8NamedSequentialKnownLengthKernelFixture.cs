@@ -876,6 +876,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (await MountToolAsync("mountpoint", "-q", mount) == 0)
                 Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
             await loop.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
         }
     }
 

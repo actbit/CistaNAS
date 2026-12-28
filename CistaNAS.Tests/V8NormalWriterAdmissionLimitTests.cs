@@ -81,6 +81,29 @@ public sealed class V8NormalWriterAdmissionLimitTests
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
     }
 
+    [Fact]
+    public void ExpandedInlineRetentionStrictOnlyAndIncludedInHeadroom()
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            MaxRetainedInlineSaves = 128, MaxRetainedInlineCiphertextBytes = 256L * 1024 * 1024,
+            VerificationMaxCiphertextBytes = 8L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(10));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
+        mode.RequireSignedVolumeCreationProofs = true;
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 8, budget);
+        Assert.Equal(128, policy.Inline.RetainedCount);
+        Assert.Equal(mode.MaxRetainedInlineCiphertextBytes, policy.Inline.RetainedBytes);
+        Assert.Equal(4, policy.Inline.ActiveCount);
+        Assert.Equal(16L * 1024 * 1024, policy.Inline.ActiveBytes);
+        Assert.Equal(8 * (policy.Sequential.MaxRetainedCiphertextBytes + policy.Overlay.MaxRetainedBytes
+            + policy.Inline.RetainedBytes + policy.Delta.RetainedChangedBytes), policy.RequiredFutureCiphertextHeadroom(8));
+        Assert.Equal(16, V8NormalWriterAdmissionLimits.Default.Inline.RetainedCount);
+        mode.MaxRetainedInlineSaves = 257;
+        Assert.Throws<ArgumentOutOfRangeException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
+    }
+
     [Theory]
     [InlineData(0, 16777216L)]
     [InlineData(17, 16777216L)]
