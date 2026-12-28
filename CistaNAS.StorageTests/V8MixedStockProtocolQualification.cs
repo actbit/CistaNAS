@@ -710,6 +710,60 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
                     Assert.Equal(PracticalRoots, capacity.AvailableInitialRoots);
                     Assert.Equal(PracticalMaxLength, capacity.MaxNewPlainLength);
+                    // Exercise the actual authenticated HTTPS admission endpoint as well as
+                    // the ordinary client's preflight. A malformed reservation must not
+                    // consume a root or publish a name even with a valid signed identity.
+                    if (rejectOversized)
+                    {
+                        using var raw = new HttpClient(trust()) { BaseAddress = origin };
+                        raw.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                        var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                            enrollment.Card, volumeId, 1, key, ct, 0, ct));
+                        int priorWrites = observed.Writes, priorStages = observed.Stages;
+                        foreach (var item in new (string Id, long Length)[]
+                        {
+                            ("R-017", -1), ("R-018", long.MaxValue),
+                            ("R-015", (1L << 31) - 1), ("R-015", 1L << 31), ("R-015", (1L << 31) + 1),
+                            ("R-016", (1L << 32) - 1), ("R-016", 1L << 32), ("R-016", (1L << 32) + 1)
+                        })
+                        {
+                            using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, session.Pin);
+                            string leaf = "invalid-length-" + Guid.NewGuid().ToString("N") + ".bin";
+                            if (item.Length < 0 || item.Length > V8SequentialReplacementHttp.MaxSupportedPlainLength)
+                                await Assert.ThrowsAsync<ArgumentException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                                    session, volume, enrollment.Card, leaf, item.Length, null, null, 0, key, signer, ct, ct));
+                            else
+                            {
+                                var rejected = await Assert.ThrowsAsync<V8InitialCapacityException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                                    session, volume, enrollment.Card, leaf, item.Length, null, null, 0, key, signer, ct, ct));
+                                Assert.Equal(V8InitialCapacityFailure.FileTooLarge, rejected.Failure);
+                                Assert.Equal(item.Length, rejected.RequestedBytes);
+                                Assert.Equal(PracticalMaxLength, rejected.MaxBytes);
+                            }
+                            Assert.Equal(priorWrites, observed.Writes);
+                            Assert.Equal(priorStages, observed.Stages);
+                            var file = new V8FileDekContext(_deployment, volumeId, Guid.NewGuid(), 1);
+                            Guid operation = Guid.NewGuid();
+                            var mutation = new V8NamespaceMutation(_deployment, volumeId, Guid.NewGuid(), null,
+                                file.FileId, 1, 1, 1, operation);
+                            var name = V8NamespaceRecords.SealWithSigner(leaf, key, mutation, session.Pin, signer);
+                            var request = new V8SequentialReservation(new(file, 1), operation, item.Length,
+                                V8SequentialSavePreparation.PlainChunkLimit, name);
+                            using var reqBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request,
+                                new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                            reqBody.Headers.ContentType = new("application/json");
+                            using var reply = await raw.PostAsync(V8SequentialReplacementHttp.NormalResolvedInitialPath(file) + "/begin", reqBody, ct);
+                            Assert.Equal(System.Net.HttpStatusCode.Conflict, reply.StatusCode);
+                            var post = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+                            Assert.Equal(capacity.AvailableInitialRoots, post.AvailableInitialRoots);
+                            Assert.Equal(capacity.MaxNewPlainLength, post.MaxNewPlainLength);
+                            var after = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                                enrollment.Card, volumeId, 1, key, ct, 0, ct));
+                            Assert.Equal(before.CatalogRevision, after.CatalogRevision);
+                            Assert.Empty(after.Entries);
+                            Console.WriteLine($"V8_RISK_INVALID_LENGTH ID={item.Id} BYTES={item.Length} CLIENT_REFUSED HTTP=409 CAPACITY_UNCHANGED NAMESPACE_UNCHANGED");
+                        }
+                    }
                     foreach (var item in cases)
                     {
                         using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, session.Pin);
