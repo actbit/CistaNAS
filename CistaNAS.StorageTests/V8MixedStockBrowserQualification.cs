@@ -3,6 +3,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
 using Microsoft.Playwright;
 
 namespace CistaNAS.StorageTests;
@@ -14,6 +17,125 @@ internal static class V8MixedStockBrowserQualification
     internal const string FileName = "mixed-browser-default.txt";
     internal const string OracleText = "V7とV8の共存で新規作成はV8です。";
     internal static readonly byte[] Oracle = Encoding.UTF8.GetBytes(OracleText);
+    internal static bool RiskNamesRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_NAMES") == "1";
+    private sealed record NameRisk(string Id, string Name, int Utf8Bytes, bool Accepted)
+    {
+        internal string Text => $"synthetic name boundary {Id} {(Accepted ? "accepted" : "rejected")}";
+        internal byte[] Bytes => Encoding.UTF8.GetBytes(Text);
+    }
+
+    private static readonly NameRisk[] NameRisks =
+    [
+        new("R-052", "Foo.txt", 7, true), new("R-052", "foo.txt", 7, false),
+        new("R-043", new string('a', 250) + ".txt", 254, true),
+        new("R-044", new string('b', 251) + ".txt", 255, true),
+        new("R-045", new string('c', 252) + ".txt", 256, false),
+        new("R-046", new string('漢', 83) + "a.txt", 254, true),
+        new("R-047", new string('字', 83) + "ab.txt", 255, true),
+        new("R-048", new string('界', 84) + ".txt", 256, false),
+        new("R-049", string.Concat(Enumerable.Repeat("😀", 62)) + "abc.txt", 255, true),
+        new("R-050", "café.txt", 9, true),
+        new("R-050", "café.txt".Normalize(NormalizationForm.FormD), 10, false)
+    ];
+
+    private static async Task ExerciseNameRisksAsync(IPage page, Func<string, string, Task> fill,
+        string pass, string signing, Func<int> writes, CancellationToken ct)
+    {
+        int revision = 1;
+        const int timeout = 60000;
+        foreach (var item in NameRisks)
+        {
+            ct.ThrowIfCancellationRequested();
+            Assert.Equal(item.Utf8Bytes, Encoding.UTF8.GetByteCount(item.Name));
+            var upload = page.Locator("#v8-owner-upload");
+            await upload.SetInputFilesAsync(new FilePayload { Name = item.Name, MimeType = "text/plain", Buffer = item.Bytes });
+            Assert.Equal(item.Name, await upload.EvaluateAsync<string>("element => element.files[0].name"));
+            await fill("#v8-volume-password", pass);
+            await fill("#v8-owner-upload-signing-password", signing);
+            int before = writes();
+            await page.Locator("#v8-owner-upload-root").ClickAsync();
+            if (!item.Accepted)
+            {
+                await page.Locator("#v8-owner-error").WaitForAsync(new() { Timeout = timeout });
+                await Assertions.Expect(page.Locator("#v8-owner-upload-prepared")).ToHaveCountAsync(0);
+                Assert.Equal(before, writes());
+                await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync(
+                    $"確認済みリビジョン: {revision}", new() { Timeout = timeout });
+                Console.WriteLine($"V8_RISK_NAME_UI ID={item.Id} BYTES={item.Utf8Bytes} REFUSED NO_WRITE UNCHANGED_REVISION={revision}");
+                continue;
+            }
+
+            await page.Locator("#v8-owner-upload-prepared").WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(before, writes());
+            await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+            await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。",
+                new() { Exact = true }).WaitForAsync(new() { Timeout = timeout });
+            Assert.True(writes() > before);
+            revision++;
+            await fill("#v8-volume-password", pass);
+            await page.Locator("#v8-owner-unlock").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync(
+                $"確認済みリビジョン: {revision}", new() { Timeout = timeout });
+            await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + item.Name, Exact = true }).ClickAsync();
+            await fill("#v8-volume-password", pass);
+            await page.Locator("#v8-owner-text-preview").ClickAsync();
+            var preview = page.Locator("#v8-owner-preview-text");
+            await preview.WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(item.Text, await preview.TextContentAsync());
+            Console.WriteLine($"V8_RISK_NAME_UI ID={item.Id} BYTES={item.Utf8Bytes} ACCEPTED FULL_SHA={Convert.ToHexString(SHA256.HashData(item.Bytes))}");
+        }
+        // The pre-existing ordinary browser file and each accepted component
+        // must still be represented exactly, including the colliding name.
+        Assert.Equal(8, revision);
+        foreach (var item in NameRisks.Where(c => c.Accepted))
+            await Assertions.Expect(page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + item.Name, Exact = true })).ToHaveCountAsync(1);
+        foreach (var item in NameRisks.Where(c => !c.Accepted))
+            await Assertions.Expect(page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + item.Name, Exact = true })).ToHaveCountAsync(0);
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + FileName, Exact = true }).ClickAsync();
+        await fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-text-preview").ClickAsync();
+        await Assertions.Expect(page.Locator("#v8-owner-preview-text")).ToHaveTextAsync(OracleText, new() { Timeout = timeout });
+        Console.WriteLine("V8_RISK_NAME_UI OLD_FILE_UNCHANGED EXACT_EIGHT_ENTRIES");
+    }
+
+    internal static async Task VerifyRetainedNameRisksAsync(AppDbContext restored, IStorageProvider objects,
+        V8VerifiedNamespace names, string owner, byte[] groupKey, CancellationToken ct)
+    {
+        Assert.Equal(8, names.Entries.Count);
+        Assert.Equal(8, names.Entries.Select(e => e.FileScope!.File.FileId).Distinct().Count());
+        foreach (var item in NameRisks.Where(c => c.Accepted))
+        {
+            var entry = Assert.Single(names.Entries, e => e.RelativePath == item.Name);
+            var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+            Assert.Equal(1, scope.ContentGeneration);
+            var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored)
+                .DescribeNamedOwnForAccountAsync(scope, owner, ct));
+            var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek, groupKey,
+                descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+            using var reader = V8PinnedFileReader.Open(scope, layout, groupKey, async (request, dst, token) =>
+            {
+                byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), token));
+                bytes.AsSpan().CopyTo(dst.Span); return new(request, bytes.Length);
+            }, ct);
+            byte[] expected = item.Bytes, read = new byte[item.Bytes.Length];
+            Assert.Equal(expected.Length, reader.Length);
+            int offset = 0;
+            while (offset < read.Length)
+            {
+                int count = await reader.ReadAsync(offset, read.AsMemory(offset), ct);
+                Assert.InRange(count, 1, read.Length - offset); offset += count;
+            }
+            Assert.Equal(expected, read);
+            Console.WriteLine($"V8_RISK_NAME_RESTORED ID={item.Id} BYTES={item.Utf8Bytes} FULL_SHA={Convert.ToHexString(SHA256.HashData(read))}");
+        }
+        foreach (var item in NameRisks.Where(c => !c.Accepted))
+        {
+            Assert.DoesNotContain(names.Entries, e => e.RelativePath == item.Name);
+            Console.WriteLine($"V8_RISK_NAME_RESTORED ID={item.Id} BYTES={item.Utf8Bytes} REJECTED_ABSENT");
+        }
+        Console.WriteLine("V8_RISK_NAME_RESTORED EXACT_EIGHT_DISTINCT_IDS");
+    }
+
     internal static async Task<Guid> RunAsync(Uri origin, string spki, Guid deployment,
         V8ContactIdentityCard card, string login, byte[] volumePassword, byte[] phrase,
         string legacyVolume, CancellationToken ct)
@@ -150,6 +272,8 @@ internal static class V8MixedStockBrowserQualification
         var preview = page.Locator("#v8-owner-preview-text");
         await preview.WaitForAsync(new() { Timeout = timeout });
         Assert.Equal(OracleText, await preview.TextContentAsync());
+        if (RiskNamesRequested)
+            await ExerciseNameRisksAsync(page, Fill, pass, signing, () => Volatile.Read(ref signedWrites), ct);
 
         // Actual same-origin browser state, not a mocked transport. Save a
         // nonsecret RAM limit and verify it is the only persistent settings
