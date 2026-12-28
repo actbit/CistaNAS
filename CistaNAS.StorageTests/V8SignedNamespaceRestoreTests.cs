@@ -1467,17 +1467,22 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
                         // Ordinary stock HTTPS process with the separately opted-in dynamic mode.
                         // The original configuration pins remain unchanged after the prior signed expansion.
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                         string? guiProject = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT");
                         bool nativeGui = !string.IsNullOrEmpty(guiProject);
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui ? 9 : 6));
-                        (Guid VolumeId, Guid SlotId) browserCreation = default;
+#if CISTANAS_PG_NATIVE_QA
+                        Assert.True(nativeGui, "Explicit native GUI project required for native qualification.");
+#endif
 #else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
 #endif
+#if CISTANAS_PG_BROWSER_QA
+                        (Guid VolumeId, Guid SlotId) browserCreation = default;
+#endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                         if (nativeGui) dynamicSpec.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
 #endif
                         Guid dynamicVolumeId = Guid.NewGuid();
@@ -1626,10 +1631,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Equal(dynamicG2, await ReadAllAsync(dynamicReader, dynamicStop));
                                 }
                                 finally { CryptographicOperations.ZeroMemory(dynamicKey); }
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                                 if (nativeGui)
                                     await V8StockPgNativeGuiQualification.RunAsync(guiProject!, origin, qaCaPath,
                                         deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
+#endif
+#if CISTANAS_PG_BROWSER_QA
                                 browserCreation = await V8StockPgBrowserQualification.RunAsync(origin,
                                     Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
                                     enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
@@ -1879,7 +1886,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             byte[] historicalBytes = await ReadAllAsync(historicalReader, dynamicStop);
                             Assert.Equal(dynamicG1, historicalBytes);
                             Console.WriteLine("V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(historicalBytes)));
-#if CISTANAS_PG_BROWSER_QA
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
                             if (nativeGui)
                             {
                                 var guiEntry = Assert.Single(dynamicRestoredListing.Entries.Where(e =>
