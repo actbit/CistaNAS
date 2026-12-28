@@ -116,7 +116,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Console.WriteLine("V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED");
         }
         else if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used")
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned" or "seq_absence_observed" or "seq_credit_recorded" or "seq_credit_used" or "seq_orphan_reclaimed")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
@@ -1013,12 +1013,43 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.Equal(original, await retainedLegacy.ReadAsync(legacyName));
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(fresh));
                         Console.WriteLine("V8_MIXED_TRIPLE_CLAIM DISTINCT_BUCKETS SHARED_PG TORN_MARKER_REFUSED ORDINARY_EXCLUSIVE_REFUSED ACTIVE_RESTART_REFUSED STALE_LEGACY_REFUSED FRESH_JOINT_CLOSE");
-                        await protocol.VerifyMixedAsync(cuts, pin, enrollment, stockVolumePassword, phrase);
+                        var mixedStartCuts = cuts;
+                        if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                        {
+                            Assert.Null(nativeConnection);
+                            await protocol.VerifyDefaultRiskAsync(cuts, pin, enrollment, stockVolumePassword, phrase);
+                            var defaultActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(defaultActive.Matches); Assert.NotNull(defaultActive.State.WriterId);
+                            mixedStartCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
+                                allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
+                            Assert.Equal(cuts.Length + 1, mixedStartCuts.Length);
+                            string defaultDump = Path.Combine(root.FullName, "mixed-default-risk.dump");
+                            await using (var dumpOutput = File.Create(defaultDump))
+                                await ContainerAsync(null, dumpOutput, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                            await using var defaultInput = File.OpenRead(defaultDump);
+                            await using var defaultDb = await RestoreMulti(defaultInput, "mixed_default_risk", default);
+                            var defaultV8 = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-default-risk-v8"), enableImmutableCreate: true);
+                            string defaultLegacyPath = Path.Combine(root.FullName, "mixed-default-risk-v7");
+                            await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(defaultDb, liveV8, defaultV8, mixedStartCuts, default, budget);
+                            await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(liveLegacy, defaultLegacyPath, legacyBudget);
+                            var defaultLegacy = new LocalStorageProvider(defaultLegacyPath);
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeAsync(candidate), await V8PostgreSqlLogicalCut.ComputeAsync(defaultDb));
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate), await V8PostgreSqlLogicalCut.ComputeLegacyAsync(defaultDb));
+                            await protocol.VerifyRetainedDefaultRiskAsync(defaultDb, defaultV8, defaultLegacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
+                            Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, defaultDb, defaultV8,
+                                mixedStartCuts, defaultActive.State.WriterId!.Value, defaultActive.State.Revision, true, budget,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                                mixed: mixed with { Retained = defaultLegacy }));
+                            var defaultClosed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(defaultClosed.Matches); Assert.Null(defaultClosed.State.WriterId);
+                            Console.WriteLine("V8_RISK_DEFAULT_INDEPENDENT_PAIR_CLOSED DEFAULT_LIMITS PRIOR_PAIR_RETAINED");
+                        }
+                        await protocol.VerifyMixedAsync(mixedStartCuts, pin, enrollment, stockVolumePassword, phrase);
                         var actualActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
-                        var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
+                        var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, mixedStartCuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount, actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1137,6 +1168,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
                         var actualV8 = new LocalStorageProvider(Path.Combine(actualPair, V8QuiescedLocalPair.ObjectsDirectory));
                         await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
+                        if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                            await protocol.VerifyRetainedDefaultRiskAsync(independent, actualV8, actualLegacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                             await protocol.VerifyRetainedBoundariesAsync(independent, actualV8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
@@ -1270,6 +1303,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects,
                                 actualCuts, budget, liveRead.Token);
                             Assert.True(history.Report.Objects >= 1);
+                            Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
                             var historyReceipt = JsonSerializer.Deserialize<V8RetainedDeltaHistorySupplement.Report>(
                                 await File.ReadAllTextAsync(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ReceiptFile), liveRead.Token));
                             Assert.Equal(history.Report, historyReceipt);
@@ -1399,7 +1433,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
                                 actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
-                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: mixedStartCuts, requireSignedVolumeCreationProofs: true,
                                 mixed: mixed with { Retained = actualLegacy }));
                         }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
@@ -1520,6 +1554,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 finally { CryptographicOperations.ZeroMemory(groupKey); }
                             }
                             await protocol.VerifyRetainedLegacyAsync(finalPair.Legacy, finalDb);
+                            if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                                await protocol.VerifyRetainedDefaultRiskAsync(finalDb, finalPair.V8, finalPair.Legacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                             if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                                 await protocol.VerifyRetainedBoundariesAsync(finalDb, finalPair.V8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                             var previousProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(finalDb)
@@ -3494,6 +3530,69 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Console.WriteLine($"V8_STOPPED_CREDIT_USED_{(pg ? "PG" : "SQLITE")} RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH");
             }
             Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=4 stagedObjectRetained");
+
+            // A separate final stopped step. The earlier inventory, observation,
+            // credit and publication checks above preserved their original semantics.
+            // The only unrelated unbound body was injected by this disposable fixture.
+            string injectedKey = V8SequentialStagingService.ObjectKey(reservation, 2);
+            await using (var live = Open("src"))
+            {
+                Task<V8OfflineSequentialOrphanReclamation.Plan?> Prepare(bool stopped = true, bool retained = true)
+                    => V8OfflineSequentialOrphanReclamation.PrepareAsync(live, srcObjects, restoredPrior, priorObjects,
+                        priorCut, finalRestore, finalObjects, publishedCut, pin, reservation, stopped, retained);
+                Assert.True(await srcObjects.ExistsAsync(injectedKey));
+                Assert.Null(await Prepare());
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                // Remove only the test's deliberately injected unbound object, outside
+                // the reclamation service. It was never eligible for that service.
+                await srcObjects.DeleteAsync(injectedKey);
+                Assert.True(await V8OfflineSequentialAbandonment.ObserveAbsentAsync(srcObjects, injectedKey, default));
+                Assert.Null(await Prepare(stopped: false));
+                Assert.Null(await Prepare(retained: false));
+                var plan = Assert.IsType<V8OfflineSequentialOrphanReclamation.Plan>(await Prepare());
+                Assert.Single(plan.Inventory.Ordinals, o => o.State == V8OfflineSequentialAbandonment.InventoryState.VerifiedPresent);
+                Assert.Equal(stagedKey, plan.Inventory.Ordinals[0].ObjectKey);
+                Task<V8OfflineSequentialOrphanReclamation.Result> Reclaim(V8OfflineSequentialOrphanReclamation.Plan value,
+                    bool stopped = true, bool retained = true)
+                    => V8OfflineSequentialOrphanReclamation.ReclaimAsync(value, live, srcObjects, restoredPrior,
+                        priorObjects, finalRestore, finalObjects, stopped, retained);
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan, stopped: false));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan, retained: false));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused,
+                    await Reclaim(plan with { CurrentLogicalSha256 = new string('0', 64) }));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                // A changed prefix invalidates a previously valid deletion plan.
+                using (var injected = new MemoryStream(new byte[] { 9 }))
+                    Assert.True(await srcObjects.TryCreateImmutableAsync(injectedKey, injected));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                Assert.True(await srcObjects.ExistsAsync(injectedKey));
+                await srcObjects.DeleteAsync(injectedKey); // only the exact synthetic injection
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Reclaimed, await Reclaim(plan));
+                Assert.True(await V8OfflineSequentialAbandonment.ObserveAbsentAsync(srcObjects, stagedKey, default));
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.Refused, await Reclaim(plan)); // stale plan
+                var absentPlan = Assert.IsType<V8OfflineSequentialOrphanReclamation.Plan>(await Prepare());
+                Assert.True(absentPlan.Inventory.AllOrdinalsAbsent);
+                Assert.Equal(V8OfflineSequentialOrphanReclamation.Result.AlreadyAbsent, await Reclaim(absentPlan));
+                Assert.Equal(plan.CurrentLogicalSha256, absentPlan.CurrentLogicalSha256);
+                Assert.Equal(plan.Inventory.VerifiedCurrentReferenceSetSha256, absentPlan.Inventory.VerifiedCurrentReferenceSetSha256);
+                Assert.Equal(plan.Inventory.StillReservedCiphertextBytes, absentPlan.Inventory.StillReservedCiphertextBytes);
+                Assert.Equal(3, await live.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Assert.Equal(4, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.Equal(4, await live.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(4_194_659L, await live.Set<V8SequentialAdmissionRecord>().SumAsync(r => r.ReservedCiphertextBytes));
+                Console.WriteLine($"V8_STOPPED_ORPHAN_RECLAIM_{(pg ? "PG" : "SQLITE")} EXACT_ONE_DELETED UNKNOWN_STALE_REFUSED NO_CREDIT DB_UNCHANGED");
+            }
+            var reclaimedObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_orphan_reclaimed", 5)
+                : await CaptureAndRestoreSqlitePairAsync("seq_orphan_reclaimed", 5);
+            await using var reclaimedRestore = Open("seq_orphan_reclaimed");
+            await OpenPairAsync(reclaimedRestore, reclaimedObjects, g2, 2, sequentialEmptyReplacement: replacement);
+            await OpenPairAsync(finalRestore, finalObjects, g2, 2, sequentialEmptyReplacement: replacement);
+            await OpenPairAsync(restoredPrior, priorObjects, g1, 1);
+            Assert.False(await reclaimedObjects.ExistsAsync(stagedKey));
+            Assert.Equal(await V8StoppedNamedInitialLogicalCut.ComputeAsync(finalRestore, null, default),
+                await V8StoppedNamedInitialLogicalCut.ComputeAsync(reclaimedRestore, null, default));
+            Console.WriteLine($"V8_STOPPED_ORPHAN_RECLAIM_RESTORED_{(pg ? "PG" : "SQLITE")} G1_G2_AND_REPLACEMENT_FULL_SHA RETAINED_PAIRS_VERIFIED");
         }
 
         async Task<LocalStorageProvider> CaptureAndRestoreSqlitePairAsync(string phase, long revision)

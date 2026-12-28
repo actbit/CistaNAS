@@ -32,7 +32,7 @@ internal static class V8RetainedDeltaHistorySupplement
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(budget.PerVerificationTimeout);
         var stop = deadline.Token;
-        var refs = await EnumerateAsync(db, cuts, verifiedCurrent, budget, stop);
+        var refs = await EnumerateAsync(db, currentPair, cuts, verifiedCurrent, budget, stop);
         foreach (var item in refs)
         {
             stop.ThrowIfCancellationRequested();
@@ -64,12 +64,12 @@ internal static class V8RetainedDeltaHistorySupplement
         foreach (var cut in cuts)
             verified.Add(new(cut.Expected, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                 db, currentPair, cut.Expected, cut.IndependentlyPinnedOwner, stop, budget)));
-        var refs = await EnumerateAsync(db, cuts, verified, budget, stop);
+        var refs = await EnumerateAsync(db, currentPair, cuts, verified, budget, stop);
         var report = await VerifyReferencesAsync(supplement, refs, stop);
         return (report, refs.Select(r => r.Key).ToHashSet(StringComparer.Ordinal));
     }
 
-    private static async Task<Reference[]> EnumerateAsync(AppDbContext db,
+    private static async Task<Reference[]> EnumerateAsync(AppDbContext db, IStorageProvider currentPair,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
         IReadOnlyList<V8QuiescedLocalPair.VolumeReport> verifiedCurrent,
         V8PairVerificationBudget budget, CancellationToken ct)
@@ -78,6 +78,13 @@ internal static class V8RetainedDeltaHistorySupplement
         if (verifiedCurrent.Count != frozen.Length || frozen.Any(c =>
             !verifiedCurrent.Any(v => v.Expected == c.Expected && v.Report.ReferencedCiphertextSetSha256 is { Length: 64 })))
             throw new InvalidDataException("The exact complete verified current cut is required.");
+        // The verified v1 pair can also contain retained G1 and terminal
+        // objects; an unchanged G1 key subsequently overwritten must not be
+        // copied again into the supplement. Validate each overlapping binding.
+        var pairedInventory = await currentPair.ListAsync(null, ct);
+        var pairedKeys = pairedInventory.ToHashSet(StringComparer.Ordinal);
+        if (pairedKeys.Count != pairedInventory.Count || pairedKeys.Count != verifiedCurrent.Sum(v => v.Report.Objects))
+            throw new InvalidDataException("The current pair contains unverified or duplicate objects.");
         var refs = new Dictionary<string, Reference>(StringComparer.Ordinal);
         long total = checked(verifiedCurrent.Sum(v => v.Report.CiphertextBytes));
         if (total > budget.MaxCiphertextBytes)
@@ -113,6 +120,13 @@ internal static class V8RetainedDeltaHistorySupplement
                         throw new InvalidDataException("The current reference does not match its retained history.");
                 foreach (var item in retained.Values)
                 {
+                    if (pairedKeys.Contains(item.Key))
+                    {
+                        byte[] paired = await V8EncryptedObjectStaging.ReadVerifiedChunkAsync(currentPair, item.Key,
+                            new(0, item.Length, Convert.FromHexString(item.Sha256)), ct);
+                        CryptographicOperations.ZeroMemory(paired);
+                        continue;
+                    }
                     if (!refs.TryAdd(item.Key, item))
                         throw new InvalidDataException("A history key aliases an unrelated file or volume.");
                     total = checked(total + item.Length);

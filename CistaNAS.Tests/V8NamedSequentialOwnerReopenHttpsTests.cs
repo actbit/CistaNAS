@@ -3237,7 +3237,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.True(await client.MoveVerifiedOwnerFileAsync(session, beforeMove.AuthenticatedName!, next, login.Token));
                             }
                             else if (native)
+                            {
+                                var unrelated = expectedFiles.First(x => x.Key != source && x.Key != dest &&
+                                    !x.Key.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase));
+                                using var pinnedRead = File.OpenRead(Path.Combine(mount!, unrelated.Key));
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
                                 File.Move(Path.Combine(mount!, source), Path.Combine(mount!, dest));
+                                pinnedRead.Position = 0;
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Console.WriteLine("V8_NAMESPACE_RISK_NATIVE_FILE_MOVE_WITH_UNRELATED_PINNED_READ");
+                            }
                             else
                                 await projection.RenameAsync(source, dest, replace: true, login.Token);
                             expectedFiles.Remove(source, out var expected);
@@ -3451,8 +3460,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             if (projection is null) Assert.True(await client.UnlinkVerifiedOwnerFileAsync(session, proof, login.Token));
                             else if (native)
                             {
-                                File.Delete(Path.Combine(mount!, path));
-                                Assert.False(File.Exists(Path.Combine(mount!, path)));
+                                string target = Path.Combine(mount!, path);
+                                var unrelated = expectedFiles.First(x => x.Key != path);
+                                using (var conflicting = File.OpenRead(target))
+                                {
+                                    Assert.Equal(-1, NativeDifferentialUnlink(target));
+                                    Assert.Equal(SHA256.HashData(expectedFiles[path].Data), SHA256.HashData(conflicting));
+                                }
+                                using var pinnedRead = File.OpenRead(Path.Combine(mount!, unrelated.Key));
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                File.Delete(target);
+                                Assert.False(File.Exists(target));
+                                pinnedRead.Position = 0;
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Console.WriteLine("V8_NAMESPACE_RISK_NATIVE_UNLINK_UNRELATED_READ_OK_TARGET_OPEN_REFUSED");
                             }
                             else await projection.UnlinkAsync(path, login.Token);
                             expectedFiles.Remove(path);
@@ -3514,7 +3535,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(17, System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
                             Assert.Equal(-1, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, dirs[4], "SIDE.BIN"), 0));
                             Assert.Equal(17, System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+                            using (var conflicting = File.OpenRead(Path.Combine(mount!, destination)))
+                            {
+                                Assert.Equal(-1, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, destination), 0));
+                                Assert.Equal(SHA256.HashData(expectedFiles[destination].Data), SHA256.HashData(conflicting));
+                            }
+                            var unrelated = expectedFiles.First(x => x.Key != source && x.Key != destination);
+                            using var pinnedRead = File.OpenRead(Path.Combine(mount!, unrelated.Key));
+                            Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
                             Assert.Equal(0, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, destination), 0));
+                            pinnedRead.Position = 0;
+                            Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                            Console.WriteLine("V8_NAMESPACE_RISK_NATIVE_ATOMIC_REPLACE_UNRELATED_READ_OK_TARGET_OPEN_REFUSED");
                         }
                         else
                         {
@@ -3657,7 +3689,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             int i = dest.LastIndexOf('/');
                             var proposed = Sign(old, dest[(i + 1)..], i < 0 ? null : await Parent(dest[..i]));
                             if (projection is null) Assert.True(await client.MoveVerifiedOwnerDirectoryAsync(session, old, proposed, login.Token));
-                            else if (native) Directory.Move(Path.Combine(mount!, source), Path.Combine(mount!, dest));
+                            else if (native)
+                            {
+                                var unrelated = expectedFiles.First(x => !x.Key.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase)
+                                    && !x.Key.StartsWith(dest + "/", StringComparison.OrdinalIgnoreCase));
+                                using var pinnedRead = File.OpenRead(Path.Combine(mount!, unrelated.Key));
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Directory.Move(Path.Combine(mount!, source), Path.Combine(mount!, dest));
+                                pinnedRead.Position = 0;
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Console.WriteLine("V8_NAMESPACE_RISK_NATIVE_DIRECTORY_MOVE_WITH_UNRELATED_PINNED_READ");
+                            }
                             else await projection.RenameAsync(source, dest, true, login.Token);
                             string prefix = source + "/";
                             foreach (var dir in expectedDirectories.Where(d => d == source || d.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
@@ -3703,7 +3745,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 var proof = V8NamespaceRecords.SealDirectoryUnlink(prior, Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
                                 Assert.True(await client.UnlinkVerifiedOwnerDirectoryAsync(session, proof, login.Token));
                             }
-                            else if (native) Directory.Delete(Path.Combine(mount!, path), recursive: false);
+                            else if (native)
+                            {
+                                var unrelated = expectedFiles.First(x => !x.Key.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase));
+                                using var pinnedRead = File.OpenRead(Path.Combine(mount!, unrelated.Key));
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Directory.Delete(Path.Combine(mount!, path), recursive: false);
+                                pinnedRead.Position = 0;
+                                Assert.Equal(SHA256.HashData(unrelated.Value.Data), SHA256.HashData(pinnedRead));
+                                Console.WriteLine("V8_NAMESPACE_RISK_NATIVE_EMPTY_RMDIR_WITH_UNRELATED_PINNED_READ");
+                            }
                             else await projection.RmdirAsync(path, login.Token);
                             expectedDirectories.Remove(path);
                             Assert.DoesNotContain((await Listing()).Entries, e => e.RelativePath == path);

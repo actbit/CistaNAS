@@ -1067,6 +1067,23 @@ public sealed class V8SequentialCommittedStoreTests
                         await historyObjects.DeleteAsync("v8/fixture-extra", login.Token);
                         Assert.Equal(historyReport, (await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
                             g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token)).Report);
+                        Assert.Empty((await g3Objects.ListAsync()).Intersect(verifiedHistory.Keys, StringComparer.Ordinal));
+                        // The v1 verifier is a reference verifier and can coexist with
+                        // unrelated source objects. A staged supplement pair, however,
+                        // must have exactly its independently verified inventory.
+                        using (var unexpected = new MemoryStream(new byte[] { 1 }))
+                            Assert.True(await g3Objects.TryCreateImmutableAsync("v8/foreign-current-pair", unexpected, login.Token));
+                        Assert.Equal(g3Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g3Pair, g3Objects, g3Cut, pin, login.Token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
+                            g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token));
+                        var rejectedHistory = new LocalStorageProvider(Path.Combine(root.FullName, "rejected-delta-history"), enableImmutableCreate: true);
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8RetainedDeltaHistorySupplement.CopyAsync(g3Pair,
+                            storage, g3Objects, rejectedHistory, historyCuts, [new(g3Cut, g3Report)], V8PairVerificationBudget.Default, login.Token));
+                        Assert.Empty(await rejectedHistory.ListAsync());
+                        await g3Objects.DeleteAsync("v8/foreign-current-pair", login.Token);
+                        Assert.Equal(historyReport, (await V8RetainedDeltaHistorySupplement.VerifyAsync(g3Pair,
+                            g3Objects, historyObjects, historyCuts, V8PairVerificationBudget.Default, login.Token)).Report);
+                        Console.WriteLine($"V8_RETAINED_DELTA_SUPPLEMENT_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_EXACT_PAIR FOREIGN_CURRENT_REFUSED NO_COPY DISJOINT");
                         Console.WriteLine($"V8_RETAINED_DELTA_SUPPLEMENT_{(seaweed ? "PG_SEAWEED" : "SQLITE")} G2_FULL_SHA={Convert.ToHexString(nextSha)} EXACT_ONE_MISSING_KEY FOREIGN_REFUSED CURRENT_RECEIPT_UNCHANGED");
                         var current = await g3Pair.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == streamFile.FileId);
                         Assert.True(V8DeltaMarker.HasRetainedInitial(current.ObjectManifest));
