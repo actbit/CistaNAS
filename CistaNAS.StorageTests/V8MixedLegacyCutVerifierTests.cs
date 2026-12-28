@@ -25,6 +25,10 @@ public sealed class V8MixedLegacyCutVerifierTests
             var before = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(source, bytes);
             Assert.Equal(3, before.Objects); Assert.Equal(bytes, before.Bytes);
             Assert.Equal(before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restored, bytes));
+            // Qualification metadata is never accepted in detached retained copies.
+            await restored.WriteAsync(".v8-writer-admission.probe", new MemoryStream("V8P1"u8.ToArray()));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8MixedLegacyCutVerifier.ComputeObjectsAsync(restored, bytes));
+            await restored.DeleteAsync(".v8-writer-admission.probe");
             // An equal-size modification, removed object, and an extra name must all fail equality.
             byte[] changed = data[1].ToArray(); changed[0] ^= 1;
             await restored.WriteAsync(names[1], new MemoryStream(changed));

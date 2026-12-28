@@ -15,6 +15,7 @@ internal static class V8MixedLegacyCutVerifier
     internal sealed record Cut(string DatabaseSha256, string ObjectsSha256, int Objects, long Bytes);
     internal sealed record ObjectsCut(string Sha256, int Objects, long Bytes);
     private const int MaxObjects = 1_000_000;
+    private const string QualificationProbe = ".v8-writer-admission.probe";
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal static async Task<Cut> ComputeAsync(AppDbContext db, IStorageProvider objects, bool allWritersStopped,
@@ -105,7 +106,23 @@ internal static class V8MixedLegacyCutVerifier
         // A claim object is intentionally not part of the content cut. The
         // caller must compare its exact state independently on all live stores
         // and require absence on independent retained copies.
-        var ordered = keys.Where(k => !string.Equals(k, V8WriterStorageAdmission.Key, StringComparison.Ordinal))
+        // The compatible-S3 CAS qualification probe is reserved writer
+        // metadata, not a legacy object. Its random nonce changes at each
+        // qualification, so only omit its exact name after bounded validation.
+        // Detached retained copies must contain neither a probe nor a claim.
+        if (keys.Contains(QualificationProbe, StringComparer.Ordinal))
+        {
+            if (storage is not S3StorageProvider)
+                throw new InvalidDataException("A retained legacy copy contains a writer qualification probe.");
+            using var bytes = new MemoryStream(20);
+            using var bounded = new HashSink(20, bytes);
+            if (!await storage.CopyToAsync(QualificationProbe, bounded, ct)
+                || bytes.Length != 20 || !bytes.GetBuffer().AsSpan(0, 4).SequenceEqual("V8P1"u8)
+                || new Guid(bytes.GetBuffer().AsSpan(4, 16)) == Guid.Empty)
+                throw new InvalidDataException("Invalid legacy writer qualification probe.");
+        }
+        var ordered = keys.Where(k => !string.Equals(k, V8WriterStorageAdmission.Key, StringComparison.Ordinal)
+                && !string.Equals(k, QualificationProbe, StringComparison.Ordinal))
             .Order(StringComparer.Ordinal).ToArray();
         if (keys.Distinct(StringComparer.Ordinal).Count() != keys.Count || ordered.Any(k => !IsSafeKey(k)))
             throw new InvalidDataException("Invalid or duplicate legacy object key.");
@@ -125,7 +142,7 @@ internal static class V8MixedLegacyCutVerifier
         hash.AppendData(length); hash.AppendData(data);
     }
 
-    private sealed class HashSink(long maxRemaining) : Stream
+    private sealed class HashSink(long maxRemaining, Stream? destination = null) : Stream
     {
         private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         private long _length;
@@ -144,11 +161,16 @@ internal static class V8MixedLegacyCutVerifier
         {
             if (_finished || buffer.Length > maxRemaining - _length)
                 throw new InvalidDataException("Legacy object data exceeds the explicit verification budget.");
+            destination?.Write(buffer);
             _hash.AppendData(buffer); _length = checked(_length + buffer.Length);
         }
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            cancellationToken.ThrowIfCancellationRequested(); Write(buffer.Span); return ValueTask.CompletedTask;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_finished || buffer.Length > maxRemaining - _length)
+                throw new InvalidDataException("Legacy object data exceeds the explicit verification budget.");
+            if (destination is not null) await destination.WriteAsync(buffer, cancellationToken);
+            _hash.AppendData(buffer.Span); _length = checked(_length + buffer.Length);
         }
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
