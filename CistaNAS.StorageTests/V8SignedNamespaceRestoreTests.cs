@@ -1009,12 +1009,43 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.Equal(original, await retainedLegacy.ReadAsync(legacyName));
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(fresh));
                         Console.WriteLine("V8_MIXED_TRIPLE_CLAIM DISTINCT_BUCKETS SHARED_PG TORN_MARKER_REFUSED ORDINARY_EXCLUSIVE_REFUSED ACTIVE_RESTART_REFUSED STALE_LEGACY_REFUSED FRESH_JOINT_CLOSE");
-                        await protocol.VerifyMixedAsync(cuts, pin, enrollment, stockVolumePassword, phrase);
+                        var mixedStartCuts = cuts;
+                        if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                        {
+                            Assert.Null(nativeConnection);
+                            await protocol.VerifyDefaultRiskAsync(cuts, pin, enrollment, stockVolumePassword, phrase);
+                            var defaultActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(defaultActive.Matches); Assert.NotNull(defaultActive.State.WriterId);
+                            mixedStartCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
+                                allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
+                            Assert.Equal(cuts.Length + 1, mixedStartCuts.Length);
+                            string defaultDump = Path.Combine(root.FullName, "mixed-default-risk.dump");
+                            await using (var dumpOutput = File.Create(defaultDump))
+                                await ContainerAsync(null, dumpOutput, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                            await using var defaultInput = File.OpenRead(defaultDump);
+                            await using var defaultDb = await RestoreMulti(defaultInput, "mixed_default_risk", default);
+                            var defaultV8 = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-default-risk-v8"), enableImmutableCreate: true);
+                            string defaultLegacyPath = Path.Combine(root.FullName, "mixed-default-risk-v7");
+                            await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(defaultDb, liveV8, defaultV8, mixedStartCuts, default, budget);
+                            await V8MixedLegacyCutVerifier.CopyStoppedObjectsAsync(liveLegacy, defaultLegacyPath, legacyBudget);
+                            var defaultLegacy = new LocalStorageProvider(defaultLegacyPath);
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeAsync(candidate), await V8PostgreSqlLogicalCut.ComputeAsync(defaultDb));
+                            Assert.Equal(await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate), await V8PostgreSqlLogicalCut.ComputeLegacyAsync(defaultDb));
+                            await protocol.VerifyRetainedDefaultRiskAsync(defaultDb, defaultV8, defaultLegacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
+                            Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, defaultDb, defaultV8,
+                                mixedStartCuts, defaultActive.State.WriterId!.Value, defaultActive.State.Revision, true, budget,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                                mixed: mixed with { Retained = defaultLegacy }));
+                            var defaultClosed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(defaultClosed.Matches); Assert.Null(defaultClosed.State.WriterId);
+                            Console.WriteLine("V8_RISK_DEFAULT_INDEPENDENT_PAIR_CLOSED DEFAULT_LIMITS PRIOR_PAIR_RETAINED");
+                        }
+                        await protocol.VerifyMixedAsync(mixedStartCuts, pin, enrollment, stockVolumePassword, phrase);
                         var actualActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
-                        var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
+                        var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, mixedStartCuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount, actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1129,6 +1160,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var actualLegacy = new LocalStorageProvider(Path.Combine(actualPair, "legacy-objects"));
                         var actualV8 = new LocalStorageProvider(Path.Combine(actualPair, V8QuiescedLocalPair.ObjectsDirectory));
                         await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
+                        if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                            await protocol.VerifyRetainedDefaultRiskAsync(independent, actualV8, actualLegacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                             await protocol.VerifyRetainedBoundariesAsync(independent, actualV8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
@@ -1277,7 +1310,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
                                 actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
-                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
+                                explicitlyQualifyCompatibleS3: true, priorPinnedCuts: mixedStartCuts, requireSignedVolumeCreationProofs: true,
                                 mixed: mixed with { Retained = actualLegacy }));
                         }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
@@ -1398,6 +1431,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 finally { CryptographicOperations.ZeroMemory(groupKey); }
                             }
                             await protocol.VerifyRetainedLegacyAsync(finalPair.Legacy, finalDb);
+                            if (V8MixedStockProtocolQualification.DefaultRiskRequested)
+                                await protocol.VerifyRetainedDefaultRiskAsync(finalDb, finalPair.V8, finalPair.Legacy, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                             if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                                 await protocol.VerifyRetainedBoundariesAsync(finalDb, finalPair.V8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                             var previousProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(finalDb)

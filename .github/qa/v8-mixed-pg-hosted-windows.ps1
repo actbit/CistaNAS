@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -128,6 +128,10 @@ try {
     if (-not $native.Success -or -not $restored.Success -or $native.Groups[1].Value -ne $restored.Groups[1].Value -or $restored.Groups[1].Value -ne "C25D5EA444B5192BEEBACCC7F4E8CB485A86572DD8D68A42353EA2F9B16C9851") {
         throw 'Mixed native and independent restore full SHA must agree.'
     }
+    & dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build -c Release --filter 'FullyQualifiedName=CistaNAS.Tests.V8DokanManagedReadOnlyTests.NormalResolvedOwnerSessionNativeDriverRandomCreateMoveDeleteAndReopen' --logger 'trx;LogFileName=namespace-native-dokan.trx' --results-directory $results
+    if ($LASTEXITCODE -ne 0) { throw 'Native unrelated-handle namespace qualification failed.' }
+    $namespaceNative = Get-Content (Join-Path $results 'namespace-native-dokan.trx') -Raw
+    if (-not $namespaceNative.Contains('V8_NAMESPACE_RISK_DOKAN_NATIVE_MOVE_REPLACE_UNLINK_UNRELATED_PINNED_READ')) { throw 'No native unrelated-handle namespace proof.' }
     Write-Output 'QA_HOSTED_WINDOWS_NATIVE_MIXED_AND_STRICT_PG_DOKAN_PASS'
 }
 finally {
