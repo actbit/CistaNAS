@@ -226,10 +226,10 @@ internal static class V8OfflineNamedInitialRecoveryInspection
             v.DeploymentId == row.DeploymentId && v.VolumeId == row.VolumeId
             && v.KeyEpoch == row.KeyEpoch && v.OwnerId == row.OwnerId && !v.IsRetired
             && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion, ct);
-        if (authority is null) return false;
+        if (authority?.CatalogRevision is not long revision || revision < 0) return false;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, row.DeploymentId, row.OwnerId, ct);
         return card is not null && await VerifyTerminalAsync(db, row,
-            new(row.DeploymentId, row.VolumeId, row.KeyEpoch, authority.CatalogRevision),
+            new(row.DeploymentId, row.VolumeId, row.KeyEpoch, revision),
             new(row.OwnerId, card.Fingerprint), ct) is not null;
     }
 
