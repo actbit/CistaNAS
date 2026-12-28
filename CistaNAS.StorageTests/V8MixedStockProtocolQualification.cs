@@ -417,6 +417,227 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
+    internal static bool DefaultRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DEFAULT") == "1";
+    private Guid? _defaultRiskVolume;
+    internal int DefaultRiskVolumeCount => _defaultRiskVolume.HasValue ? 1 : 0;
+    private const int DefaultRiskLimit = 16 * 1024 * 1024;
+    private static readonly BoundaryCase[] DefaultRisks =
+    [
+        new("R-009", DefaultRiskLimit - 1, 109), new("R-010", DefaultRiskLimit, 110),
+        new("R-158-a", 4096, 158), new("R-158-b", 4097, 159)
+    ];
+    private readonly Dictionary<string, string> _legacyRiskIds = [];
+    private static string LegacyRiskName(BoundaryCase item) => "v7-" + item.Name;
+    private static byte[] LegacyRiskBytes(BoundaryCase item)
+    {
+        byte[] bytes = new byte[item.Length];
+        PatternSource.Fill(bytes, 0, item.Seed, 1);
+        return bytes;
+    }
+
+    internal Task VerifyDefaultRiskAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
+        V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] volumePassword, byte[] phrase)
+        => RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+        {
+            Assert.Equal("true", Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+            Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
+            // Actual canonical V7 chunk protocol on the same server, including
+            // one authenticated empty chunk. The old seeded V7 file is retained.
+            await api.MountV7GroupAsync(GroupName, ct);
+            foreach (var item in SmallBoundaries)
+            {
+                byte[] expected = LegacyRiskBytes(item);
+                string id = await WriteLegacyAsync(api, LegacyRiskName(item), expected, ct);
+                Assert.True(_legacyRiskIds.TryAdd(item.Id, id));
+            }
+            string legacyLogin = await api.LoginAsync(_owner, _login, ct);
+            api.SetToken(legacyLogin);
+            await api.MountV7GroupAsync(GroupName, ct);
+            foreach (var item in SmallBoundaries)
+            {
+                byte[] expected = LegacyRiskBytes(item);
+                string id = _legacyRiskIds[item.Id];
+                var entry = Assert.Single((await api.ListEntriesAsync(VolumeName, ct)).Files, x => x.FileId == id);
+                Assert.Equal(E2eeCrypto.ComputeChunkCount(expected.Length, 1048576), entry.ChunkCount);
+                Assert.Equal(E2eeCrypto.ComputeEncryptedLength(expected.Length, 1048576), entry.EncryptedLength);
+                await VerifyLegacyAsync(api, id, LegacyRiskName(item), expected, ct);
+                Console.WriteLine($"V7_RISK_BOUNDARY_LIVE ID={item.Id} BYTES={item.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))} CHUNKS={entry.ChunkCount} RELOGIN");
+            }
+            await VerifyLegacyAsync(api, _firstId!, "old-before-v8.bin", _first, ct);
+            await VerifyRecipientAsync(origin, trust, _first, ct);
+
+            using var observed = new MixedWriterObserver(trust());
+            using var client = new CistaNasV8SigningIdentityClient(origin, legacyLogin, observed);
+            var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+            var session = client.BindOwnerVolumes(identity, _deployment, pin);
+            Guid volumeId = Guid.NewGuid();
+            var creation = client.PrepareSignedOwnerVolume(session, volumeId, volumePassword, phrase);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await client.CreateSignedOwnerVolumeAsync(session, creation, ct));
+            var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ConfirmCreatedSignedOwnerVolumeAsync(session, creation, ct));
+            _defaultRiskVolume = volumeId;
+            using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+            byte[] key = unlock.Borrow().ToArray();
+            byte[] basis = Argon2idKdf.Derive(phrase, enrollment.Salt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+            try
+            {
+                var first = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+                Assert.Equal(4, first.InitialRootLimit); Assert.Equal(4, first.AvailableInitialRoots);
+                Assert.Equal(DefaultRiskLimit, first.MaxNewPlainLength);
+                async Task DenyAsync(string riskId, long length, V8InitialCapacityFailure failure)
+                {
+                    var before = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+                    var cut = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, enrollment.Card, volumeId, 1, key, ct, 0, ct));
+                    int writes = observed.Writes, stages = observed.Stages;
+                    using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, pin);
+                    var rejected = await Assert.ThrowsAsync<V8InitialCapacityException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                        session, volume, enrollment.Card, riskId.ToLowerInvariant() + "-denied.bin", length,
+                        null, null, 0, key, signer, ct, ct));
+                    Assert.Equal(failure, rejected.Failure);
+                    Assert.Equal(before.AvailableInitialRoots, rejected.AvailableRoots); Assert.Equal(4, rejected.RootLimit);
+                    Assert.Equal(DefaultRiskLimit, rejected.MaxBytes); Assert.Equal(length, rejected.RequestedBytes);
+                    Assert.Equal(writes, observed.Writes); Assert.Equal(stages, observed.Stages);
+                    var after = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+                    Assert.Equal(before.AvailableInitialRoots, after.AvailableInitialRoots);
+                    var same = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, enrollment.Card, volumeId, 1, key, ct, 0, ct));
+                    Assert.Equal(cut.CatalogRevision, same.CatalogRevision);
+                    Assert.Equal(cut.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope),
+                        same.Entries.OrderBy(e => e.RelativePath).Select(e => e.FileScope));
+                    Console.WriteLine($"V8_RISK_DEFAULT_REFUSED ID={riskId} BYTES={length} ROOTS={before.AvailableInitialRoots}/4 NO_BODY_NO_WRITE_NO_RESERVATION");
+                }
+                int savedCount = 0;
+                foreach (var item in DefaultRisks)
+                {
+                    using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, pin);
+                    using var draft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume, enrollment.Card,
+                        item.Name, item.Length, null, null, 0, key, signer, ct, ct);
+                    using var body = new PatternSource(item.Length, item.Seed, 1);
+                    int before = observed.Stages;
+                    var saved = await draft.SaveAsync(body, ct);
+                    Assert.Equal(1, saved.ContentGeneration); Assert.Equal(item.Length, body.BytesRead);
+                    int stages = observed.Stages - before;
+                    Assert.Equal(Math.Max(1, (item.Length + 1048575) / 1048576), stages);
+                    Assert.True(_boundaryResults.TryAdd(item.Id, (saved.File.FileId, BoundaryOracleSha(item), stages)));
+                    savedCount++;
+                    var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(session, volumeId, ct));
+                    Assert.Equal(4 - savedCount, capacity.AvailableInitialRoots);
+                    Assert.Equal(DefaultRiskLimit, capacity.MaxNewPlainLength);
+                    if (savedCount == 2)
+                        await DenyAsync("R-011", DefaultRiskLimit + 1L, V8InitialCapacityFailure.FileTooLarge);
+                }
+                await DenyAsync("R-159", 1, V8InitialCapacityFailure.NoReservationSlots);
+                Console.WriteLine("V8_RISK_DEFAULT_LIVE ID=R-158 ROOTS=4/4 CHARGED_REMAINING_ZERO");
+            }
+            finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(basis); }
+
+            string readToken = await api.LoginAsync(_owner, _login, ct);
+            using var readClient = new CistaNasV8SigningIdentityClient(origin, readToken, trust());
+            var readIdentity = Assert.IsType<V8OwnSigningIdentity>(await readClient.GetOwnAsync(ct));
+            var readSession = readClient.BindOwnerVolumes(readIdentity, _deployment, pin);
+            var reopened = Assert.IsType<V8OwnOwnerVolume>(await readClient.ReadOwnOwnerVolumeAsync(readSession, volumeId, ct));
+            using var reopenedKey = V8OwnerPasswordBootstrap.Open(reopened.Scope, reopened.PasswordWrap, volumePassword);
+            byte[] group = reopenedKey.Borrow().ToArray();
+            try
+            {
+                var names = Assert.IsType<V8VerifiedNamespace>(await readClient.ListVerifiedOwnerNamespaceAsync(readSession,
+                    enrollment.Card, volumeId, 1, group, ct, 0, ct));
+                Assert.Equal(4, names.Entries.Count);
+                foreach (var item in DefaultRisks)
+                {
+                    var entry = Assert.Single(names.Entries, x => x.RelativePath == item.Name);
+                    var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                    Assert.Equal(_boundaryResults[item.Id].FileId, scope.File.FileId);
+                    using var reader = await readClient.OpenVerifiedOwnerPinnedFileAsync(readSession, scope, entry.VerifiedMetadata!, group, ct, ct,
+                        allowAuthenticatedRamCache: true);
+                    string sha = await ReadBoundaryAsync(reader, item, ct);
+                    Assert.Equal(_boundaryResults[item.Id].Sha, sha);
+                    Console.WriteLine($"V8_RISK_DEFAULT_LIVE ID={item.Id} BYTES={item.Length} SHA={sha} STAGES={_boundaryResults[item.Id].Stages} RELOGIN");
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }, defaultInitialProfile: true);
+
+    internal async Task VerifyRetainedDefaultRiskAsync(AppDbContext restored, IStorageProvider objects, IStorageProvider legacyObjects,
+        V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] volumePassword, CancellationToken ct)
+    {
+        Guid volumeId = Assert.IsType<Guid>(_defaultRiskVolume);
+        var proof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored).ReadVerifiedCreationAsync(_deployment, volumeId, pin, ct));
+        using var unlock = V8OwnerPasswordBootstrap.Open(proof.Proof.Scope, proof.PasswordWrap, volumePassword);
+        byte[] key = unlock.Borrow().ToArray();
+        try
+        {
+            var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(restored, objects)
+                .ListAsync(_deployment, volumeId, 1, _owner, null, ct));
+            var names = V8NamespaceProjection.Open(snapshot, _deployment, volumeId, 1, pin, card, key);
+            Assert.Equal(4, names.Entries.Count);
+            Assert.Equal(4, await restored.Set<V8SequentialAdmissionRecord>().CountAsync(r => r.DeploymentId == _deployment && r.VolumeId == volumeId, ct));
+            Assert.DoesNotContain(names.Entries, e => e.RelativePath is "r-011-denied.bin" or "r-159-denied.bin");
+            foreach (var item in DefaultRisks)
+            {
+                var entry = Assert.Single(names.Entries, x => x.RelativePath == item.Name);
+                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(_boundaryResults[item.Id].FileId, scope.File.FileId);
+                Assert.Equal(1, scope.ContentGeneration);
+                var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored)
+                    .DescribeNamedOwnForAccountAsync(scope, _owner, ct));
+                Assert.Equal(_boundaryResults[item.Id].Stages, descriptor.Objects.Count);
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek, key,
+                    descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, layout, key, async (request, dst, token) =>
+                {
+                    byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), token));
+                    bytes.AsSpan().CopyTo(dst.Span); return new(request, bytes.Length);
+                }, ct, allowAuthenticatedRamCache: true);
+                string sha = await ReadBoundaryAsync(reader, item, ct);
+                Assert.Equal(_boundaryResults[item.Id].Sha, sha);
+                Console.WriteLine($"V8_RISK_DEFAULT_RESTORED ID={item.Id} BYTES={item.Length} SHA={sha} OBJECTS={descriptor.Objects.Count}");
+            }
+            Console.WriteLine("V8_RISK_DEFAULT_RESTORED ID=R-011, R-159 ABSENT OLD_SHA_EQUAL ID=R-158 FOUR_CHARGES");
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+
+        Assert.True(await restored.Groups.AsNoTracking().AnyAsync(g => g.GroupName == GroupName && g.OwnerUser == _owner
+            && g.Members.Any(m => m.Username == Recipient), ct));
+        var header = Assert.IsType<CistaNAS.Web.Volume.VolumeHeader>(await new VolumeMetadataStore(legacyObjects).LoadAsync(VolumeName));
+        Assert.True(header.RequiresV7GroupTransport);
+        var recipientWrap = header.UserKeys[Recipient].WrappedMasterKey;
+        byte[] recipientKey = E2eeCrypto.MlKemUnwrap(recipientWrap.Nonce, recipientWrap.Ciphertext, recipientWrap.Tag,
+            Assert.IsType<byte[]>(recipientWrap.KemCiphertext), _recipientSeed!);
+        try
+        {
+            Assert.Equal(_legacyMaster, recipientKey);
+            byte[] data = Assert.IsType<byte[]>(await legacyObjects.ReadAsync(VolumeName + "/catalog-e2ee.json", ct));
+            var catalog = Assert.IsType<CistaNAS.Web.Models.E2eeCatalog>(JsonSerializer.Deserialize<CistaNAS.Web.Models.E2eeCatalog>(data,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }));
+            foreach (var item in SmallBoundaries)
+            {
+                var id = _legacyRiskIds[item.Id];
+                var entry = catalog.Files[id]; Assert.False(entry.UploadPending);
+                Assert.Equal(LegacyRiskName(item), E2eeCrypto.DecryptFilename(entry.EncryptedName, recipientKey));
+                Assert.Equal(E2eeCrypto.ComputeChunkCount(item.Length, 1048576), entry.ChunkCount);
+                Assert.Equal(E2eeCrypto.ComputeEncryptedLength(item.Length, 1048576), entry.EncryptedLength);
+                using var clear = new MemoryStream();
+                byte[]? salt = null, fileKey = null;
+                try
+                {
+                    for (int i = 0; i < entry.ChunkCount; i++)
+                    {
+                        string objectId = entry.ChunkObjectIds.Count > i && !string.IsNullOrEmpty(entry.ChunkObjectIds[i]) ? entry.ChunkObjectIds[i] : id;
+                        byte[] chunk = Assert.IsType<byte[]>(await new S3ChunkStore(legacyObjects).ReadChunkAsync(VolumeName, objectId, i));
+                        if (i == 0) { salt = chunk.AsSpan(0, 16).ToArray(); fileKey = E2eeCrypto.DeriveFileKey(recipientKey, salt); }
+                        byte[] plain = E2eeCrypto.DecryptChunk(chunk, fileKey!, i, salt!, entry.ChunkRevisions.Count > i ? entry.ChunkRevisions[i] : 0,
+                            E2eeCrypto.ChunkAlgorithm(true));
+                        clear.Write(plain); CryptographicOperations.ZeroMemory(plain);
+                    }
+                    var expected = LegacyRiskBytes(item);
+                    Assert.Equal(expected, clear.ToArray());
+                    Console.WriteLine($"V7_RISK_BOUNDARY_RESTORED ID={item.Id} BYTES={item.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))} CHUNKS={entry.ChunkCount} RECIPIENT_KEY");
+                }
+                finally { if (fileKey is not null) CryptographicOperations.ZeroMemory(fileKey); }
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(recipientKey); }
+    }
+
     // Opt-in, synthetic, ordinary HTTPS risk-ledger boundary qualification.
     internal static bool BoundaryQualificationRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_BOUNDARIES") == "1";
     private Guid? _boundarySmallVolume, _boundaryLargeVolume;
@@ -916,9 +1137,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         var chunks = new List<byte[]>();
         try
         {
-            for (int offset = 0; offset < data.Length; offset += chunkSize)
+            int count = E2eeCrypto.ComputeChunkCount(data.Length, chunkSize);
+            for (int ordinal = 0; ordinal < count; ordinal++)
+            {
+                int offset = ordinal * chunkSize;
                 chunks.Add(E2eeCrypto.EncryptChunk(data.AsSpan(offset, Math.Min(chunkSize, data.Length - offset)).ToArray(),
-                    key, chunks.Count, salt, chunks.Count == 0, algorithm: E2eeCrypto.ChunkAlgorithm(true)));
+                    key, ordinal, salt, ordinal == 0, algorithm: E2eeCrypto.ChunkAlgorithm(true)));
+            }
+            Assert.Equal(E2eeCrypto.ComputeEncryptedLength(data.Length, chunkSize), chunks.Sum(x => (long)x.Length));
         }
         finally { CryptographicOperations.ZeroMemory(key); }
         var (id, lease) = await api.CreateFileAsync(VolumeName, E2eeCrypto.EncryptFilename(name, _legacyMaster),
@@ -1016,7 +1242,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     }
 
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise)
+        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false)
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
@@ -1025,7 +1251,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
             mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested ? 6 : 4));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
         var ct = timeout.Token;
         string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;
@@ -1077,8 +1303,16 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             env[mode + "ListenAddress"] = "127.0.0.1";
             env[mode + "ListenPort"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             env[mode + "CertificatePath"] = pfx; env[mode + "CertificatePassword"] = pfxPassword;
-            env[mode + "MaxRetainedInitialRoots"] = PracticalRoots.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            env[mode + "MaxInitialFileBytes"] = PracticalMaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (defaultInitialProfile)
+            {
+                env.Remove(mode + "MaxRetainedInitialRoots");
+                env.Remove(mode + "MaxInitialFileBytes");
+            }
+            else
+            {
+                env[mode + "MaxRetainedInitialRoots"] = PracticalRoots.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                env[mode + "MaxInitialFileBytes"] = PracticalMaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
             env[mode + "VerificationMaxCiphertextBytes"] = "68719476736";
             env[mode + "VerificationTimeoutSeconds"] = "120";
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;
