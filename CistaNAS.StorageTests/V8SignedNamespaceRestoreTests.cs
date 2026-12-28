@@ -997,7 +997,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, cuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3, actualCuts.Length);
+                        Assert.Equal(protocol.BrowserVolume.HasValue ? 4 : 3, actualCuts.Length);
                         if (nativeConnection is not null)
                         {
                             // Native isolated PG tools are actual official binaries;
@@ -1129,6 +1129,41 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Console.WriteLine("V8_MIXED_RETAINED_V8_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
                         }
                         finally { CryptographicOperations.ZeroMemory(restoredGroup); }
+#if CISTANAS_PG_BROWSER_QA
+                        Guid browserVolume = Assert.IsType<Guid>(protocol.BrowserVolume);
+                        var browserProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
+                            .ReadVerifiedCreationAsync(deployment, browserVolume, pin, liveRead.Token));
+                        using (var browserKey = V8OwnerPasswordBootstrap.Open(browserProof.Proof.Scope, browserProof.PasswordWrap, stockVolumePassword))
+                        {
+                            byte[] groupKey = browserKey.Borrow().ToArray();
+                            try
+                            {
+                                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independent, actualV8)
+                                    .ListAsync(deployment, browserVolume, 1, owner, null, liveRead.Token));
+                                var names = V8NamespaceProjection.Open(snapshot, deployment, browserVolume, 1, pin, enrollment.Card, groupKey);
+                                var entry = Assert.Single(names.Entries, e => e.RelativePath == V8MixedStockBrowserQualification.FileName);
+                                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                                var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
+                                    .DescribeNamedOwnForAccountAsync(scope, owner, liveRead.Token));
+                                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek, groupKey,
+                                    descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                using var reader = V8PinnedFileReader.Open(scope, layout, groupKey, async (request, dst, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await actualV8.ReadAsync(V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
+                                    body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                }, liveRead.Token);
+                                byte[] read = new byte[V8MixedStockBrowserQualification.Oracle.Length]; int offset = 0;
+                                while (offset < read.Length)
+                                {
+                                    int count = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token);
+                                    Assert.InRange(count, 1, read.Length - offset); offset += count;
+                                }
+                                Assert.Equal(V8MixedStockBrowserQualification.Oracle, read);
+                                Console.WriteLine("V8_MIXED_BROWSER_RESTORED_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
+                            }
+                            finally { CryptographicOperations.ZeroMemory(groupKey); }
+                        }
+#endif
                         Assert.True(await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8, independent,
                             actualV8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
                             explicitlyQualifyCompatibleS3: true, priorPinnedCuts: cuts, requireSignedVolumeCreationProofs: true,
