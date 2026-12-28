@@ -1128,7 +1128,8 @@ jobs:
           path: artifacts/test-results/*.trx
           retention-days: 14
 
-  object-storage-and-postgres:
+  storage-general:
+    name: Storage general and stopped inventory
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -1185,370 +1186,6 @@ jobs:
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
           grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
-      - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
-        shell: bash
-        run: |
-          set -euo pipefail
-          pg="" seaweed=""
-          cleanup() {
-            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
-            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
-          }
-          trap cleanup EXIT
-          password="$(openssl rand -hex 24)"
-          access="fixture-$(openssl rand -hex 12)"
-          secret="fixture-$(openssl rand -hex 24)"
-          echo "::add-mask::$password"
-          echo "::add-mask::$access"
-          echo "::add-mask::$secret"
-          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
-            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
-            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
-          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
-            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
-            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
-            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
-          for attempt in {1..30}; do
-            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
-          probe() {
-            docker run --rm --network "container:$seaweed" \
-              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
-              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
-              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
-              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
-          }
-          for attempt in {1..30}; do
-            if probe; then break; fi
-            sleep 2
-          done
-          probe
-          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
-          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
-          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
-          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
-          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
-          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
-          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg-seaweed.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/sequential-pg-seaweed.trx
-          grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg-seaweed.trx
-          docker exec "$pg" createdb -U fixture sequential_store_fixture_large
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedSequentialRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-large-pg-seaweed.trx" \
-            --results-directory artifacts/test-results
-          grep -E 'V8_SEQ_LARGE_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/sequential-large-pg-seaweed.trx
-          grep -E 'V8_SEQ_LARGE_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/storage.trx
-          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE PG' artifacts/test-results/sequential-large-pg-seaweed.trx
-          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE SQLITE' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_fixture_delta_large
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=differential-large-pg-seaweed.trx" \
-            --results-directory artifacts/test-results
-          grep -E 'V8_DELTA_LARGE_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED' artifacts/test-results/differential-large-pg-seaweed.trx
-          grep -E 'V8_DELTA_LARGE_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_fixture_overlay
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeOverlayRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=overlay-pg-seaweed.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_DELTA_OVERLAY_DURABLE_EXACT_RETRY_CHANGED_DENIED_AAD_DENIED_QUOTA_DENIED_PENDING_PAIR_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
-          grep -E 'V8_DELTA_OVERLAY_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
-          grep -E 'V8_DELTA_OVERLAY_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_abandon_overlay
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedOverlayAbandonmentRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=overlay-abandon-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/overlay-abandon-pg.trx
-          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/storage.trx
-          grep -E 'V8_OVERLAY_ABANDONMENT_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/overlay-abandon-pg.trx
-          grep -E 'V8_OVERLAY_ABANDONMENT_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_abandon_draft
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDraftAbandonmentRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=draft-abandon-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_DRAFT_ABANDON_STANDALONE_G2_RESTORE_BOUND_AND_UNBOUND_RETAINED' artifacts/test-results/draft-abandon-pg.trx
-          grep -F 'V8_DRAFT_ABANDON_STANDALONE_G2_RESTORE_BOUND_AND_UNBOUND_RETAINED' artifacts/test-results/storage.trx
-          grep -F 'V8_DRAFT_ABANDON_COMBINED_G2_RESTORE_OVERLAY_AND_DRAFT_REPLAY_TAMPER_DENIED' artifacts/test-results/draft-abandon-pg.trx
-          grep -F 'V8_DRAFT_ABANDON_COMBINED_G2_RESTORE_OVERLAY_AND_DRAFT_REPLAY_TAMPER_DENIED' artifacts/test-results/storage.trx
-          grep -E 'V8_DRAFT_ABANDON_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 DRAFTS=2 CHUNKS=4 OVERLAYS=2 NO_CREDIT' artifacts/test-results/draft-abandon-pg.trx
-          grep -E 'V8_DRAFT_ABANDON_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 DRAFTS=2 CHUNKS=4 OVERLAYS=2 NO_CREDIT' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_abandon_admission
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAdmissionAbandonmentRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=admission-abandon-pg.trx" \
-            --results-directory artifacts/test-results
-          for generation in 2 3; do
-            grep -F "V8_ADMISSION_ABANDON_G${generation}_RESTORE_MISSING_BODY_REPLAY_TAMPER_DENIED" artifacts/test-results/admission-abandon-pg.trx
-            grep -F "V8_ADMISSION_ABANDON_G${generation}_RESTORE_MISSING_BODY_REPLAY_TAMPER_DENIED" artifacts/test-results/storage.trx
-          done
-          grep -E 'V8_ADMISSION_ABANDON_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/admission-abandon-pg.trx
-          grep -E 'V8_ADMISSION_ABANDON_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_expanded_changed
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-changed-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/expanded-changed-pg.trx
-          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/storage.trx
-          grep -E 'V8_DELTA_EXPANDED_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/expanded-changed-pg.trx
-          grep -E 'V8_DELTA_EXPANDED_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/storage.trx
-          docker exec "$pg" createdb -U fixture sequential_store_multi_delta
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedTwoNamedDifferentialFilesRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-delta-pg.trx" \
-            --results-directory artifacts/test-results
-          for evidence in '673C72A3BBC1661EB742E4FDF02D3503E75F02C24B2B202F7DA572ADC6104011 BYTES=5242899 G4' 'DADBC977B4A00E5C815FB7A3279D4AAB31D8FAE1255331E924C4BE8A367A5724 BYTES=5242776 G3'; do
-            grep -F "V8_DELTA_MULTI_PG_SEAWEED_RESTORED_FULL_SHA $evidence" artifacts/test-results/multi-delta-pg.trx
-            grep -F "V8_DELTA_MULTI_SQLITE_RESTORED_FULL_SHA $evidence" artifacts/test-results/storage.trx
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_many_roots
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=many-roots-pg.trx" \
-            --results-directory artifacts/test-results
-          for evidence in '673C72A3BBC1661EB742E4FDF02D3503E75F02C24B2B202F7DA572ADC6104011 BYTES=5242899 G4' 'DADBC977B4A00E5C815FB7A3279D4AAB31D8FAE1255331E924C4BE8A367A5724 BYTES=5242776 G3' 'B681E72ECAD662C62E9613E386396DBDF5B8A12A312C5779B0C7582F574BE2CD BYTES=2097189 G3' 'F4DD204B1F50FE7E31CE5FFDF117DA5D54D71F4D3818B345915C7E0F6C0396B5 BYTES=3145765 G3'; do
-            grep -F "V8_BOOTSTRAP_FOUR_PG_SEAWEED_RESTORED_FULL_SHA $evidence" artifacts/test-results/many-roots-pg.trx
-            grep -F "V8_BOOTSTRAP_FOUR_SQLITE_RESTORED_FULL_SHA $evidence" artifacts/test-results/storage.trx
-          done
-          for report in artifacts/test-results/many-roots-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_BOOTSTRAP_STORAGE_DEFAULT_THIRD_BYTE_FIFTH_DENIED FOUR_ROOTS NO_CREDIT' "$report"
-            grep -F 'V8_BOOTSTRAP_STORAGE_ALTERED_ROOT_RECEIPT_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_nested_hierarchy
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedHierarchyRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=nested-hierarchy-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_HIERARCHY_PG_SEAWEED_DEPTH16_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/nested-hierarchy-pg.trx
-          grep -F 'V8_HIERARCHY_SQLITE_DEPTH16_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/nested-hierarchy-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_HIERARCHY_DEPTH17_MISSING_ALIAS_LEGACY_AND_SIGNED_CYCLE_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_file_moves
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRepeatedFileMovesRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=file-moves-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_MOVES_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/file-moves-pg.trx
-          grep -F 'V8_MOVES_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/file-moves-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_MOVES_ALTERED_INTERMEDIATE_RECEIPT_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_file_unlinks
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedFileUnlinksRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=file-unlinks-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_UNLINK_PG_SEAWEED_TERMINAL_RETAINED_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/file-unlinks-pg.trx
-          grep -F 'V8_UNLINK_SQLITE_TERMINAL_RETAINED_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/file-unlinks-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_UNLINK_G1_G2_G3_HIDDEN_RECREATED_SUBSTITUTED_FRAME_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_directory_mutations
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDirectoryMutationsRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=directory-mutations-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_DIRECTORY_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/directory-mutations-pg.trx
-          grep -F 'V8_DIRECTORY_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
-          grep -F 'V8_CASE_RENAME_PG_SEAWEED_SIGNED_HISTORY_RESTORED' artifacts/test-results/directory-mutations-pg.trx
-          grep -F 'V8_CASE_RENAME_SQLITE_SIGNED_HISTORY_RESTORED' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/directory-mutations-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_DIRECTORY_OLD_SCHEMA_UPGRADE_PRESERVED_DOWNGRADE_DENIED' "$report"
-            grep -F 'V8_DIRECTORY_CYCLE_DESCENDANT_DEPTH_STALE_NONEMPTY_TAMPER_DENIED' "$report"
-            grep -F 'V8_DIRECTORY_PENDING_INITIAL_ADMISSION_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_atomic_replace
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAtomicFileReplacementRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=atomic-replace-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_ATOMIC_REPLACE_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/atomic-replace-pg.trx
-          grep -F 'V8_ATOMIC_REPLACE_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/atomic-replace-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_ATOMIC_REPLACE_STALE_ROLLBACK_EXACT_REPLAY_TAMPER_DOWNGRADE_DENIED' "$report"
-            grep -F 'V8_ATOMIC_REPLACE_HIDDEN_TARGET_FULL_SHA_RETAINED_NO_CREDIT' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_stream
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamingRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-stream-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_INITIAL_STREAM_PG_SEAWEED_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/initial-stream-pg.trx
-          grep -F 'V8_INITIAL_STREAM_SQLITE_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/initial-stream-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_STREAM_NAME_DURABLE_EXCLUSIVE_ORDINARY_PARENT_REBIND_DENIED' "$report"
-            grep -F 'V8_INITIAL_STREAM_ATOMIC_ROLLBACK_REPLAY_DOWNGRADE_TAMPER_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_continuation
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-continuation-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_INITIAL_CONTINUATION_PG_SEAWEED_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/initial-continuation-pg.trx
-          grep -F 'V8_INITIAL_CONTINUATION_SQLITE_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/initial-continuation-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_CONTINUATION_G1_G2_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_delta
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamDeltaRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-delta-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_INITIAL_DELTA_PG_SEAWEED_RESTORED_FULL_SHA 4AE75FCB0922507EE4CA8039626C8D03776ECD7DB1A1A66136772FA974C93AA1 BYTES=9437238 G3 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E PRIOR_G2=759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473' artifacts/test-results/initial-delta-pg.trx
-          grep -F 'V8_INITIAL_DELTA_SQLITE_RESTORED_FULL_SHA 4AE75FCB0922507EE4CA8039626C8D03776ECD7DB1A1A66136772FA974C93AA1 BYTES=9437238 G3 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E PRIOR_G2=759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/initial-delta-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_DELTA_G1_G2_G3_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_multi
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-initial-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_MULTI_INITIAL_PG_SEAWEED_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/multi-initial-pg.trx
-          grep -F 'V8_MULTI_INITIAL_SQLITE_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/storage.trx
-          grep -F 'V8_MULTI_INITIAL_PG_SEAWEED_RESTORED_FULL_SHA B00998B3E2EECB25EBBAB256546CE0ED72EBEE4DA739F60D241D411C4C2E2507 BYTES=5242894 G2 RETAINED_G1=E4C4DCA169027AAF2C38CFA04A6F8075B520DC43527F6D578FB9580E37428717' artifacts/test-results/multi-initial-pg.trx
-          grep -F 'V8_MULTI_INITIAL_SQLITE_RESTORED_FULL_SHA B00998B3E2EECB25EBBAB256546CE0ED72EBEE4DA739F60D241D411C4C2E2507 BYTES=5242894 G2 RETAINED_G1=E4C4DCA169027AAF2C38CFA04A6F8075B520DC43527F6D578FB9580E37428717' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/multi-initial-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_MULTI_INITIAL_TWO_ROOTS_DEFAULT_THIRD_DENIED_INDEPENDENT_REPLAY_TAMPER_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay
-          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_publish
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayDraft|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayPublication" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_INITIAL_OVERLAY_PG_SEAWEED_FROZEN_DRAFT_BOUND_NAME_CANDIDATES 3 BYTE_CHARGE_RETAINED_NO_PUBLISH' artifacts/test-results/initial-overlay-pg.trx
-          grep -F 'V8_INITIAL_OVERLAY_SQLITE_FROZEN_DRAFT_BOUND_NAME_CANDIDATES 3 BYTE_CHARGE_RETAINED_NO_PUBLISH' artifacts/test-results/storage.trx
-          grep -F 'V8_INITIAL_OVERLAY_PUBLISH_PG_SEAWEED_RESTORED_FULL_SHA 5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 BYTES=5242897 G1 RETAINED_CHARGE_NO_CREDIT' artifacts/test-results/initial-overlay-pg.trx
-          grep -F 'V8_INITIAL_OVERLAY_PUBLISH_SQLITE_RESTORED_FULL_SHA 5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 BYTES=5242897 G1 RETAINED_CHARGE_NO_CREDIT' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/initial-overlay-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_OVERLAY_EXACT_REPLAY_CROSS_SCOPE_CHANGED_CANDIDATE_QUOTA_PENDING_PAIR_DOWNGRADE_DENIED' "$report"
-            grep -F 'V8_INITIAL_OVERLAY_PUBLISH_G1_ATOMIC_REPLAY_TAMPER_DOWNGRADE_DENIED' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_continuation
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayContinuation" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-continuation-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_PG_SEAWEED_RESTORED_FULL_SHA E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3 BYTES=5242914 G2 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5' artifacts/test-results/initial-overlay-continuation-pg.trx
-          grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_SQLITE_RESTORED_FULL_SHA E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3 BYTES=5242914 G2 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5' artifacts/test-results/storage.trx
-          for report in artifacts/test-results/initial-overlay-continuation-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_WRONG_PIN_DENIED' "$report"
-            grep -F 'V8_INITIAL_OVERLAY_DELTA_G1_G2_G3_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
-            grep -E 'V8_INITIAL_OVERLAY_DELTA_(SQLITE|PG_SEAWEED)_RESTORED_FULL_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 PRIOR_G2=E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_root
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRootUnknownLengthInitialOverlayContinuation" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-root-pg.trx" \
-            --results-directory artifacts/test-results
-          for report in artifacts/test-results/initial-overlay-root-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_INITIAL_STREAM_ROOT_EXACT_SIGNATURE_AND_NESTED_ONLY_FENCE_G1_G2_RESTORE' "$report"
-          done
-          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_multi
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleCompletedInitialOverlayRoots" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-multi-pg.trx" \
-            --results-directory artifacts/test-results
-          for report in artifacts/test-results/initial-overlay-multi-pg.trx artifacts/test-results/storage.trx; do
-            grep -F 'V8_MULTI_OVERLAY_PENDING_THIRD_DENIED_RETAINED_CHARGE_NO_CREDIT' "$report"
-            grep -E 'V8_MULTI_OVERLAY_(SQLITE|PG_SEAWEED)_INDEPENDENT_TWO_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 0C433C21D644BE5BB0B46324E830880011059685FEED78951566152360156C4C BYTES=2097165 G2' "$report"
-          done
-          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
-      - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
-        shell: bash
-        run: |
-          set -euo pipefail
-          pg="" seaweed=""
-          cleanup() {
-            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
-            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
-          }
-          trap cleanup EXIT
-          password="$(openssl rand -hex 24)"
-          access="fixture-$(openssl rand -hex 12)"
-          secret="fixture-$(openssl rand -hex 24)"
-          echo "::add-mask::$password"
-          echo "::add-mask::$access"
-          echo "::add-mask::$secret"
-          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
-            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
-            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
-          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
-            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
-            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
-            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
-          for attempt in {1..30}; do
-            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
-          probe() {
-            docker run --rm --network "container:$seaweed" \
-              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
-              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
-              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
-              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
-          }
-          for attempt in {1..30}; do
-            if probe; then break; fi
-            sleep 2
-          done
-          probe
-          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
-          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
-          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
-          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
-          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
-          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
-          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=delta-pg-seaweed.trx" \
-            --results-directory artifacts/test-results
-          grep -oE 'V8_DELTA_PG_SEAWEED_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_PG_SEAWEED_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/storage.trx
-          grep -oF 'V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oF 'V8_DELTA_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oF 'V8_DELTA_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED' artifacts/test-results/storage.trx
-          grep -oF 'V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_PG_SEAWEED_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_HISTORY_PG_SEAWEED_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_HISTORY_SQLITE_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
-          grep -F 'V8_DELTA_HISTORY_PG_SEAWEED_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -F 'V8_DELTA_HISTORY_SQLITE_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/storage.trx
-          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore" \
-            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-history-pg.trx" \
-            --results-directory artifacts/test-results
-          grep -oE 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
-          grep -oE 'V8_DELTA_EXPANDED_HISTORY_SQLITE_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
-          grep -F 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/expanded-history-pg.trx
-          grep -F 'V8_DELTA_EXPANDED_HISTORY_SQLITE_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx
-          grep -oE 'V8_DELTA_PG_SEAWEED_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/delta-pg-seaweed.trx
-          grep -oE 'V8_DELTA_SQLITE_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/storage.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
@@ -1626,6 +1263,404 @@ jobs:
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication" \
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg.trx' --results-directory artifacts/test-results
           grep -F 'CANONICAL_WRAP_PG_CURRENT_SCHEMA_ATOMIC_PUBLICATION' artifacts/test-results/canonical-wrap-pg.trx
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-general
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-sequential-a:
+    name: Storage sequential history A
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
+        run: |
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+      - name: Verify V8 named sequential PostgreSQL and SeaweedFS (part 1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/sequential-pg-seaweed.trx
+          grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg-seaweed.trx
+          docker exec "$pg" createdb -U fixture sequential_store_fixture_large
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedSequentialRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-large-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_SEQ_LARGE_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/sequential-large-pg-seaweed.trx
+          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE PG' artifacts/test-results/sequential-large-pg-seaweed.trx
+          docker exec "$pg" createdb -U fixture sequential_store_fixture_delta_large
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=differential-large-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_DELTA_LARGE_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED' artifacts/test-results/differential-large-pg-seaweed.trx
+          docker exec "$pg" createdb -U fixture sequential_store_fixture_overlay
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeOverlayRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=overlay-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_DELTA_OVERLAY_DURABLE_EXACT_RETRY_CHANGED_DENIED_AAD_DENIED_QUOTA_DENIED_PENDING_PAIR_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
+          grep -E 'V8_DELTA_OVERLAY_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
+          docker exec "$pg" createdb -U fixture sequential_store_abandon_overlay
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedOverlayAbandonmentRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=overlay-abandon-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/overlay-abandon-pg.trx
+          grep -E 'V8_OVERLAY_ABANDONMENT_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/overlay-abandon-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_abandon_draft
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDraftAbandonmentRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=draft-abandon-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_DRAFT_ABANDON_STANDALONE_G2_RESTORE_BOUND_AND_UNBOUND_RETAINED' artifacts/test-results/draft-abandon-pg.trx
+          grep -F 'V8_DRAFT_ABANDON_COMBINED_G2_RESTORE_OVERLAY_AND_DRAFT_REPLAY_TAMPER_DENIED' artifacts/test-results/draft-abandon-pg.trx
+          grep -E 'V8_DRAFT_ABANDON_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 DRAFTS=2 CHUNKS=4 OVERLAYS=2 NO_CREDIT' artifacts/test-results/draft-abandon-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_abandon_admission
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAdmissionAbandonmentRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=admission-abandon-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_ADMISSION_ABANDON_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/admission-abandon-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_expanded_changed
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-changed-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/expanded-changed-pg.trx
+          grep -E 'V8_DELTA_EXPANDED_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/expanded-changed-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_multi_delta
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedTwoNamedDifferentialFilesRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-delta-pg.trx" \
+            --results-directory artifacts/test-results
+          docker exec "$pg" createdb -U fixture sequential_store_many_roots
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=many-roots-pg.trx" \
+            --results-directory artifacts/test-results
+          docker exec "$pg" createdb -U fixture sequential_store_nested_hierarchy
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedHierarchyRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=nested-hierarchy-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_HIERARCHY_PG_SEAWEED_DEPTH16_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/nested-hierarchy-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_file_moves
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRepeatedFileMovesRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=file-moves-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_MOVES_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/file-moves-pg.trx
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-sequential-a
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-sequential-b:
+    name: Storage sequential history B and differential
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
+        run: |
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+      - name: Verify V8 named sequential PostgreSQL and SeaweedFS (part 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+          docker exec "$pg" createdb -U fixture sequential_store_file_unlinks
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedFileUnlinksRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=file-unlinks-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_UNLINK_PG_SEAWEED_TERMINAL_RETAINED_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/file-unlinks-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_directory_mutations
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDirectoryMutationsRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=directory-mutations-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_DIRECTORY_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/directory-mutations-pg.trx
+          grep -F 'V8_CASE_RENAME_PG_SEAWEED_SIGNED_HISTORY_RESTORED' artifacts/test-results/directory-mutations-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_atomic_replace
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAtomicFileReplacementRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=atomic-replace-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_ATOMIC_REPLACE_PG_SEAWEED_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/atomic-replace-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_stream
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamingRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-stream-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_INITIAL_STREAM_PG_SEAWEED_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/initial-stream-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_continuation
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-continuation-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_INITIAL_CONTINUATION_PG_SEAWEED_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/initial-continuation-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_delta
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamDeltaRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-delta-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_INITIAL_DELTA_PG_SEAWEED_RESTORED_FULL_SHA 4AE75FCB0922507EE4CA8039626C8D03776ECD7DB1A1A66136772FA974C93AA1 BYTES=9437238 G3 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E PRIOR_G2=759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473' artifacts/test-results/initial-delta-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_multi
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-initial-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_MULTI_INITIAL_PG_SEAWEED_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/multi-initial-pg.trx
+          grep -F 'V8_MULTI_INITIAL_PG_SEAWEED_RESTORED_FULL_SHA B00998B3E2EECB25EBBAB256546CE0ED72EBEE4DA739F60D241D411C4C2E2507 BYTES=5242894 G2 RETAINED_G1=E4C4DCA169027AAF2C38CFA04A6F8075B520DC43527F6D578FB9580E37428717' artifacts/test-results/multi-initial-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_publish
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayDraft|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayPublication" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_INITIAL_OVERLAY_PG_SEAWEED_FROZEN_DRAFT_BOUND_NAME_CANDIDATES 3 BYTE_CHARGE_RETAINED_NO_PUBLISH' artifacts/test-results/initial-overlay-pg.trx
+          grep -F 'V8_INITIAL_OVERLAY_PUBLISH_PG_SEAWEED_RESTORED_FULL_SHA 5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 BYTES=5242897 G1 RETAINED_CHARGE_NO_CREDIT' artifacts/test-results/initial-overlay-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_continuation
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayContinuation" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-continuation-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_PG_SEAWEED_RESTORED_FULL_SHA E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3 BYTES=5242914 G2 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5' artifacts/test-results/initial-overlay-continuation-pg.trx
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_root
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRootUnknownLengthInitialOverlayContinuation" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-root-pg.trx" \
+            --results-directory artifacts/test-results
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_multi
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleCompletedInitialOverlayRoots" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-multi-pg.trx" \
+            --results-directory artifacts/test-results
+      - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=delta-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -oE 'V8_DELTA_PG_SEAWEED_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oF 'V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oF 'V8_DELTA_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_HISTORY_PG_SEAWEED_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/delta-pg-seaweed.trx
+          grep -F 'V8_DELTA_HISTORY_PG_SEAWEED_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/delta-pg-seaweed.trx
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-history-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -oE 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
+          grep -F 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/expanded-history-pg.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/delta-pg-seaweed.trx
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-sequential-b
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  storage-multi:
+    name: Storage full mixed PostgreSQL/Seaweed restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - run: docker info
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
+        run: |
+          docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+          docker pull postgres:17-alpine
+      - name: Build stock storage test assemblies
+        run: dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
       - name: Verify stopped multi-volume PostgreSQL and SeaweedFS pair
         shell: bash
         run: |
@@ -1735,16 +1770,155 @@ jobs:
           grep -F 'CANONICAL_WRAP_ACTUAL_PG_SEAWEED_COMPATIBLE_PROBE PERSISTED NO_V8_IMMUTABLE_ENABLE RETAINED_SOURCE_SHA' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_PG_SEAWEED_STORAGE_ADMISSION SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED ORDINARY_DISABLED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_PG_SEAWEED LEGACY_VERIFY LEGACY_READY_REFUSED CANONICAL_PAIR_READY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -E 'CANONICAL_WRAP_PG_SEAWEED_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -E 'CANONICAL_WRAP_PG_SEAWEED_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -E 'CANONICAL_WRAP_PG_SEAWEED_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+      - name: Container diagnostics
+        if: failure()
+        run: docker ps --all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: storage-test-results-shard-multi
+          path: artifacts/test-results/*.trx
+          retention-days: 14
+
+  object-storage-and-postgres:
+    name: object-storage-and-postgres
+    runs-on: ubuntu-latest
+    needs: [storage-general, storage-sequential-a, storage-sequential-b, storage-multi]
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Require all storage shards
+        env:
+          GENERAL: ${{ needs.storage-general.result }}
+          SEQUENTIAL_A: ${{ needs.storage-sequential-a.result }}
+          SEQUENTIAL_B: ${{ needs.storage-sequential-b.result }}
+          MULTI: ${{ needs.storage-multi.result }}
+        run: |
+          set -euo pipefail
+          test "$GENERAL" = success
+          test "$SEQUENTIAL_A" = success
+          test "$SEQUENTIAL_B" = success
+          test "$MULTI" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: storage-test-results-shard-*
+          path: artifacts/storage-shards
+      - name: Require exact storage report inventory and passing test evidence
+        run: python3 .github/scripts/verify-storage-shards.py artifacts/storage-shards artifacts/test-results
+      - name: Verify the original cross-fixture V8 markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -E 'V8_SEQ_LARGE_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/storage.trx
+          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE SQLITE' artifacts/test-results/storage.trx
+          grep -E 'V8_DELTA_LARGE_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED' artifacts/test-results/storage.trx
+          grep -E 'V8_DELTA_OVERLAY_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/storage.trx
+          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/storage.trx
+          grep -E 'V8_OVERLAY_ABANDONMENT_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_DRAFT_ABANDON_STANDALONE_G2_RESTORE_BOUND_AND_UNBOUND_RETAINED' artifacts/test-results/storage.trx
+          grep -F 'V8_DRAFT_ABANDON_COMBINED_G2_RESTORE_OVERLAY_AND_DRAFT_REPLAY_TAMPER_DENIED' artifacts/test-results/storage.trx
+          grep -E 'V8_DRAFT_ABANDON_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 DRAFTS=2 CHUNKS=4 OVERLAYS=2 NO_CREDIT' artifacts/test-results/storage.trx
+          for generation in 2 3; do
+            grep -F "V8_ADMISSION_ABANDON_G${generation}_RESTORE_MISSING_BODY_REPLAY_TAMPER_DENIED" artifacts/test-results/admission-abandon-pg.trx
+            grep -F "V8_ADMISSION_ABANDON_G${generation}_RESTORE_MISSING_BODY_REPLAY_TAMPER_DENIED" artifacts/test-results/storage.trx
+          done
+          grep -E 'V8_ADMISSION_ABANDON_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/storage.trx
+          grep -E 'V8_DELTA_EXPANDED_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/storage.trx
+          for evidence in '673C72A3BBC1661EB742E4FDF02D3503E75F02C24B2B202F7DA572ADC6104011 BYTES=5242899 G4' 'DADBC977B4A00E5C815FB7A3279D4AAB31D8FAE1255331E924C4BE8A367A5724 BYTES=5242776 G3'; do
+            grep -F "V8_DELTA_MULTI_PG_SEAWEED_RESTORED_FULL_SHA $evidence" artifacts/test-results/multi-delta-pg.trx
+            grep -F "V8_DELTA_MULTI_SQLITE_RESTORED_FULL_SHA $evidence" artifacts/test-results/storage.trx
+          done
+          for evidence in '673C72A3BBC1661EB742E4FDF02D3503E75F02C24B2B202F7DA572ADC6104011 BYTES=5242899 G4' 'DADBC977B4A00E5C815FB7A3279D4AAB31D8FAE1255331E924C4BE8A367A5724 BYTES=5242776 G3' 'B681E72ECAD662C62E9613E386396DBDF5B8A12A312C5779B0C7582F574BE2CD BYTES=2097189 G3' 'F4DD204B1F50FE7E31CE5FFDF117DA5D54D71F4D3818B345915C7E0F6C0396B5 BYTES=3145765 G3'; do
+            grep -F "V8_BOOTSTRAP_FOUR_PG_SEAWEED_RESTORED_FULL_SHA $evidence" artifacts/test-results/many-roots-pg.trx
+            grep -F "V8_BOOTSTRAP_FOUR_SQLITE_RESTORED_FULL_SHA $evidence" artifacts/test-results/storage.trx
+          done
+          for report in artifacts/test-results/many-roots-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_BOOTSTRAP_STORAGE_DEFAULT_THIRD_BYTE_FIFTH_DENIED FOUR_ROOTS NO_CREDIT' "$report"
+            grep -F 'V8_BOOTSTRAP_STORAGE_ALTERED_ROOT_RECEIPT_DENIED' "$report"
+          done
+          grep -F 'V8_HIERARCHY_SQLITE_DEPTH16_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/nested-hierarchy-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_HIERARCHY_DEPTH17_MISSING_ALIAS_LEGACY_AND_SIGNED_CYCLE_DENIED' "$report"
+          done
+          grep -F 'V8_MOVES_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/file-moves-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_MOVES_ALTERED_INTERMEDIATE_RECEIPT_DENIED' "$report"
+          done
+          grep -F 'V8_UNLINK_SQLITE_TERMINAL_RETAINED_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/file-unlinks-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_UNLINK_G1_G2_G3_HIDDEN_RECREATED_SUBSTITUTED_FRAME_DENIED' "$report"
+          done
+          grep -F 'V8_DIRECTORY_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
+          grep -F 'V8_CASE_RENAME_SQLITE_SIGNED_HISTORY_RESTORED' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/directory-mutations-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_DIRECTORY_OLD_SCHEMA_UPGRADE_PRESERVED_DOWNGRADE_DENIED' "$report"
+            grep -F 'V8_DIRECTORY_CYCLE_DESCENDANT_DEPTH_STALE_NONEMPTY_TAMPER_DENIED' "$report"
+            grep -F 'V8_DIRECTORY_PENDING_INITIAL_ADMISSION_DENIED' "$report"
+          done
+          grep -F 'V8_ATOMIC_REPLACE_SQLITE_RESTORED_FULL_SHA BA4F6CFA8EC711DD93992538AF92D4F9BB3874C24220E0F18B1CCEC39231C58F BYTES=2097169 G3' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/atomic-replace-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_ATOMIC_REPLACE_STALE_ROLLBACK_EXACT_REPLAY_TAMPER_DOWNGRADE_DENIED' "$report"
+            grep -F 'V8_ATOMIC_REPLACE_HIDDEN_TARGET_FULL_SHA_RETAINED_NO_CREDIT' "$report"
+          done
+          grep -F 'V8_INITIAL_STREAM_SQLITE_RESTORED_FULL_SHA 216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E BYTES=9437221 G1' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/initial-stream-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_STREAM_NAME_DURABLE_EXCLUSIVE_ORDINARY_PARENT_REBIND_DENIED' "$report"
+            grep -F 'V8_INITIAL_STREAM_ATOMIC_ROLLBACK_REPLAY_DOWNGRADE_TAMPER_DENIED' "$report"
+          done
+          grep -F 'V8_INITIAL_CONTINUATION_SQLITE_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/initial-continuation-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_CONTINUATION_G1_G2_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
+          done
+          grep -F 'V8_INITIAL_DELTA_SQLITE_RESTORED_FULL_SHA 4AE75FCB0922507EE4CA8039626C8D03776ECD7DB1A1A66136772FA974C93AA1 BYTES=9437238 G3 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E PRIOR_G2=759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/initial-delta-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_DELTA_G1_G2_G3_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
+          done
+          grep -F 'V8_MULTI_INITIAL_SQLITE_RESTORED_FULL_SHA 759248A04CC8ABDF4C695FED455252C1AD466949C41D79006ADB42CC398AE473 BYTES=9437238 G2 RETAINED_G1=216EE4BF6443AA009D7B72EB6762467BB5E39AA387F6460ADA10021DC0A4362E' artifacts/test-results/storage.trx
+          grep -F 'V8_MULTI_INITIAL_SQLITE_RESTORED_FULL_SHA B00998B3E2EECB25EBBAB256546CE0ED72EBEE4DA739F60D241D411C4C2E2507 BYTES=5242894 G2 RETAINED_G1=E4C4DCA169027AAF2C38CFA04A6F8075B520DC43527F6D578FB9580E37428717' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/multi-initial-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_MULTI_INITIAL_TWO_ROOTS_DEFAULT_THIRD_DENIED_INDEPENDENT_REPLAY_TAMPER_DENIED' "$report"
+          done
+          grep -F 'V8_INITIAL_OVERLAY_SQLITE_FROZEN_DRAFT_BOUND_NAME_CANDIDATES 3 BYTE_CHARGE_RETAINED_NO_PUBLISH' artifacts/test-results/storage.trx
+          grep -F 'V8_INITIAL_OVERLAY_PUBLISH_SQLITE_RESTORED_FULL_SHA 5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 BYTES=5242897 G1 RETAINED_CHARGE_NO_CREDIT' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/initial-overlay-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_OVERLAY_EXACT_REPLAY_CROSS_SCOPE_CHANGED_CANDIDATE_QUOTA_PENDING_PAIR_DOWNGRADE_DENIED' "$report"
+            grep -F 'V8_INITIAL_OVERLAY_PUBLISH_G1_ATOMIC_REPLAY_TAMPER_DOWNGRADE_DENIED' "$report"
+          done
+          grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_SQLITE_RESTORED_FULL_SHA E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3 BYTES=5242914 G2 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5' artifacts/test-results/storage.trx
+          for report in artifacts/test-results/initial-overlay-continuation-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_WRONG_PIN_DENIED' "$report"
+            grep -F 'V8_INITIAL_OVERLAY_DELTA_G1_G2_G3_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED' "$report"
+            grep -E 'V8_INITIAL_OVERLAY_DELTA_(SQLITE|PG_SEAWEED)_RESTORED_FULL_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 RETAINED_G1=5925EB2CBCA641D5F5C9AD7B2A9D6627E40051F10F3F3125A7345F31DF9446A5 PRIOR_G2=E13D17EAB00048A26B3283F7E0FC1FF34A15CBC66837C1041D4363DFA739D8F3' "$report"
+          done
+          for report in artifacts/test-results/initial-overlay-root-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_STREAM_ROOT_EXACT_SIGNATURE_AND_NESTED_ONLY_FENCE_G1_G2_RESTORE' "$report"
+          done
+          grep -oE 'V8_DELTA_SQLITE_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_SQLITE_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/storage.trx
+          grep -oF 'V8_DELTA_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED' artifacts/test-results/storage.trx
+          grep -oF 'V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_SQLITE_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_HISTORY_SQLITE_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -F 'V8_DELTA_HISTORY_SQLITE_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_EXPANDED_HISTORY_SQLITE_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -F 'V8_DELTA_EXPANDED_HISTORY_SQLITE_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_SQLITE_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_SQLITE_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_SQLITE_DB_ADMISSION WRONG_BINDING_REFUSED SECOND_REFUSED STOPPED_VERIFY_REFUSED STALE_RELEASE_REFUSED DRAIN_RELEASE FULL_SHA' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_SQLITE_COMBINED_ADMISSION STORAGE_DB_MATCH SECOND_REFUSED WRONG_STORAGE_REFUSED DRAIN_RELEASE FULL_SHA' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_LOCAL_STORAGE_ADMISSION SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED' artifacts/test-results/storage.trx
-          grep -E 'CANONICAL_WRAP_PG_SEAWEED_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
-          grep -E 'CANONICAL_WRAP_PG_SEAWEED_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/storage.trx
-          grep -E 'CANONICAL_WRAP_PG_SEAWEED_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED PREPARED_BINDING_WRONG_DB_REFUSED BOUND_PAIR_MARKER_VERIFIED' artifacts/test-results/storage.trx
@@ -1757,9 +1931,11 @@ jobs:
           grep -F 'CANONICAL_WRAP_LEGACY_ACCOUNT_ONLY_E2EE_UNCHANGED' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_LEGACY_SERVER_HEADER_UNCHANGED' artifacts/test-results/storage.trx
           grep -Fq 'CistaNAS.Tests.EcdhRewrapNoLossTests' artifacts/test-results/storage.trx
-      - name: Container diagnostics
-        if: failure()
-        run: docker ps --all
+          for report in artifacts/test-results/initial-overlay-multi-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_MULTI_OVERLAY_PENDING_THIRD_DENIED_RETAINED_CHARGE_NO_CREDIT' "$report"
+            grep -E 'V8_MULTI_OVERLAY_(SQLITE|PG_SEAWEED)_INDEPENDENT_TWO_SHA DE471E18525A80A0016801FBAE5CC39FF7CAA8B86D52CD1F638B1E28647A4FAF BYTES=5242914 G3 0C433C21D644BE5BB0B46324E830880011059685FEED78951566152360156C4C BYTES=2097165 G2' "$report"
+          done
+          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Require container tests to execute
         if: success()
         shell: pwsh

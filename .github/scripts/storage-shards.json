@@ -1,0 +1,383 @@
+{
+  "general": {
+    "canonical-wrap-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication"
+      ],
+      "allowed_skipped": []
+    },
+    "seaweedfs.trx": {
+      "passed": [
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_01_RustFs_Reachable",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_02_ServerEncryptedVolume_Creation_And_Mount",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_03_File_UploadDownload_Roundtrip",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_04_File_List_And_Delete",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_05_E2EE_Volume_FullFlow",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_06_E2EE_MultiChunk_UploadDownload",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_07_Media_Streaming_Token",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_08_Object_Persisted_In_S3",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_09_RepeatedPendingUpdates_KeepObjectCountBounded_AndDeleteAllGenerations",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_10_RepeatedServerOverwrite_AndDelete_ReclaimChunks",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_11_RootListing_DoesNotIncludeOtherStorageNamespaces(rootPrefix: \"\")",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_11_RootListing_DoesNotIncludeOtherStorageNamespaces(rootPrefix: null)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_12_ChunkListing_ExcludesOtherGenerationsAndNonCanonicalKeys",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_LongOrdinaryNameKeepsChunkIdsIndependent(emoji: False)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_LongOrdinaryNameKeepsChunkIdsIndependent(emoji: True)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_PinnedPersonalHashKeepsPendingOverwritePrivate",
+        "CistaNAS.Tests.RustFsStorageE2ETests.V7TransportPersistsOnlyTheInnerChunkAndRejectsStaleCommits"
+      ],
+      "allowed_skipped": []
+    },
+    "sequential-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8LocalWriterAdmissionMigrationTests.PostgreSqlEmptyUpgradeAndDurableClaimDowngradeGuard",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "stopped-inventory-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs"
+      ],
+      "allowed_skipped": []
+    },
+    "storage.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.CanonicalStorageAdmissionTests.RealLocalStoreCompareExchangeAdmitsOnlyOneExpectedGeneration",
+        "CistaNAS.StorageTests.E2eeCatalogShadowImportTests.ImportsLegacyChunkReferencesAndRejectsChangedSourceWithoutReplacingIt",
+        "CistaNAS.StorageTests.E2eeCatalogShadowImportTests.PendingRowsAreKeptSeparateFromTheCommittedGeneration",
+        "CistaNAS.StorageTests.E2eeCatalogShadowImportTests.PostgreSqlPublishesAtomicallyAndReplaysTheCommittedGeneration",
+        "CistaNAS.StorageTests.E2eeCatalogShadowImportTests.SqliteWalReaderSeesCommittedSnapshotWhileWriterHoldsItsTransaction",
+        "CistaNAS.StorageTests.ExpiredUploadMaintenanceTests.ContinuationAdvancesOverExaminedEntriesWithoutRequiringTheirDeletion",
+        "CistaNAS.StorageTests.ExpiredUploadMaintenanceTests.OnlyStrictDeletionReportsExhaustedRetries(strict: False)",
+        "CistaNAS.StorageTests.ExpiredUploadMaintenanceTests.OnlyStrictDeletionReportsExhaustedRetries(strict: True)",
+        "CistaNAS.StorageTests.ExpiredUploadMaintenanceTests.PageExcludesPublishedRecentOtherOwnerAndNoncanonicalEntries",
+        "CistaNAS.StorageTests.LegacyPasswordRotationGuardTests.ActualLegacyServerRefusesUnsafeChangeAndAccountOnlyE2eeStillWorks",
+        "CistaNAS.StorageTests.ServerVolumeCanonicalOperatorCommandTests.ActualStockProgramImportsOnlyIndependentSQLiteCandidate",
+        "CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword",
+        "CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication",
+        "CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PublicationRejectsStaleOrIncompleteInputAndRollsBackIdentityAndAllRows",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapAuthorityTests.MarkedVolumeUsesOnlyExactCanonicalAccountAndNeverFallsBackAfterRemoval",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapAuthorityTests.NewServerVolumesHaveDistinctStableIdsBeforeAnyCanonicalImport",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"duplicate\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"legacy-file\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"legacy-xts\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"pending\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"unknown-account\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportPlanTests.PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(fixture: \"valid\")",
+        "CistaNAS.StorageTests.ServerVolumePasswordWrapImportWriterTests.TombstonePreventsResurrectingOldWrapAndNoPartialRowsOnFailure",
+        "CistaNAS.StorageTests.V8AtomicNamedCreateTests.SqliteNamedCreate",
+        "CistaNAS.StorageTests.V8LocalWriterAdmissionMigrationTests.SqliteEmptyUpgradeAndDurableClaimDowngradeGuard",
+        "CistaNAS.StorageTests.V8MixedLegacyCutVerifierTests.LegacySeparateObjectCopyChecksExactNamesBytesAndBudgetWithoutWritingSource",
+        "CistaNAS.StorageTests.V8MixedStoppedPairCaptureCommandTests.PriorOwnerSetRequiresExactDigestAndAllIndependentRoots",
+        "CistaNAS.StorageTests.V8OwnerVolumeListingTests.PostgreSqlUsesStableOwnerOnlyCursorAfterRetirement",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.DifferentialHardGeometryIsNotTheDefaultOrRetainedBudget",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteAdmissionAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteAtomicFileReplacementRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteAtomicSwitchAndRestorePreserveBothGenerations",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteDirectoryMutationsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteDraftAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteExpandedChangedRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteExpandedDifferentialHistoryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteFourInitialNamedRootsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedDifferentialRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamContinuationRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamDeltaRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamingRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedSequentialRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeOverlayRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteMultipleCompletedInitialOverlayRoots",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteMultipleLargeInitialStreamRootsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteNamedAtomicSwitchAndRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteNamedDifferentialReferencesAndAtomicRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteNestedFileUnlinksRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteNestedHierarchyRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteOverlayAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteRepeatedFileMovesRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteRootUnknownLengthInitialOverlayContinuation",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteTwoNamedDifferentialFilesRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteUnknownLengthInitialOverlayContinuation",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteUnknownLengthInitialOverlayDraft",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteUnknownLengthInitialOverlayPublication",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.SignedPairReferenceSetFingerprintIsOrderIndependentAndBindsExactReferences",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.SqliteExpandedNamespaceRestores128EntriesAndFullFileSha",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.SqliteSignedPairRestoresFullFileAndEmptyName",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.SqliteStoppedPairIncludesEveryIndependentlyPinnedVolume",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.SqliteStoppedSequentialAbandonmentPreservesPairs",
+        "CistaNAS.StorageTests.V8WriterStorageAdmissionTests.LocalMarkerHasExclusiveWritesAndIndependentLegacyAdmission",
+        "CistaNAS.Tests.ChunkListingRegressionTests.LocalBackedListing_OnlyCountsReadableChunksOfTheRequestedObject",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.CloudObjectName_DoesNotChooseLocalRecoveryPath(key: \"../metadata.db\")",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.CloudObjectName_DoesNotChooseLocalRecoveryPath(key: \"nested/metadata.db\")",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.DifferentDestinations_DoNotUploadAnotherDatabasesPrivateData(temporary: False)",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.DifferentDestinations_DoNotUploadAnotherDatabasesPrivateData(temporary: True)",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.LegacyDatabaseAtFilesystemRoot_IsRecognizedForMigration",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.LegacyDatabaseOutsideConfiguredRoot_IsPreservedInsteadOfIgnored",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.SameDestination_RestartPreservesUnsyncedLocalChanges(temporary: False)",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.SameDestination_RestartPreservesUnsyncedLocalChanges(temporary: True)",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.UnboundLegacyDatabase_StopsStartupAndPreservesOriginal(temporary: False)",
+        "CistaNAS.Tests.CloudSqliteIsolationTests.UnboundLegacyDatabase_StopsStartupAndPreservesOriginal(temporary: True)",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.ConcurrentSyncs_CannotPublishOlderSnapshotAfterNewerOne",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.ExplicitTransaction_CommitAfterSnapshot_IsSyncedWithoutAnotherSave",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.FailedSync_RestartWithoutAnotherWrite_ResendsLocalDatabase",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.HostedSync_RetriesDuringOperation_WithoutWaitingForShutdown",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.Sync_IncludesCommittedWalData_WhileConnectionRemainsOpen",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.TemporaryDatabase_FailedOrCancelledShutdownAndDispose_RetainsRecoveryCopy(cancelled: False)",
+        "CistaNAS.Tests.CloudSqliteRecoveryTests.TemporaryDatabase_FailedOrCancelledShutdownAndDispose_RetainsRecoveryCopy(cancelled: True)",
+        "CistaNAS.Tests.CloudSqliteSyncTests.AlertWebhook_ReportsFailureThresholdAndRecovery",
+        "CistaNAS.Tests.CloudSqliteSyncTests.DownloadAsync_LocalExists_DoesNotOverwrite",
+        "CistaNAS.Tests.CloudSqliteSyncTests.DownloadAsync_NoLocal_DownloadsFromCloud",
+        "CistaNAS.Tests.CloudSqliteSyncTests.StopAsync_UploadFailure_RetainsLocalForRecovery",
+        "CistaNAS.Tests.CloudSqliteSyncTests.StopAsync_UploadsDirtyDb",
+        "CistaNAS.Tests.CloudSqliteSyncTests.SuccessfulSyncStatus_SurvivesRestart",
+        "CistaNAS.Tests.CloudSqliteSyncTests.UploadIfDirtyAsync_FailureRemainsDirtyForRetry",
+        "CistaNAS.Tests.DatabaseDataProtectionTests.DatabaseKeyRingSurvivesRestartAndImportsFileKeys(importLegacyKeys: False)",
+        "CistaNAS.Tests.DatabaseDataProtectionTests.DatabaseKeyRingSurvivesRestartAndImportsFileKeys(importLegacyKeys: True)",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.AccountPasswordChange_LeavesIndependentPersonalE2eeWrapUnchanged",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.BeginRewrapUser_ecdhエントリは無変更のnoOp",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.BeginRewrap直後のクラッシュ窓でも新旧両パスワードでアンラップ可能",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.ClearStalePreviousWrap_中断物を撤去すると旧パスワードは完全失効する",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.ECDHとpasswordの混在6ボリューム再ラップで_ECDHwrapは全てバイト等価",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.パスワードwrapを1つも持たない_ECDHのみのユーザーでもパスワード変更は成功する",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.パスワード変更_ECDH共有の受領済みユーザーでも成功する",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.パスワード変更は_identityのsaltとversionを不変に保つ",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.パスワード変更後_ECDHwrapは無変更でmasterKeyを復元できる",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.パスワード変更後_passwordwrapは新パスワードでのみアンラップ可能",
+        "CistaNAS.Tests.EcdhRewrapNoLossTests.二回連続のパスワード変更でも_ECDHwrapは1バイトも失われない",
+        "CistaNAS.Tests.GcsStorageProviderTests.ListChild_StripsOnlyConfiguredInstancePrefix",
+        "CistaNAS.Tests.GcsStorageProviderTests.ListRoot_CancellationStopsEnumeration",
+        "CistaNAS.Tests.GcsStorageProviderTests.ListRoot_ContainsOnlyConfiguredInstanceObjects(prefix: \"\")",
+        "CistaNAS.Tests.GcsStorageProviderTests.ListRoot_ContainsOnlyConfiguredInstanceObjects(prefix: null)",
+        "CistaNAS.Tests.PostgreSqlMigrationTests.ExistingUser_GetsCompatibleDefaults_AfterMigration",
+        "CistaNAS.Tests.PostgreSqlMigrationTests.FreshDatabase_AllMigrationsApply_OnPostgreSql",
+        "CistaNAS.Tests.PostgreSqlMigrationTests.Initialize_IsIdempotent_OnPostgreSql",
+        "CistaNAS.Tests.PostgreSqlMigrationTests.V8PasswordVault_MigratedPostgreSql_RejectsStaleAndCrossAccountWrites",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_01_RustFs_Reachable",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_02_ServerEncryptedVolume_Creation_And_Mount",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_03_File_UploadDownload_Roundtrip",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_04_File_List_And_Delete",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_05_E2EE_Volume_FullFlow",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_06_E2EE_MultiChunk_UploadDownload",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_07_Media_Streaming_Token",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_08_Object_Persisted_In_S3",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_09_RepeatedPendingUpdates_KeepObjectCountBounded_AndDeleteAllGenerations",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_10_RepeatedServerOverwrite_AndDelete_ReclaimChunks",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_11_RootListing_DoesNotIncludeOtherStorageNamespaces(rootPrefix: \"\")",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_11_RootListing_DoesNotIncludeOtherStorageNamespaces(rootPrefix: null)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_12_ChunkListing_ExcludesOtherGenerationsAndNonCanonicalKeys",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_LongOrdinaryNameKeepsChunkIdsIndependent(emoji: False)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_LongOrdinaryNameKeepsChunkIdsIndependent(emoji: True)",
+        "CistaNAS.Tests.RustFsStorageE2ETests.S3_PinnedPersonalHashKeepsPendingOverwritePrivate",
+        "CistaNAS.Tests.RustFsStorageE2ETests.V7TransportPersistsOnlyTheInnerChunkAndRejectsStaleCommits",
+        "CistaNAS.Tests.ServerVolumeCanonicalMountQualificationTests.TwoRealVolumesReopenWithOnlyPublishedAccountGeneration",
+        "CistaNAS.Tests.StorageRecoveryIdentityTests.AzureCredentialRotation_ReusesRecoveryDatabaseWithoutPersistingCredentials",
+        "CistaNAS.Tests.StorageRecoveryIdentityTests.DifferentAzureDestination_UsesDifferentRecoveryDatabase(uri: \"https://account.blob.core.windows.net/db\", prefix: \"other-tenant\")",
+        "CistaNAS.Tests.StorageRecoveryIdentityTests.DifferentAzureDestination_UsesDifferentRecoveryDatabase(uri: \"https://account.blob.core.windows.net/other-db\", prefix: \"tenant\")",
+        "CistaNAS.Tests.StorageRecoveryIdentityTests.DifferentAzureDestination_UsesDifferentRecoveryDatabase(uri: \"https://other.blob.core.windows.net/db\", prefix: \"tenant\")"
+      ],
+      "allowed_skipped": [
+        "CistaNAS.StorageTests.V8AtomicNamedCreateTests.PostgresNamedCreate",
+        "CistaNAS.StorageTests.V8LocalWriterAdmissionMigrationTests.PostgreSqlEmptyUpgradeAndDurableClaimDowngradeGuard",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlAtomicSwitchAndRestorePreserveBothGenerations",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAdmissionAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAtomicFileReplacementRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDirectoryMutationsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDraftAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamDeltaRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamingRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedSequentialRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeOverlayRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleCompletedInitialOverlayRoots",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedFileUnlinksRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedHierarchyRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedOverlayAbandonmentRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRepeatedFileMovesRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRootUnknownLengthInitialOverlayContinuation",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedTwoNamedDifferentialFilesRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayContinuation",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayDraft",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayPublication",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSignedPairRestoresFullFileAndEmptyName",
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs"
+      ]
+    }
+  },
+  "sequential-a": {
+    "admission-abandon-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAdmissionAbandonmentRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "differential-large-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "draft-abandon-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDraftAbandonmentRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "expanded-changed-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "file-moves-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRepeatedFileMovesRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "many-roots-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "multi-delta-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedTwoNamedDifferentialFilesRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "nested-hierarchy-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedHierarchyRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "overlay-abandon-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedOverlayAbandonmentRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "overlay-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeOverlayRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "sequential-large-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedSequentialRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "sequential-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore"
+      ],
+      "allowed_skipped": []
+    }
+  },
+  "sequential-b": {
+    "atomic-replace-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedAtomicFileReplacementRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "delta-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "directory-mutations-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDirectoryMutationsRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "expanded-history-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "file-unlinks-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNestedFileUnlinksRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-continuation-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-delta-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamDeltaRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-overlay-continuation-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayContinuation"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-overlay-multi-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleCompletedInitialOverlayRoots"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-overlay-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayDraft",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayPublication"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-overlay-root-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRootUnknownLengthInitialOverlayContinuation"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-stream-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamingRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "multi-initial-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore"
+      ],
+      "allowed_skipped": []
+    }
+  },
+  "multi": {
+    "canonical-wrap-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword"
+      ],
+      "allowed_skipped": []
+    },
+    "multi-pg-seaweed.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume"
+      ],
+      "allowed_skipped": []
+    }
+  }
+}
