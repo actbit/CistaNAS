@@ -1030,7 +1030,7 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                             t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Frozen", "(\"FrozenPlaintextLength\" IS NULL AND NOT \"Completed\") OR (\"FrozenPlaintextLength\" IS NOT NULL AND \"FrozenPlaintextLength\" BETWEEN 0 AND \"MaxPlainLength\")");
 
-                            t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"MaxPlainLength\" BETWEEN 1 AND 68719476736 AND \"MaxCandidates\" BETWEEN 1 AND 128 AND \"ReservedCiphertextBytes\" > 0");
+                            t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"MaxPlainLength\" BETWEEN 1 AND 68719476736 AND \"MaxCandidates\" BETWEEN 1 AND 8192 AND \"ReservedCiphertextBytes\" > 0");
                         });
                 });
 

@@ -60,10 +60,33 @@ public sealed class V8NormalWriterAdmissionLimitTests
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1,
             new(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(10))));
         mode.VerificationMaxCiphertextBytes = budget.MaxCiphertextBytes;
-        mode.MaxInitialOverlayCandidates = 129;
+        mode.MaxInitialOverlayCandidates = 8193;
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, budget));
         mode.MaxInitialOverlayCandidates = 0;
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, budget));
+    }
+
+    [Theory]
+    [InlineData(1L * 1024 * 1024 * 1024, 2048)]
+    [InlineData(4L * 1024 * 1024 * 1024, 8192)]
+    public void GigabyteInitialSpillBudgetsAreIndependentAndChecked(long length, int candidates)
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            RequireSignedVolumeCreationProofs = true, MaxRetainedInitialRoots = 2,
+            MaxInitialFileBytes = length, MaxInitialOverlayCandidates = candidates,
+            VerificationMaxCiphertextBytes = 256L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(30));
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 1, budget);
+        Assert.Equal(length, policy.Sequential.MaxPlainLength);
+        Assert.Equal(length, policy.Overlay.MaxPlainLength);
+        Assert.Equal(candidates, policy.Overlay.MaxCandidates);
+        Assert.Equal(2 * V8InitialOverlayWriteLimits.Charge(length, candidates), policy.Overlay.MaxRetainedBytes);
+        Assert.Equal(16, policy.Delta.MaxChangedChunks);
+        mode.VerificationMaxCiphertextBytes = policy.RequiredFutureCiphertextHeadroom(1) - 1;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1,
+            new(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(30))));
     }
 
     [Fact]

@@ -1,5 +1,6 @@
 using System.Data.Common;
 using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -65,9 +66,10 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         string proofMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
         string historyMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
         string terminalMigration = pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment";
-        Assert.Equal(new[] { latest, proofMigration, historyMigration, terminalMigration }, await db.Database.GetPendingMigrationsAsync());
+        string expandedOverlayMigration = pg ? "20261228220801_V8ExpandedInitialOverlayCandidates" : "20261228220800_V8ExpandedInitialOverlayCandidates";
+        Assert.Equal(new[] { latest, proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
         await migrator.MigrateAsync(latest);
-        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
         Guid deployment = Guid.NewGuid(), writer = Guid.NewGuid(), revision = Guid.NewGuid();
         db.Set<V8LocalWriterAdmissionRecord>().Add(new()
         {
@@ -79,7 +81,7 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(prior));
         Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
         await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         var claim = await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync();
@@ -99,14 +101,57 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         // SQLite may commit individual migration steps before an older guard
         // refuses, so compare the exact proof schema across its own refusal.
         await migrator.MigrateAsync(proofMigration);
-        Assert.Equal(new[] { historyMigration, terminalMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
         var withProof = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(latest));
         Assert.Equal(withProof, await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(new[] { historyMigration, terminalMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
         await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         Assert.Equal(new byte[] { 1 }, (await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleAsync()).Proof);
         Console.WriteLine($"V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD {(pg ? "PG" : "SQLITE")}");
+        // The old schema's actual 128-candidate draft and FK-bound candidate
+        // must survive both a representable downgrade and an in-place upgrade.
+        await migrator.MigrateAsync(terminalMigration);
+        Guid overlayVolume = Guid.NewGuid(), file = Guid.NewGuid(), draft = Guid.NewGuid(),
+            save = Guid.NewGuid(), candidate = Guid.NewGuid();
+        const long gib = 1024L * 1024 * 1024;
+        db.V8VolumeAuthorities.Add(new() { DeploymentId = deployment, VolumeId = overlayVolume,
+            OwnerId = "fixture", KeyEpoch = 1 });
+        db.Set<V8InitialOverlayDraftRecord>().Add(new()
+        {
+            DeploymentId = deployment, VolumeId = overlayVolume, FileId = file, DraftId = draft, SaveId = save,
+            FormatVersion = 1, KeyEpoch = 1, MaxPlainLength = gib, MaxCandidates = 128,
+            ReservedCiphertextBytes = V8InitialOverlayWriteLimits.Charge(gib, 128),
+            OwnerId = "fixture", OwnerFingerprint = new string('A', 64), InitialAuthenticatedName = [1]
+        });
+        db.Set<V8InitialOverlayCandidateRecord>().Add(new()
+        {
+            DeploymentId = deployment, VolumeId = overlayVolume, FileId = file, DraftId = draft, SaveId = save,
+            CandidateId = candidate, Ordinal = 0, CiphertextLength = 1048604, CiphertextSha256 = new byte[32]
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await db.Database.MigrateAsync();
+        Assert.Equal(128, (await db.Set<V8InitialOverlayDraftRecord>().AsNoTracking().SingleAsync()).MaxCandidates);
+        Assert.Equal(candidate, (await db.Set<V8InitialOverlayCandidateRecord>().AsNoTracking().SingleAsync()).CandidateId);
+        await migrator.MigrateAsync(terminalMigration);
+        Assert.Equal(candidate, (await db.Set<V8InitialOverlayCandidateRecord>().AsNoTracking().SingleAsync()).CandidateId);
+        await db.Database.MigrateAsync();
+        // Exact expanded budget is retained, never silently lowered by a
+        // downgrade. Both schema and bound row must remain present on refusal.
+        var drafts = db.Set<V8InitialOverlayDraftRecord>().Where(r => r.FileId == file);
+        Assert.Equal(1, await drafts.ExecuteUpdateAsync(u => u.SetProperty(r => r.MaxCandidates, 2048)
+            .SetProperty(r => r.ReservedCiphertextBytes, V8InitialOverlayWriteLimits.Charge(gib, 2048))));
+        var withExpandedOverlay = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(terminalMigration));
+        Assert.Equal(withExpandedOverlay, await db.Database.GetAppliedMigrationsAsync());
+        var preserved = await drafts.AsNoTracking().SingleAsync();
+        Assert.Equal(2048, preserved.MaxCandidates);
+        Assert.Equal(V8InitialOverlayWriteLimits.Charge(gib, 2048), preserved.ReservedCiphertextBytes);
+        Assert.Equal(candidate, (await db.Set<V8InitialOverlayCandidateRecord>().AsNoTracking().SingleAsync()).CandidateId);
+        await Assert.ThrowsAnyAsync<DbException>(() => drafts.ExecuteUpdateAsync(u => u.SetProperty(r => r.MaxCandidates, 8193)));
+        Assert.Equal(2048, (await drafts.AsNoTracking().SingleAsync()).MaxCandidates);
+        Console.WriteLine($"V8_GIB_INITIAL_OVERLAY_MIGRATION {(pg ? "PG" : "SQLITE")} OLD_CANDIDATE_PRESERVED EXPANDED_2048_DOWNGRADE_REFUSED HARD_8193_REFUSED");
     }
 }

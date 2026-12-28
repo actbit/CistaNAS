@@ -1233,6 +1233,8 @@ jobs:
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
           grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
+          grep -F 'V8_GIB_INITIAL_OVERLAY_MIGRATION SQLITE OLD_CANDIDATE_PRESERVED EXPANDED_2048_DOWNGRADE_REFUSED HARD_8193_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_GIB_INITIAL_OVERLAY_MIGRATION PG OLD_CANDIDATE_PRESERVED EXPANDED_2048_DOWNGRADE_REFUSED HARD_8193_REFUSED' artifacts/test-results/sequential-pg.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access

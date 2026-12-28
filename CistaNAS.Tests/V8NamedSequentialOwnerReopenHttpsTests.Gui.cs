@@ -54,7 +54,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         bool mixed = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_MIXED_SPARSE") == "1";
         bool dense = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_DENSE") == "1";
         Assert.False(dense && !mixed);
-        int size = dense ? 96 * 1048576 : (mixed ? 17 : 1) * 1048576 + 37;
+        bool gib = dense && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_GIB") == "1";
+        int size = dense ? (gib ? 1024 : 96) * 1048576 : (mixed ? 17 : 1) * 1048576 + 37;
         byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
         byte[] initialSha;
         if (dense) initialSha = DenseGuiSha(size, 1);
@@ -66,7 +67,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(dense ? 10 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(gib ? 40 : dense ? 10 : mixed ? 5 : 3));
         try
         {
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
@@ -92,7 +93,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             for (int i = 0; i < bytes; i++)
                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
             if (generation >= 2 && offset == 0) page[12345] = 0x55;
-            if (generation >= 3 && offset == 95 * 1048576) page[7] = 0x77;
+            if (generation >= 3 && offset == size - page.Length) page[7] = 0x77;
             hash.AppendData(page, 0, bytes);
         }
         return hash.GetHashAndReset();
@@ -176,7 +177,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (dense)
                     {
                         byte[] page = new byte[1048576];
-                        // A genuine mounted file, 96 full pages; no full-file RAM buffer.
+                        // A genuine mounted file, each full page generated independently; no full-file RAM buffer.
                         for (int offset = 0; offset < fixture.Size; offset += page.Length)
                         {
                             fixture.Stop.ThrowIfCancellationRequested();
@@ -184,7 +185,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
                             RandomAccess.Write(file, page, offset);
                         }
-                        Console.WriteLine("V8_DENSE_NATIVE_WRITE PAGES=96 PAGE_BYTES=1048576");
+                        Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={fixture.Size / page.Length} PAGE_BYTES=1048576");
                     }
                     else
                     {
@@ -197,7 +198,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
                     RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
-                        iteration == 1 ? 12345 : (dense ? 95 : 16) * 1048576 + 7);
+                        iteration == 1 ? 12345 : (dense ? fixture.Size / 1048576 - 1 : 16) * 1048576 + 7);
                     RandomAccess.FlushToDisk(file);
                 }
                 await using (var file = File.OpenRead(local))

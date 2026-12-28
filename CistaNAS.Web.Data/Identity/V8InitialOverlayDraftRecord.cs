@@ -30,7 +30,7 @@ public sealed class V8InitialOverlayDraftRecord
             row.ToTable("V8InitialOverlayDrafts", table =>
             {
                 table.HasCheckConstraint("CK_V8InitialOverlayDrafts_Geometry",
-                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"MaxPlainLength\" BETWEEN 1 AND 68719476736 AND \"MaxCandidates\" BETWEEN 1 AND 128 AND \"ReservedCiphertextBytes\" > 0");
+                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"MaxPlainLength\" BETWEEN 1 AND 68719476736 AND \"MaxCandidates\" BETWEEN 1 AND 8192 AND \"ReservedCiphertextBytes\" > 0");
                 table.HasCheckConstraint("CK_V8InitialOverlayDrafts_Binding",
                     "\"DraftId\" <> \"SaveId\" AND length(\"OwnerFingerprint\") = 64 AND length(\"InitialAuthenticatedName\") BETWEEN 1 AND 8192");
                 table.HasCheckConstraint("CK_V8InitialOverlayDrafts_Frozen",

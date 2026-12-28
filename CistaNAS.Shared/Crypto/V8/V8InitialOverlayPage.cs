@@ -31,7 +31,11 @@ internal static class V8InitialOverlayPage
 {
     internal const int PlainBytes = V8SequentialSavePreparation.PlainChunkLimit;
     internal const int CiphertextBytes = PlainBytes + 12 + 16;
-    internal const int MaxRetainedCandidates = V8DeltaOverlayPage.MaxRetainedCandidates;
+    // Initial unknown-length creation is distinct from delta edits. 8192
+    // encrypted one-MiB candidates allow GiB-scale dense creation with bounded
+    // dirty RAM and room for repeated page staging. Admission still charges
+    // every possible retained candidate and enforces the explicit file limit.
+    internal const int MaxRetainedCandidates = 8192;
 
     internal static bool Valid(V8InitialOverlayCoordinate? c)
         => c?.Target is { ContentGeneration: 1, File: { } file }

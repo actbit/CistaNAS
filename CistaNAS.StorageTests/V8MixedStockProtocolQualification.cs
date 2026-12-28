@@ -1045,7 +1045,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested ? 6 : 4));
 #endif
@@ -1103,10 +1103,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             env[mode + "MaxInitialFileBytes"] = PracticalMaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
 #if CISTANAS_PG_BROWSER_QA
             if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
-                env[mode + "MaxInitialOverlayCandidates"] = "128";
+                env[mode + "MaxInitialOverlayCandidates"] = V8StockPgNativeGuiQualification.DenseCandidateLimit.ToString(System.Globalization.CultureInfo.InvariantCulture);
 #endif
             env[mode + "VerificationMaxCiphertextBytes"] = "68719476736";
             env[mode + "VerificationTimeoutSeconds"] = "120";
+#if CISTANAS_PG_BROWSER_QA
+            if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
+            {
+                // The strict profile must cover its maximum future eight signed volumes,
+                // not only the single GiB file in this disposable qualification.
+                env[mode + "VerificationMaxCiphertextBytes"] = "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = "1800";
+            }
+#endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;
             env[mode + "MixedLegacy__V8PathPrefix"] = _prefix;
             env[mode + "MixedLegacy__VerificationMaxBytes"] = "67108864";

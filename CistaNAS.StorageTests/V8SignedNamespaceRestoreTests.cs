@@ -928,7 +928,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
 #if CISTANAS_PG_BROWSER_QA
-                        if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
+                        if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
+                            budget = new V8PairVerificationBudget(8L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(25));
+                        else if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
                             budget = new V8PairVerificationBudget(1024L * 1024 * 1024, TimeSpan.FromMinutes(8));
                         else if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
@@ -1272,12 +1274,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var retainedDraft = await independent.Set<V8InitialOverlayDraftRecord>().AsNoTracking()
                                     .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
                                 Assert.True(retainedDraft.Completed);
-                                Assert.Equal(128, retainedDraft.MaxCandidates);
+                                Assert.Equal(V8StockPgNativeGuiQualification.DenseCandidateLimit, retainedDraft.MaxCandidates);
                                 Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, retainedDraft.FrozenPlaintextLength);
                                 int candidates = await independent.Set<V8InitialOverlayCandidateRecord>().AsNoTracking()
                                     .CountAsync(r => r.DeploymentId == deployment && r.VolumeId == denseVolume && r.FileId == denseScope.File.FileId, liveRead.Token);
-                                Assert.InRange(candidates, 17, 128);
-                                Console.WriteLine($"V8_DENSE_RESTORED_OVERLAY_CANDIDATES={candidates} LIMIT=128");
+                                Assert.InRange(candidates, V8StockPgNativeGuiQualification.DenseLength / 1048576 - 4,
+                                    V8StockPgNativeGuiQualification.DenseCandidateLimit);
+                                Console.WriteLine($"V8_DENSE_RESTORED_OVERLAY_CANDIDATES={candidates} LIMIT={V8StockPgNativeGuiQualification.DenseCandidateLimit}");
                                 var denseDelta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore
                                     .DescribeNamedOwnForAccountAsync(independent, denseScope, owner, liveRead.Token));
                                 Assert.Single(denseDelta.Intent.Chunks.Where(c => c.Changed));
@@ -1325,7 +1328,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Equal(V8StockPgNativeGuiQualification.DenseLength, reader.Length);
                                     byte[] expected = new byte[1048576], read = new byte[1048576];
                                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                                    for (int ordinal = 0; ordinal < 96; ordinal++)
+                                    for (int ordinal = 0; ordinal < V8StockPgNativeGuiQualification.DenseLength / read.Length; ordinal++)
                                     {
                                         V8StockPgNativeGuiQualification.FillDensePage(expected, ordinal, generation);
                                         int offset = 0;
