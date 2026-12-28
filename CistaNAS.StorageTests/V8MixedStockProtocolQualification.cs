@@ -304,9 +304,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 enrollment.Salt, 1, _deployment, session.Pin))
             {
                 int before = observed.Writes;
-                await Assert.ThrowsAsync<InvalidDataException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+                var rejected = await Assert.ThrowsAsync<V8InitialCapacityException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
                     session, volume, enrollment.Card, "oversized.bin", PracticalMaxLength + 1, null, null, 0,
                     key, tooLarge, ct, ct));
+                Assert.Equal(V8InitialCapacityFailure.FileTooLarge, rejected.Failure);
+                Assert.Equal(PracticalRoots - 1, rejected.AvailableRoots);
+                Assert.Equal(PracticalRoots, rejected.RootLimit);
+                Assert.Equal(PracticalMaxLength, rejected.MaxBytes);
+                Assert.Equal(PracticalMaxLength + 1, rejected.RequestedBytes);
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
@@ -346,6 +351,13 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             using (var body = new PatternSource(LargeLength, 73, 4))
                 await Assert.ThrowsAsync<V8SparseForwardChangeBudgetException>(() => draft.SaveAsync(body, ct));
             Assert.Equal(writes, observed.Writes);
+            // Prepare while there is room, but do not reserve or read a body.
+            // Another sequence consumes all remaining roots before confirmation.
+            using var waitingSigner = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
+                enrollment.Salt, 1, _deployment, session.Pin);
+            using var waitingDraft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
+                enrollment.Card, "prepared-before-capacity-filled.bin", 1, null, null, 0, key, waitingSigner, ct, ct);
+            Assert.Equal(writes, observed.Writes);
             for (int n = 0; n < PracticalRoots - 2; n++)
             {
                 var (name, length, seed, generation) = SmallFile(n);
@@ -361,10 +373,25 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
             Assert.Equal(0, full.AvailableInitialRoots);
             writes = observed.Writes;
+            using (var body = new PatternSource(1, 17, 1))
+            {
+                var rejectedAtConfirm = await Assert.ThrowsAsync<V8InitialCapacityException>(() => waitingDraft.SaveAsync(body, ct));
+                Assert.Equal(V8InitialCapacityFailure.NoReservationSlots, rejectedAtConfirm.Failure);
+                Assert.Equal(0L, body.BytesRead);
+                Assert.False(waitingDraft.CanConfirmFinal);
+                Assert.Equal(writes, observed.Writes);
+            }
+            Console.WriteLine("V8_MIXED_NEW_FILE_CAPACITY_CHANGED_BEFORE_CONFIRM NO_BODY NO_WRITE");
             using (var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
                 enrollment.Salt, 1, _deployment, session.Pin))
-                await Assert.ThrowsAsync<InvalidDataException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
+            {
+                var rejected = await Assert.ThrowsAsync<V8InitialCapacityException>(() => client.PrepareNormalOwnerStreamWithCryptoAsync(
                     session, volume, enrollment.Card, "extra-root.bin", 1, null, null, 0, key, signer, ct, ct));
+                Assert.Equal(V8InitialCapacityFailure.NoReservationSlots, rejected.Failure);
+                Assert.Equal(0, rejected.AvailableRoots);
+                Assert.Equal(PracticalRoots, rejected.RootLimit);
+                Assert.Equal(PracticalMaxLength, rejected.MaxBytes);
+            }
             Assert.Equal(writes, observed.Writes);
             var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
                 session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));

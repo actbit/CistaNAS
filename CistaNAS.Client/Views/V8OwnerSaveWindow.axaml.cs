@@ -286,7 +286,9 @@ public partial class V8OwnerSaveWindow : Window
             or NotSupportedException or OperationCanceledException or InvalidOperationException)
         {
             if (!_stop.IsCancellationRequested)
-                Status.Text = "準備に失敗しました。パスワード、ファイル名とサイズを確認してください。";
+                Status.Text = ex is V8InitialCapacityException capacity
+                    ? capacity.UserMessage
+                    : "準備に失敗しました。パスワード、ファイル名とサイズを確認してください。";
         }
         finally
         {

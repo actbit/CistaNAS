@@ -841,7 +841,12 @@ else
                 prepared = null;
             }
         }
-        catch (Exception) { if (IsCurrent(stop, version)) _error = "送信を準備できませんでした。容量、対象、パスワードを確認してください。"; }
+        catch (Exception ex)
+        {
+            if (IsCurrent(stop, version)) _error = ex is V8InitialCapacityException capacity
+                ? capacity.UserMessage
+                : "送信を準備できませんでした。容量、対象、パスワードを確認してください。";
+        }
         finally
         {
             prepared?.Dispose();
@@ -882,7 +887,9 @@ else
         {
             if (IsCurrent(stop, version))
             {
-                _error = ex is V8SparseForwardChangeBudgetException
+                _error = ex is V8InitialCapacityException capacity
+                    ? capacity.UserMessage
+                    : ex is V8SparseForwardChangeBudgetException
                     ? "変更量が一時RAM上限（4MiB）またはサーバーの差分上限を超えました。保存予約を開始しておらず、元のファイルは変更されていません。マウント先での範囲編集、または別名保存を選べます。"
                     : draft.CanConfirmFinal
                     ? "確定結果が不明です。同じ署名済み確定内容を再確認できます。"

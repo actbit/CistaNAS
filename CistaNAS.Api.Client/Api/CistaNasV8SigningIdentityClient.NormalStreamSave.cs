@@ -10,8 +10,45 @@ namespace CistaNAS.Client.Api;
 internal sealed class V8SparseForwardChangeBudgetException()
     : IOException("The sparse forward replacement exceeds its bounded change budget. The previous file remains unchanged.");
 
+// Only raised before reading the new-file body or beginning its reservation.
+// Values came from the exact authenticated, scope-checked capacity response.
+internal enum V8InitialCapacityFailure { NoReservationSlots, FileTooLarge }
+
+internal sealed class V8InitialCapacityException(V8InitialCapacityFailure failure, V8OwnerWriterInitialCapacity capacity, long requestedBytes)
+    : IOException("The verified new-file reservation budget cannot admit this source.")
+{
+    internal V8InitialCapacityFailure Failure { get; } = failure;
+    internal int AvailableRoots { get; } = capacity.AvailableInitialRoots;
+    internal int RootLimit { get; } = capacity.InitialRootLimit;
+    internal long MaxBytes { get; } = capacity.MaxNewPlainLength;
+    internal long RequestedBytes { get; } = requestedBytes;
+
+    internal string UserMessage
+    {
+        get
+        {
+            string slots = $"残り {AvailableRoots}/{RootLimit} 件";
+            string bytes = RequestedBytes.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+            string limit = MaxBytes.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+            return Failure == V8InitialCapacityFailure.NoReservationSlots
+                ? $"新規ファイルの予約枠がありません（{slots}）。保持済みの初回予約も枠を使用します。物理ディスクの空き容量とは異なります。保存予約は開始していません。"
+                : $"選択したファイルは {bytes} バイトですが、新規1ファイルの上限は {limit} バイトです（予約枠 {slots}）。保存予約は開始していません。";
+        }
+    }
+}
+
 public sealed partial class CistaNasV8SigningIdentityClient
 {
+    private static void RequireInitialCapacity(V8OwnerWriterInitialCapacity? capacity, long length)
+    {
+        // Unavailable/malformed responses must never be presented as a known quota.
+        if (capacity is null) throw new InvalidDataException("The verified new-file reservation budget is unavailable.");
+        if (capacity.AvailableInitialRoots < 1)
+            throw new V8InitialCapacityException(V8InitialCapacityFailure.NoReservationSlots, capacity, length);
+        if (length > capacity.MaxNewPlainLength)
+            throw new V8InitialCapacityException(V8InitialCapacityFailure.FileTooLarge, capacity, length);
+    }
+
     /// <summary>One explicitly selected normal V8 file transfer. Preparation
     /// reads authenticated metadata only; it never opens an upload reservation.
     /// On confirmation the source is streamed forward once. An uncertain final
@@ -84,8 +121,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     : V8NamespaceRecords.SealWithSigner(sourceName, group, mutation, login.Pin, signer);
                 RequireFreeInitialName(names, name);
                 var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
-                if (capacity is null || capacity.AvailableInitialRoots < 1 || length > capacity.MaxNewPlainLength)
-                    throw new InvalidDataException("The current new-file reservation budget cannot admit this source.");
+                RequireInitialCapacity(capacity, length);
             }
             else
             {
@@ -213,8 +249,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                         if (initialName is not null)
                         {
                             var capacity = await client.ReadNormalWriterInitialCapacityAsync(login, Target.File.VolumeId, stop).ConfigureAwait(false);
-                            if (capacity is null || capacity.AvailableInitialRoots < 1 || Length > capacity.MaxNewPlainLength)
-                                throw new InvalidDataException("The new-file reservation budget changed.");
+                            RequireInitialCapacity(capacity, Length);
                             max = await client.ReadNormalInitialStreamLengthAsync(login, Target, stop).ConfigureAwait(false);
                         }
                         else
