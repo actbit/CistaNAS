@@ -431,7 +431,7 @@ jobs:
             export CISTANAS_QA_PG_RISK_ORDINALS=1
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-cross-volume ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
-            export CISTANAS_QA_PG_RISK_CROSS_VOLUME=1
+            export CISTANAS_QA_PG_RISK_CROSS_VOLUME=1 CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE=1
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-capacity-race ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_CAPACITY_RACE=1
@@ -547,9 +547,12 @@ jobs:
             report=artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_CROSS_VOLUME ID=R-080 SAME_OWNER_TWO_LOGINS SAME_NAME DISTINCT_VOLUME_FILE_AND_GROUP_KEYS PARALLEL_G1_G2 RELOGIN' "$report"
             grep -F 'V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS' "$report"
+            for generation in 1 2; do
+              grep -F "V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM=LINUX PARALLEL_GENERATION=${generation} TWO_MOUNTS_DETACHED" "$report"
+            done
             for volume in 0 1; do
               for generation in 1 2; do
-                grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=HTTPS_PARALLEL VOLUME_INDEX=${volume} GENERATION=${generation} SHA=[0-9A-F]{64}" "$report"
+                grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=NATIVE_PARALLEL VOLUME_INDEX=${volume} GENERATION=${generation} SHA=[0-9A-F]{64}" "$report"
                 grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=INDEPENDENT VOLUME_INDEX=${volume} GENERATION=${generation} SHA=[0-9A-F]{64}" "$report"
               done
               grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=HTTPS_RELOGIN VOLUME_INDEX=${volume} GENERATION=2 SHA=[0-9A-F]{64}" "$report"

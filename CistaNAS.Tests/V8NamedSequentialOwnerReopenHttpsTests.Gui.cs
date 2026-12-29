@@ -74,9 +74,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_CROSS_PEER") is not null ? 6 : twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 5 : 3));
         try
         {
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_CROSS_PEER") is { } crossPeer)
+            {
+                var fixture = new GuiMountFixture(origin, user, Required("LOGIN_PASSWORD"), Guid.Parse(Required("DEPLOYMENT")),
+                    Guid.Parse(Required("VOLUME")), new V8SlotSignerPin(user, Required("FINGERPRINT")),
+                    "same-name-separate-volume.bin", volumePassword, communicationPassword, [], 0, [], 0, stop.Token);
+                await ExerciseCrossVolumeNativeAsync(fixture, Guid.Parse(crossPeer), int.Parse(Required("CROSS_GENERATION")),
+                    (f, exercise) => WithSeparateLinuxMountAsync(f, exercise));
+                return;
+            }
             if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is { } legacy)
                 await ExerciseLegacyLinuxAsync(origin, user, Required("LOGIN_PASSWORD"), legacy, stop.Token);
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
@@ -236,6 +245,53 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             Console.WriteLine($"V8_RISK_NATIVE_PINNED_READ G1={oldSha} NEW_G2={latestSha} BYTES={fixture.Size}");
         }
         finally { CryptographicOperations.ZeroMemory(group); }
+    }
+
+    private static async Task ExerciseCrossVolumeNativeAsync(GuiMountFixture fixture, Guid peerVolume, int generation,
+        Func<GuiMountFixture, Func<string, Task>, Task> withMount)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        Assert.NotEqual(fixture.VolumeId, peerVolume);
+        Assert.InRange(generation, 1, 2);
+        static byte[] Oracle(int index, int gen)
+        {
+            byte[] bytes = Enumerable.Range(0, 2 * 1048576 + 1)
+                .Select(i => unchecked((byte)(i * 37 + (i >> 11) * 19 + index * 43 + 7))).ToArray();
+            if (gen == 2) bytes[index == 0 ? 12345 : 1048576 + 77] ^= 0xff;
+            return bytes;
+        }
+        await withMount(fixture, first => withMount(fixture with { VolumeId = peerVolume }, async second =>
+        {
+            Assert.NotEqual(first, second);
+            using var barrier = new Barrier(2);
+            async Task Save(string mount, int index)
+            {
+                await Task.Run(() =>
+                {
+                    string path = Path.Combine(mount, fixture.RelativePath);
+                    byte[] expected = Oracle(index, generation);
+                    if (generation == 1) Assert.False(File.Exists(path));
+                    else Assert.Equal(Oracle(index, 1), File.ReadAllBytes(path));
+                    using (var writer = File.OpenHandle(path, generation == 1 ? FileMode.CreateNew : FileMode.Open,
+                        FileAccess.ReadWrite, FileShare.ReadWrite))
+                    {
+                        Assert.True(barrier.SignalAndWait(TimeSpan.FromSeconds(30), fixture.Stop));
+                        if (generation == 1) RandomAccess.Write(writer, expected, 0);
+                        else
+                        {
+                            int offset = index == 0 ? 12345 : 1048576 + 77;
+                            RandomAccess.Write(writer, expected.AsSpan(offset, 1), offset);
+                        }
+                        RandomAccess.FlushToDisk(writer);
+                    }
+                    Assert.Equal(expected, File.ReadAllBytes(path));
+                    Console.WriteLine($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 VOLUME_INDEX={index} GENERATION={generation} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
+                }, fixture.Stop);
+            }
+            await Task.WhenAll(Save(first, 0), Save(second, 1));
+        }));
+        Console.WriteLine($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PARALLEL_GENERATION={generation} TWO_MOUNTS_DETACHED");
     }
 
     private static async Task WithSeparateLinuxMountAsync(GuiMountFixture fixture, Func<string, Task> exercise)

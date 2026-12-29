@@ -55,9 +55,27 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         patch.CopyTo(oracle, 0);
         patch.CopyTo(oracle, size - patch.Length);
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 6 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_CROSS_PEER") is not null ? 6 : riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 6 : 3));
         try
         {
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_CROSS_PEER") is { } crossPeer)
+            {
+                var fixture = new GuiMountFixture(origin, user, Required("LOGIN_PASSWORD"), Guid.Parse(Required("DEPLOYMENT")),
+                    Guid.Parse(Required("VOLUME")), new V8SlotSignerPin(user, Required("FINGERPRINT")),
+                    "same-name-separate-volume.bin", volumePassword, communicationPassword, [], 0, [], 0, stop.Token);
+                HttpMessageHandler Handler()
+                {
+                    var policy = new X509ChainPolicy { TrustMode = X509ChainTrustMode.CustomRootTrust,
+                        RevocationMode = X509RevocationMode.NoCheck, VerificationFlags = X509VerificationFlags.NoFlag };
+                    policy.CustomTrustStore.Add(ca);
+                    var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false };
+                    handler.SslOptions.CertificateChainPolicy = policy;
+                    return handler;
+                }
+                await ExerciseCrossVolumeNativeAsync(fixture, Guid.Parse(crossPeer), int.Parse(Required("CROSS_GENERATION")),
+                    (f, exercise) => WithSeparateWindowsMountAsync(f, Handler, exercise, false));
+                return;
+            }
             await UseWindowsStockPgGuiAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), mixed ? "pg-mixed-windows-sparse.bin" : "pg-native-gui-sparse.bin",

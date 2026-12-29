@@ -177,7 +177,7 @@ internal static class V8StockPgNativeGuiQualification
 
     internal static async Task RunAsync(string project, Uri origin, string caPath, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
-        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false, string? legacyPassword = null)
+        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false, string? legacyPassword = null, Guid? crossPeer = null, int crossGeneration = 0)
     {
         bool windows = OperatingSystem.IsWindows();
         Assert.True(!mixedWindows || MixedWindowsRequested);
@@ -185,13 +185,13 @@ internal static class V8StockPgNativeGuiQualification
         Assert.False(mixedLinux && mixedWindows);
         Assert.False(dense && (!mixedLinux || !DenseLinuxRequested));
         bool mixed = mixedWindows || mixedLinux;
-        string platform = mixedWindows ? "WINDOWS" : "LINUX";
+        string platform = windows ? "WINDOWS" : "LINUX";
         Assert.True((windows || OperatingSystem.IsLinux()) && origin.IsLoopback && origin.Scheme == "https");
         Assert.True(File.Exists(project) && File.Exists(caPath) && (windows || File.Exists("/dev/fuse")));
         string results = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")
             ?? throw new InvalidOperationException("Missing isolated GUI results directory."));
         Directory.CreateDirectory(results);
-        string reportName = dense ? "pg-mixed-linux-dense-native-gui.trx" : mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
+        string reportName = crossPeer.HasValue ? $"pg-cross-volume-g{crossGeneration}-native.trx" : dense ? "pg-mixed-linux-dense-native-gui.trx" : mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
         string report = Path.Combine(results, reportName);
         Assert.False(File.Exists(report));
         var start = new ProcessStartInfo(windows ? "dotnet" : "xvfb-run")
@@ -247,6 +247,18 @@ internal static class V8StockPgNativeGuiQualification
         if (mixed && !dense && LegacyNativeRequested)
             Set("LEGACY_NATIVE_PASSWORD", legacyPassword ?? throw new InvalidOperationException("Missing isolated legacy volume password."));
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD");
+        if (crossPeer.HasValue)
+        {
+            Assert.NotEqual(volume, crossPeer.Value);
+            Assert.InRange(crossGeneration, 1, 2);
+            Set("CROSS_PEER", crossPeer.Value.ToString("D"));
+            Set("CROSS_GENERATION", crossGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_CROSS_PEER");
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_CROSS_GENERATION");
+        }
         Set("ORIGIN", origin.AbsoluteUri);
         Set("DEPLOYMENT", deployment.ToString("D"));
         Set("VOLUME", volume.ToString("D"));
@@ -269,6 +281,17 @@ internal static class V8StockPgNativeGuiQualification
             Assert.Equal("Passed", (string?)result.Attribute("outcome"));
             Assert.EndsWith("." + method, (string?)result.Attribute("testName"));
             string evidence = await File.ReadAllTextAsync(report, ct);
+            if (crossPeer.HasValue)
+            {
+                for (int index = 0; index < 2; index++)
+                {
+                    byte[] expected = V8MixedStockProtocolQualification.CrossVolumeOracle(index, crossGeneration);
+                    Assert.Contains($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 VOLUME_INDEX={index} GENERATION={crossGeneration} SHA={Convert.ToHexString(SHA256.HashData(expected))}", evidence, StringComparison.Ordinal);
+                }
+                Assert.Contains($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PARALLEL_GENERATION={crossGeneration} TWO_MOUNTS_DETACHED", evidence, StringComparison.Ordinal);
+                Console.WriteLine($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM={platform} PARALLEL_GENERATION={crossGeneration} TWO_MOUNTS_DETACHED");
+                return;
+            }
             string sha = dense ? DenseSha(3) : Convert.ToHexString(SHA256.HashData(mixed ? MixedWindowsOracle(3) : Oracle()));
             if (mixed && !dense) Assert.Equal(MixedWindowsFinalSha, sha);
             for (int i = 0; i < 3; i++)

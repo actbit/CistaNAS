@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-cross-volume' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -105,6 +105,10 @@ try {
     $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
     $env:CISTANAS_QA_PG_GUI_RESULTS = $results
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-cross-volume') {
+        $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME = '1'
+        $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE = '1'
+    }
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_PINNED_READ = '1'
     }
@@ -148,6 +152,12 @@ try {
     Get-Content -LiteralPath (Join-Path $root 'test-error.log')
     if ($test.ExitCode -ne 0) { throw "Native PG qualification exited $($test.ExitCode)." }
     $report = Get-Content (Join-Path $results 'pg-stock-windows.trx') -Raw
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-cross-volume') {
+        foreach ($g in 1,2) {
+            if (-not $report.Contains("V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM=WINDOWS PARALLEL_GENERATION=$g TWO_MOUNTS_DETACHED")) { throw 'Missing two distinct native mounts' }
+        }
+        if (-not $report.Contains('V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS')) { throw 'Missing independent pair restoration' }
+    }
     $gui = Get-Content (Join-Path $results 'pg-stock-native-gui.trx') -Raw
     foreach ($marker in @('V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED','V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT','V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE')) {
         if (-not $report.Contains($marker)) { throw "Missing $marker" }

@@ -55,7 +55,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private readonly V8PinnedReadScope?[] crossVolumeG2 = new V8PinnedReadScope?[2];
     internal int CrossVolumeCount => CrossVolumeRequested ? crossVolumeIds.Length : 0;
     private const string CrossVolumeName = "same-name-separate-volume.bin";
-    private static byte[] CrossVolumeOracle(int index, int generation)
+    internal static byte[] CrossVolumeOracle(int index, int generation)
     {
         byte[] bytes = Enumerable.Range(0, 2 * 1048576 + 1)
             .Select(i => unchecked((byte)(i * 37 + (i >> 11) * 19 + index * 43 + 7))).ToArray();
@@ -1051,15 +1051,41 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             for (int generation = 1; generation <= 2; generation++)
             {
                 int currentGeneration = generation;
-                using var preparedA = await devices[0].PrepareNormalOwnerStreamAsync(sessions[0], volumes[0], enrollment.Card,
-                    CrossVolumeName, CrossVolumeOracle(0, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
-                    generation == 2 ? crossVolumeG1[0] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
-                using var preparedB = await devices[1].PrepareNormalOwnerStreamAsync(sessions[1], volumes[1], enrollment.Card,
-                    CrossVolumeName, CrossVolumeOracle(1, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
-                    generation == 2 ? crossVolumeG1[1] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
-                using var inputA = new MemoryStream(CrossVolumeOracle(0, currentGeneration), writable: false);
-                using var inputB = new MemoryStream(CrossVolumeOracle(1, currentGeneration), writable: false);
-                var parallel = await Task.WhenAll(preparedA.SaveAsync(inputA, ct), preparedB.SaveAsync(inputB, ct));
+                bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE") == "1";
+                V8PinnedReadScope[] parallel;
+                if (native)
+                {
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+                    using var rootCert = X509CertificateLoader.LoadCertificate(_nativeRoot);
+                    string caPath = Path.Combine(_runtime, "fixture-cross-volume-ca.pem");
+                    File.WriteAllText(caPath, rootCert.ExportCertificatePem());
+                    string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
+                        ?? throw new InvalidOperationException("Missing isolated cross volume native fixture project.");
+                    await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath, _deployment, crossVolumeIds[0],
+                        pin, _login, phrase, password, ct, crossPeer: crossVolumeIds[1], crossGeneration: currentGeneration);
+                    parallel = new V8PinnedReadScope[2];
+                    for (int index = 0; index < 2; index++)
+                    {
+                        var names = Assert.IsType<V8VerifiedNamespace>(await devices[index].ListVerifiedOwnerNamespaceAsync(sessions[index],
+                            enrollment.Card, crossVolumeIds[index], 1, keys[index], ct, currentGeneration, ct));
+                        parallel[index] = Assert.IsType<V8PinnedReadScope>(Assert.Single(names.Entries).FileScope);
+                    }
+#else
+                    throw new InvalidOperationException("Requires native qualification build.");
+#endif
+                }
+                else
+                {
+                    using var preparedA = await devices[0].PrepareNormalOwnerStreamAsync(sessions[0], volumes[0], enrollment.Card,
+                        CrossVolumeName, CrossVolumeOracle(0, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                        generation == 2 ? crossVolumeG1[0] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                    using var preparedB = await devices[1].PrepareNormalOwnerStreamAsync(sessions[1], volumes[1], enrollment.Card,
+                        CrossVolumeName, CrossVolumeOracle(1, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                        generation == 2 ? crossVolumeG1[1] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                    using var inputA = new MemoryStream(CrossVolumeOracle(0, currentGeneration), writable: false);
+                    using var inputB = new MemoryStream(CrossVolumeOracle(1, currentGeneration), writable: false);
+                    parallel = await Task.WhenAll(preparedA.SaveAsync(inputA, ct), preparedB.SaveAsync(inputB, ct));
+                }
                 Assert.NotEqual(parallel[0].File.FileId, parallel[1].File.FileId);
                 for (int index = 0; index < 2; index++)
                 {
@@ -1074,7 +1100,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(parallel[index], liveEntry.FileScope);
                     using var reader = await devices[index].OpenVerifiedOwnerPinnedFileAsync(sessions[index], parallel[index],
                         liveEntry.VerifiedMetadata!, keys[index], ct, ct);
-                    await VerifyCrossVolumeBytes(reader, index, currentGeneration, "HTTPS_PARALLEL", ct);
+                    await VerifyCrossVolumeBytes(reader, index, currentGeneration, native ? "NATIVE_PARALLEL" : "HTTPS_PARALLEL", ct);
                 }
             }
             // A fresh ordinary login on the same account sees both independent
