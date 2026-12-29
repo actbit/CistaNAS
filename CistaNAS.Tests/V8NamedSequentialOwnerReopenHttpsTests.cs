@@ -5790,7 +5790,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         private HttpRequestMessage? heldOrdinal;
         private V8SequentialObject? heldObject;
         private bool sawOutOfOrder, rejectedMissing;
-        private static bool LocalFaultRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_LOCAL_FAULTS") == "1";
+        private static bool DiskFullRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DISK_FULL") == "1";
+        private static bool LocalFaultRisk => DiskFullRisk || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_LOCAL_FAULTS") == "1";
         private static bool OrdinalRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_ORDINALS") == "1";
         protected override void Dispose(bool disposing)
         {
@@ -5952,6 +5953,56 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.Null(admission.ReadyCommitSha256);
                 Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
                 Console.WriteLine($"V8_RISK_SQLITE_LOCAL ID={risk} FAULT={fault} CLIENT_STATUS={status} G1_CURRENT ORDINAL_BOUND NO_READY_NO_RECEIPT");
+            }
+
+            if (DiskFullRisk)
+            {
+                // Mount a 64KiB memory filesystem ONLY on the newly-created empty
+                // synthetic save parent. Never fill or alter the runner's root disk.
+                async Task<string> Command(string executable, params string[] args)
+                {
+                    var spec = new System.Diagnostics.ProcessStartInfo(executable)
+                    { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                    foreach (string arg in args) spec.ArgumentList.Add(arg);
+                    using var proc = System.Diagnostics.Process.Start(spec) ?? throw new IOException("Could not start isolated fixture command.");
+                    Task<string> stdout = proc.StandardOutput.ReadToEndAsync();
+                    Task<string> stderr = proc.StandardError.ReadToEndAsync();
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    await proc.WaitForExitAsync(limit.Token);
+                    Assert.True(proc.ExitCode == 0, "Isolated fixture command failed: " + (await stderr).Trim());
+                    return (await stdout).Trim();
+                }
+                string uid = await Command("id", "-u"), gid = await Command("id", "-g");
+                Assert.True(int.TryParse(uid, out int userId) && userId > 0);
+                Assert.True(int.TryParse(gid, out int groupId) && groupId > 0);
+                bool mounted = false;
+                try
+                {
+                    await Command("sudo", "-n", "mount", "-t", "tmpfs", "-o",
+                        $"size=65536,mode=0700,uid={userId},gid={groupId},nosuid,nodev,noexec", "cistanas-qa-isolated", parent);
+                    mounted = true;
+                    string probe = Path.Combine(parent, "enospc-probe");
+                    try
+                    {
+                        var failure = await Assert.ThrowsAnyAsync<IOException>(() => File.WriteAllBytesAsync(probe, new byte[128 * 1024], ct));
+                        Assert.True(failure.Message.Contains("space", StringComparison.OrdinalIgnoreCase)
+                            || (failure.HResult & 0xffff) is 28 or 112, "Expected actual ENOSPC from the test-only tmpfs.");
+                    }
+                    finally { if (File.Exists(probe)) File.Delete(probe); }
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                    await RejectStage("R-118", "LOCAL_ACTUAL_ENOSPC");
+                    Assert.False(await objects.ExistsAsync(key, ct));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                }
+                finally
+                {
+                    if (mounted) await Command("sudo", "-n", "umount", parent);
+                }
+                Assert.Equal(originalMode, File.GetUnixFileMode(parent));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+                Console.WriteLine($"V8_RISK_SQLITE_LOCAL EXACT_OBJECTS_SHA={originalObjects} SAME_CIPHERTEXT_RETRY");
+                return;
             }
 
             // Restrict a new empty, exact per-save fixture directory only.
