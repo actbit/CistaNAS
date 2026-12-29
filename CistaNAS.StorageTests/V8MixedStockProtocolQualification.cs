@@ -67,6 +67,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
     internal static bool RootBoundaryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ROOT_BOUNDARY") == "1";
+    internal static bool CapacityRaceRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CAPACITY_RACE") == "1";
+    private int? capacityRaceWinnerSeed;
     internal static int PracticalRoots
     {
         get
@@ -81,6 +83,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
 #endif
             if (RootBoundaryRequested) return V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots;
+            if (CapacityRaceRequested) return 3;
             return 8;
         }
     }
@@ -1690,6 +1693,20 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
+            await using var ordinalInventory = OrdinalRiskRequested ? OpenOrdinalInventory() : null;
+            S3StorageProvider OpenOrdinalInventory()
+            {
+                var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
+                Assert.True(endpoint.IsLoopback && endpoint.Scheme == "http" && endpoint.Port > 1024);
+                Assert.StartsWith("qa-mixed-v8-", _v8Bucket);
+                var sdk = new Amazon.S3.AmazonS3Client(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!,
+                    Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!, new Amazon.S3.AmazonS3Config
+                    {
+                        RegionEndpoint = Amazon.RegionEndpoint.USEast1,
+                        ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true,
+                    });
+                return new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk);
+            }
             using var peerWire = ConcurrentReadRiskRequested ? new MixedWriterObserver(trust()) : null;
             string? peerToken = peerWire is not null ? await api.LoginAsync(_owner, _login, ct) : null;
             using var readPeer = peerWire is not null
@@ -1746,6 +1763,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
                         _replayG2Save = draft.Operation;
                         observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
+                        observed.OrdinalInventory = ordinalInventory;
                         if (retainedPeerDraft is not null)
                         {
                             observed.AfterFirstStage = async () =>
@@ -1904,7 +1922,67 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
                 Assert.Equal(64, PracticalRoots);
             }
-            for (int n = 0; n < PracticalRoots - 2; n++)
+            if (CapacityRaceRequested)
+            {
+                Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                    && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                Assert.Equal(3, PracticalRoots);
+                var oneLeft = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                    await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+                Assert.Equal(1, oneLeft.AvailableInitialRoots);
+                using var raceWire = new MixedWriterObserver(trust());
+                using var peer = new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), raceWire);
+                var peerSession = peer.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await peer.GetOwnAsync(ct)), _deployment, pin);
+                var (name, length, seed, generation) = SmallFile(0);
+                using var signerA = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, session.Pin);
+                using var signerB = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, peerSession.Pin);
+                using var a = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume, enrollment.Card,
+                    name, length, null, null, 0, key, signerA, ct, ct);
+                using var b = await peer.PrepareNormalOwnerStreamWithCryptoAsync(peerSession, volume, enrollment.Card,
+                    name, length, null, null, 0, key, signerB, ct, ct);
+                Assert.NotEqual(a.Target.File.FileId, b.Target.File.FileId);
+                Assert.NotEqual(a.Operation, b.Operation);
+                // Both actual normal begin requests pass their independent
+                // client preflight before either reaches the server.
+                int atGate = 0;
+                var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                async Task BothBegin(CancellationToken stop)
+                {
+                    if (Interlocked.Increment(ref atGate) == 2) gate.TrySetResult();
+                    await gate.Task.WaitAsync(TimeSpan.FromSeconds(20), stop);
+                }
+                observed.BeforeBegin = BothBegin;
+                raceWire.BeforeBegin = BothBegin;
+                using var bodyA = new PatternSource(length, seed, generation);
+                using var bodyB = new PatternSource(length, seed + 89, generation);
+                V8PinnedReadScope? resultA = null, resultB = null;
+                int stagesA = observed.Stages, stagesB = raceWire.Stages;
+                async Task<Exception?> SaveA() => await Record.ExceptionAsync(async () => { resultA = await a.SaveAsync(bodyA, ct); });
+                async Task<Exception?> SaveB() => await Record.ExceptionAsync(async () => { resultB = await b.SaveAsync(bodyB, ct); });
+                var errors = await Task.WhenAll(SaveA(), SaveB());
+                Assert.Equal(2, atGate);
+                Assert.True((resultA is not null) != (resultB is not null));
+                bool aWon = resultA is not null;
+                var winner = aWon ? a : b;
+                var loser = aWon ? b : a;
+                Assert.Null(errors[aWon ? 0 : 1]);
+                Assert.True(errors[aWon ? 1 : 0] is HttpRequestException or InvalidDataException or V8InitialCapacityException);
+                Assert.Equal(winner.Target, aWon ? resultA : resultB);
+                Assert.Equal(length, aWon ? bodyA.BytesRead : bodyB.BytesRead);
+                Assert.Equal(0, aWon ? bodyB.BytesRead : bodyA.BytesRead);
+                Assert.Equal(0, aWon ? raceWire.Stages - stagesB : observed.Stages - stagesA);
+                Assert.False(loser.CanConfirmFinal);
+                await using (var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options))
+                {
+                    Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.Equal(1L, (await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r => r.SaveId == winner.Operation, ct)).CompletedGeneration);
+                }
+                capacityRaceWinnerSeed = aWon ? seed : seed + 89;
+                Console.WriteLine($"V8_RISK_CAPACITY_RACE ID=R-073 R-082 TWO_REAL_BEGIN SAME_NAME_DISTINCT_IDS ONE_WINNER LOSER_HTTP={(aWon ? raceWire.LastBeginStatus : observed.LastBeginStatus)} SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT");
+            }
+            else for (int n = 0; n < PracticalRoots - 2; n++)
             {
                 if (RootBoundaryRequested && n == PracticalRoots - 3)
                 {
@@ -2028,6 +2106,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(64, projection.Entries.Select(e => e.FileScope!.File.FileId).Distinct().Count());
             Console.WriteLine($"V8_RISK_ROOT_BOUNDARY INDEPENDENT_RESTORE_COUNT=64 FULL_REMAINING_63_SHA={restoredSha}");
         }
+        if (CapacityRaceRequested) Console.WriteLine($"V8_RISK_CAPACITY_RACE INDEPENDENT_RESTORE_COUNT={PracticalRoots} FULL_SHA={restoredSha}");
         Console.WriteLine($"V8_MIXED_PRACTICAL_RETAINED COUNT={PracticalRoots} SPARSE_G3_ONE_CHANGED FULL_SHA={restoredSha}");
     }
 
@@ -2085,10 +2164,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
-    private static (string Name, int Length, int Seed, int Generation) SmallFile(int n)
-        => ($"mixed-practical-{n:D2}.bin", 4096 + n, 103 + n, 1);
+    private (string Name, int Length, int Seed, int Generation) SmallFile(int n)
+        => ($"mixed-practical-{n:D2}.bin", 4096 + n, n == 0 && capacityRaceWinnerSeed is int seed ? seed : 103 + n, 1);
 
-    private static IEnumerable<(string Name, int Length, int Seed, int Generation)> PracticalFiles()
+    private IEnumerable<(string Name, int Length, int Seed, int Generation)> PracticalFiles()
     {
         yield return (LargeName, LargeLength, 73, 3);
         for (int n = 0; n < PracticalRoots - 2; n++) yield return SmallFile(n);
@@ -2157,12 +2236,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
+        internal Func<CancellationToken, Task>? BeforeBegin;
         internal Func<Task>? AfterFirstStage;
         internal string? LastReadLease;
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private string? replayConnection;
         private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        internal IStorageProvider? OrdinalInventory;
         private byte[]? heldOrdinalBytes;
         private HttpRequestMessage? heldOrdinal;
         private V8SequentialObject? heldObject;
@@ -2204,6 +2285,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 Writes++;
                 if (request.RequestUri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal)) Stages++;
+            }
+            if (BeforeBegin is { } gate && request.Method == HttpMethod.Post
+                && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal))
+            {
+                BeforeBegin = null;
+                await gate(ct);
             }
             if (replayFile is { } f && request.Method == HttpMethod.Post && request.RequestUri is { } uri
                 && uri.IsLoopback && uri.Scheme == "https" && uri.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(f), StringComparison.Ordinal))
@@ -2266,6 +2353,32 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             return response;
         }
 
+        private async Task<(string Db, string Objects)> CaptureOrdinalCutAsync(CancellationToken ct)
+        {
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+            string dbSha = await V8PostgreSqlLogicalCut.ComputeAsync(db, ct);
+            var provider = Assert.IsAssignableFrom<IStorageProvider>(OrdinalInventory);
+            var keys = (await provider.ListAsync(null, ct)).Order(StringComparer.Ordinal).ToArray();
+            Assert.InRange(keys.Length, 1, 256);
+            long total = 0;
+            var manifest = new List<(string Key, long Bytes, string Sha)>(keys.Length);
+            foreach (string key in keys)
+            {
+                byte[] bytes = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+                try
+                {
+                    total = checked(total + bytes.LongLength);
+                    Assert.InRange(total, 1, 128L * 1024 * 1024);
+                    manifest.Add((key, bytes.LongLength, Convert.ToHexString(SHA256.HashData(bytes))));
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+            // ValueTuple default serialization ignores fields, explicitly project properties.
+            string objectsSha = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                manifest.Select(x => new { x.Key, x.Bytes, x.Sha }).ToArray())));
+            return (dbSha, objectsSha);
+        }
+
         private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
         {
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
@@ -2312,10 +2425,16 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     try
                     {
                         // Correct digest but different body at the bound ordinal.
+                        var beforeDenied = OrdinalRiskRequested ? await CaptureOrdinalCutAsync(ct) : default;
                         using var different = Copy(request, changed, sha: Convert.ToHexString(SHA256.HashData(changed)));
                         using var conflict = await base.SendAsync(different, ct);
                         Assert.Equal(System.Net.HttpStatusCode.Conflict, conflict.StatusCode);
                         Console.WriteLine("V8_RISK_REPLAY ID=R-093 HTTP=409 DIFFERENT_IMMUTABLE_ORDINAL_REJECTED");
+                        if (OrdinalRiskRequested)
+                        {
+                            Assert.Equal(beforeDenied, await CaptureOrdinalCutAsync(ct));
+                            Console.WriteLine($"V8_RISK_ORDINAL ID=R-310 DB_AND_OBJECTS_EXACT DB_SHA={beforeDenied.Db} OBJECT_SHA={beforeDenied.Objects}");
+                        }
                         // Body and original digest disagree.
                         using var wrongHash = Copy(request, changed, sha: Convert.ToHexString(digest));
                         using var mismatch = await base.SendAsync(wrongHash, ct);
@@ -2373,6 +2492,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 {
                     Assert.True(sawOutOfOrder);
                     await AssertExactOrdinalsAsync(file, Enumerable.Range(0, LastOrdinal + 1).Where(i => i != 1).ToArray(), ct);
+                    var beforeIncomplete = await CaptureOrdinalCutAsync(ct);
                     using (var incomplete = Copy(request, bytes))
                     using (var denied = await base.SendAsync(incomplete, ct))
                         Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
@@ -2384,6 +2504,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
                         Assert.Null(admission.ReadyCommitSha256);
                     }
+                    Assert.Equal(beforeIncomplete, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_ORDINAL ID=R-311 DB_AND_OBJECTS_EXACT DB_SHA={beforeIncomplete.Db} OBJECT_SHA={beforeIncomplete.Objects}");
                     rejectedMissing = true;
                     Console.WriteLine("V8_RISK_ORDINAL ID=R-311 GENUINE_FINAL_HTTP409 MISSING_1 G1_CURRENT NO_READY_NO_RECEIPT");
                     using (var released = await base.SendAsync(heldOrdinal!, ct))

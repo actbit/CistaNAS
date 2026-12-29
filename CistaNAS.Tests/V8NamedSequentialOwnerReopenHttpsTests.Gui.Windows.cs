@@ -176,6 +176,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     file.Write(fixture.Patch);
                     file.Flush(flushToDisk: true);
                 }
+                else if (mixed && iteration == 1
+                    && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") == "1")
+                {
+                    await ExerciseNativePinnedReadAsync(fixture, path, CreateHandler);
+                    expected[12345] = 0x55;
+                }
                 else if (mixed)
                 {
                     // Separate actual native random-offset edits, each on a
