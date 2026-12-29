@@ -265,16 +265,28 @@ jobs:
             test "$status" -ne 0
             test -s "$fixture/killed.json"
             test -s "$fixture/src.sqlite-wal"
+            cp "$fixture/killed.json" "artifacts/test-results/sqlite-wal-${phase}-killed.json"
             python3 - "$fixture" "$phase" <<'PYWAL'
           import json, os, pathlib, sys
           root, phase = pathlib.Path(sys.argv[1]), sys.argv[2]
           mark = json.loads((root / "killed.json").read_text())
           assert mark["phase"] == phase
           assert mark["walBytes"] > 32 and (root / "src.sqlite-wal").stat().st_size == mark["walBytes"]
-          assert not pathlib.Path(f"/proc/{mark['pid']}").exists(), "Original testhost still exists"
-          print(f"V8_RISK_SQLITE_WAL ID=R-117 PHASE={phase} ORIGINAL_PROCESS_GONE WAL_BYTES={mark['walBytes']}")
+          # A killed Linux child can remain a zombie when the test wrapper
+          # times out without reaping it. Zombies have no open DB handles.
+          proc = pathlib.Path(f"/proc/{mark['pid']}")
+          try:
+              fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+          except FileNotFoundError:
+              fields = None
+          if fields is not None:
+              assert len(fields) >= 50, "Incomplete process stat"
+              assert fields[0] == "Z" and int(fields[49]) == 9, "Original testhost not proven SIGKILL-dead"
+              assert not list((proc / "fd").iterdir()), "Dead process unexpectedly holds file descriptors"
+          state = "REAPED" if fields is None else "SIGKILL_ZOMBIE"
+          print(f"V8_RISK_SQLITE_WAL ID=R-117 PHASE={phase} ORIGINAL_PROCESS_GONE STATE={state} WAL_BYTES={mark['walBytes']}")
           PYWAL
-            cp "$fixture/killed.json" "artifacts/test-results/sqlite-wal-${phase}-killed.json"
+
             # Only unmount orphan mounts below this freshly created fixture.
             while IFS= read -r target; do
               if [[ "$target" == "$fixture/"* ]]; then timeout 10s fusermount3 -uz "$target" || true; fi
@@ -783,5 +795,7 @@ jobs:
         if: always()
         with:
           name: ${{ matrix.profile == 'original' && 'gib-native-qualification-results' || format('gib-native-qualification-results-{0}', matrix.profile) }}
-          path: artifacts/test-results/*.trx
+          path: |
+            artifacts/test-results/*.trx
+            artifacts/test-results/sqlite-wal-*-killed.json
           retention-days: 14
