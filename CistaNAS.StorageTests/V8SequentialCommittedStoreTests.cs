@@ -1776,22 +1776,56 @@ public sealed class V8SequentialCommittedStoreTests
                         finalRevision++;
                         long newLength = (2L + ix) * 1024 * 1024 + 37;
                         var extraRoot = new V8SequentialReservation(new(additional, 2), Guid.NewGuid(), newLength, V8SequentialSavePreparation.PlainChunkLimit);
-                        if (ix == 0)
+                        long retained, body;
+                        bool exactCapacityRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_CAPACITY_LAST_BYTE") == "1";
+                        long remaining = ix; // first save exactly at quota, second one encrypted byte below
+                        await using (var blocked = Open())
                         {
-                            await using var blocked = Open();
-                            Assert.Contains("quota", (await Assert.ThrowsAsync<InvalidDataException>(() =>
-                                new V8SequentialStagingService(blocked, storage, owner).CreateAsync(extraRoot))).Message);
-                            long retained = await blocked.Set<V8SequentialAdmissionRecord>().SumAsync(r => r.ReservedCiphertextBytes);
-                            long body = E2eeCrypto.ComputeEncryptedLength(newLength, V8SequentialSavePreparation.PlainChunkLimit);
-                            var tooSmall = new V8SequentialWriteLimits(newLength, retained + body - 1, maxInitialNamedRoots: 4);
-                            await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(blocked, storage, owner, limits: tooSmall).CreateAsync(extraRoot));
-                            Assert.Equal(2, await blocked.Set<V8SequentialAdmissionRecord>().CountAsync());
+                            if (ix == 0)
+                                Assert.Contains("quota", (await Assert.ThrowsAsync<InvalidDataException>(() =>
+                                    new V8SequentialStagingService(blocked, storage, owner).CreateAsync(extraRoot))).Message);
+                            retained = await blocked.Set<V8SequentialAdmissionRecord>().SumAsync(r => r.ReservedCiphertextBytes);
+                            body = E2eeCrypto.ComputeEncryptedLength(newLength, V8SequentialSavePreparation.PlainChunkLimit);
+                            if (ix == 0 || exactCapacityRisk)
+                            {
+                                var tooSmall = new V8SequentialWriteLimits(newLength, checked(retained + body - 1), maxInitialNamedRoots: 4);
+                                var before = await blocked.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                    .OrderBy(r => r.SaveId).Select(r => new { r.SaveId, r.ReservedCiphertextBytes, r.ExpectedGeneration }).ToArrayAsync();
+                                var oldKeys = (await storage.ListAsync(null, login.Token)).Order(StringComparer.Ordinal).ToArray();
+                                Assert.Contains("quota", (await Assert.ThrowsAsync<InvalidDataException>(() =>
+                                    new V8SequentialStagingService(blocked, storage, owner, limits: tooSmall).CreateAsync(extraRoot))).Message);
+                                await using var fresh = Open();
+                                Assert.Equal(before, await fresh.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                    .OrderBy(r => r.SaveId).Select(r => new { r.SaveId, r.ReservedCiphertextBytes, r.ExpectedGeneration }).ToArrayAsync());
+                                Assert.Equal(2 + ix, before.Length);
+                                Assert.False(await fresh.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == extraRoot.SaveId));
+                                Assert.False(await fresh.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == extraRoot.SaveId));
+                                Assert.Equal(1L, (await fresh.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == additional.FileId)).Generation);
+                                Assert.Equal(oldKeys, (await storage.ListAsync(null, login.Token)).Order(StringComparer.Ordinal).ToArray());
+                                if (exactCapacityRisk)
+                                    Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE ID=R-121 MODE={(seaweed ? "PG_SEAWEED" : "SQLITE")} REQUIRED={retained + body} LIMIT={retained + body - 1} PLUS_ONE_DENIED NO_ADMISSION_NO_ORDINAL_NO_RECEIPT G1_CURRENT OBJECT_KEYS_EXACT");
+                            }
                         }
+                        var selectedLimits = exactCapacityRisk
+                            ? new V8SequentialWriteLimits(newLength, checked(retained + body + remaining), maxInitialNamedRoots: 4)
+                            : rootPolicy;
                         var rootTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, additional, pin, named: true,
-                            limits: rootPolicy, expectedCatalogBefore: finalRevision, retryWithDefaultPolicy: true);
+                            limits: selectedLimits, expectedCatalogBefore: finalRevision, retryWithDefaultPolicy: true);
                         using (var input = new GeneratedBytes(newLength))
                             Assert.Equal(extraRoot.Target, (await V8SequentialSavePreparation.SaveAsync(extraRoot,
                                 input, group, pin, communication, enrollment.Salt, 1, rootTransport)).Published);
+                        if (exactCapacityRisk)
+                        {
+                            await using var charged = Open();
+                            Assert.Equal(retained + body, await charged.Set<V8SequentialAdmissionRecord>().SumAsync(r => r.ReservedCiphertextBytes));
+                            var row = await charged.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == extraRoot.SaveId);
+                            Assert.Equal(body, row.ReservedCiphertextBytes);
+                            Assert.NotNull(row.ReadyCommitSha256);
+                            var receipts = await charged.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.SaveId == extraRoot.SaveId).ToArrayAsync();
+                            Assert.Equal(2L, Assert.Single(receipts).CompletedGeneration);
+                            Assert.Equal(remaining, selectedLimits.MaxRetainedCiphertextBytes - retained - body);
+                            Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE ID=R-121 MODE={(seaweed ? "PG_SEAWEED" : "SQLITE")} PLAIN={newLength} CHARGED_CIPHER={body} REMAINING={remaining} EXACT_RECEIPT");
+                        }
                         finalRevision++;
                         V8AuthenticatedFileReadDescriptor baseLayout;
                         await using (var db = Open())

@@ -57,12 +57,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool InterruptionRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_INTERRUPTION") == "1";
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
+    internal static bool DbDiskFullRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISK_FULL") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool S3KeyCollisionRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_KEY_COLLISION") == "1";
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL") == "1";
-    internal static bool ReplayRiskRequested => S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ReplayRiskRequested => DbDiskFullRequested || S3KeyCollisionRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
@@ -1829,7 +1831,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
-            await using var faultInventory = (S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
+            await using var faultInventory = (DbDiskFullRequested || S3KeyCollisionRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
             S3StorageProvider OpenFaultInventory()
             {
                 Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -1843,7 +1845,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         RegionEndpoint = Amazon.RegionEndpoint.USEast1,
                         ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true,
                     });
-                return new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk);
+                return S3KeyCollisionRequested
+                    ? new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk,
+                        new CistaNAS.Web.Configuration.S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true)
+                    : new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk);
             }
             using var peerWire = ConcurrentReadRiskRequested ? new MixedWriterObserver(trust()) : null;
             string? peerToken = peerWire is not null ? await api.LoginAsync(_owner, _login, ct) : null;
@@ -2585,6 +2590,107 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             return response;
         }
 
+        // Real PG relation extension failure: only a dedicated container
+        // tmpfs tablespace is exhausted. No WAL/root/user disk is filled,
+        // no synthetic SQLSTATE or injected product exception is used.
+        private async Task RejectActualPgDiskFullAsync(HttpRequestMessage request, V8FileDekContext file,
+            byte[] bytes, CancellationToken ct)
+        {
+            Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var conn = new Npgsql.NpgsqlConnectionStringBuilder(replayConnection!);
+            Assert.Equal("127.0.0.1", conn.Host); Assert.StartsWith("backup_mixed", conn.Database);
+            Assert.False(conn.Pooling);
+            string container = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER")!;
+            Assert.Matches("^[a-f0-9]{64}$", container);
+            async Task<(int Code, string Out, string Error)> Docker(CancellationToken stop, params string[] args)
+            {
+                var start = new ProcessStartInfo("docker") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                foreach (string arg in args) start.ArgumentList.Add(arg);
+                using var process = Process.Start(start) ?? throw new IOException("Isolated Docker fixture process did not start.");
+                var stdout = process.StandardOutput.ReadToEndAsync(stop);
+                var stderr = process.StandardError.ReadToEndAsync(stop);
+                await process.WaitForExitAsync(stop);
+                return (process.ExitCode, await stdout, await stderr);
+            }
+            async Task<(int Code, string Out, string Error)> Shell(CancellationToken stop, string command)
+                => await Docker(stop, "exec", "-u", "postgres", container, "sh", "-c", command);
+            var fs = await Shell(ct, "stat -f -c %T /qa-pg-full && test ! -e /qa-pg-full/filler && test ! -e /qa-pg-full/space && mkdir /qa-pg-full/space");
+            Assert.Equal(0, fs.Code); Assert.Equal("tmpfs", fs.Out.Trim());
+            var before = await CaptureOrdinalCutAsync(ct);
+            await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+            await using var controller = new Npgsql.NpgsqlConnection(replayConnection);
+            await controller.OpenAsync(ct);
+            async Task Exec(string sql, CancellationToken stop)
+            {
+                await using var command = new Npgsql.NpgsqlCommand(sql, controller);
+                await command.ExecuteNonQueryAsync(stop);
+            }
+            async Task<long> Number(string sql, CancellationToken stop)
+            {
+                await using var command = new Npgsql.NpgsqlCommand(sql, controller);
+                return Convert.ToInt64(await command.ExecuteScalarAsync(stop));
+            }
+            const string table = "public.\"V8SequentialAdmissions\"";
+            const string relation = "'public.\"V8SequentialAdmissions\"'::regclass";
+            bool space = false, pad = false, moved = false, tuned = false;
+            int status = 0;
+            var since = DateTimeOffset.UtcNow.AddSeconds(-1).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+            try
+            {
+                Assert.Equal(8192L, await Number("SELECT current_setting('block_size')::bigint", ct));
+                await Exec("CREATE TABLESPACE qa_v8_disk_full LOCATION '/qa-pg-full/space'", ct); space = true;
+                await Exec($"ALTER TABLE {table} SET (autovacuum_enabled=false, fillfactor=100)", ct); tuned = true;
+                // QA-only fixed-size inline pad forces the exact G2 ready
+                // UPDATE to extend its heap; restore the original schema
+                // before comparing the canonical logical cut.
+                await Exec($"ALTER TABLE {table} ADD COLUMN qa_disk_pad bytea", ct); pad = true;
+                await Exec($"ALTER TABLE {table} ALTER COLUMN qa_disk_pad SET STORAGE PLAIN", ct);
+                await Exec($"UPDATE {table} SET qa_disk_pad=decode(repeat('a5',5000),'hex')", ct);
+                await Exec($"VACUUM FULL {table}", ct);
+                await Exec($"ALTER TABLE {table} SET TABLESPACE qa_v8_disk_full", ct); moved = true;
+                long count = await Number($"SELECT count(*) FROM {table}", ct);
+                Assert.True(count > 0);
+                Assert.True(await Number($"SELECT min(pg_column_size(t)) FROM {table} t", ct) > 4096);
+                Assert.Equal(count * 8192, await Number($"SELECT pg_relation_size({relation})", ct));
+                var fill = await Shell(ct, "dd if=/dev/zero of=/qa-pg-full/filler bs=4096 count=4096 2>&1");
+                Assert.NotEqual(0, fill.Code);
+                Assert.Contains("No space left on device", fill.Out, StringComparison.Ordinal);
+                var available = await Shell(ct, "df -Pk /qa-pg-full | tail -1 | awk '{print $4}'");
+                Assert.Equal(0, available.Code); Assert.Equal("0", available.Out.Trim());
+                using var exact = Copy(request, bytes);
+                using var denied = await base.SendAsync(exact, ct);
+                status = (int)denied.StatusCode;
+                Assert.False(denied.IsSuccessStatusCode);
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                await using (var verify = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options))
+                {
+                    Assert.False(await verify.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                    var row = await verify.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                    Assert.Null(row.ReadyCommitSha256);
+                }
+                var logs = await Docker(ct, "logs", "--since", since, container);
+                Assert.Equal(0, logs.Code);
+                string log = logs.Out + logs.Error;
+                Assert.Contains("53100", log, StringComparison.Ordinal);
+                Assert.Contains("No space left on device", log, StringComparison.Ordinal);
+                Assert.Contains("V8SequentialAdmissions", log, StringComparison.Ordinal);
+            }
+            finally
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+                var remove = await Shell(cleanup.Token, "rm -f /qa-pg-full/filler");
+                Assert.Equal(0, remove.Code);
+                if (moved) await Exec($"ALTER TABLE {table} SET TABLESPACE pg_default", cleanup.Token);
+                if (pad) await Exec($"ALTER TABLE {table} DROP COLUMN qa_disk_pad", cleanup.Token);
+                if (tuned) { await Exec($"ALTER TABLE {table} RESET (autovacuum_enabled, fillfactor)", cleanup.Token); await Exec($"VACUUM FULL {table}", cleanup.Token); }
+                if (space) await Exec("DROP TABLESPACE qa_v8_disk_full", cleanup.Token);
+            }
+            Assert.Equal(before, await CaptureOrdinalCutAsync(ct));
+            Console.WriteLine($"V8_RISK_PG_DISK_FULL ID=R-115 ACTUAL_PG_53100 TABLESPACE_ENOSPC HTTP={status} G1_CURRENT NO_READY_NO_RECEIPT DB_SHA={before.Db} OBJECTS_SHA={before.Objects}");
+        }
+
         private async Task<(string Db, string Objects)> CaptureOrdinalCutAsync(CancellationToken ct)
         {
             await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
@@ -2850,6 +2956,55 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Console.WriteLine("V8_RISK_STOCK_S3 EXACT_CIPHERTEXT_RETRY_SAME_HTTPS_OPERATION");
         }
 
+        private async Task VerifyActualS3KeyCollisionAsync(V8FileDekContext file, byte[] body, byte[] digest, CancellationToken ct)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var provider = Assert.IsType<S3StorageProvider>(OrdinalInventory);
+            Assert.True(provider.SupportsImmutableCreate);
+            var reservation = new V8SequentialReservation(new(file, 2), replaySave, LargeLength, 1048576);
+            string key = V8SequentialStagingService.ObjectKey(reservation, 0);
+            var original = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+            Assert.Equal(body, original);
+            var before = await CaptureOrdinalCutAsync(ct);
+            byte[] differentA = original.ToArray(), differentB = original.ToArray();
+            differentA[0] ^= 0x01; differentB[^1] ^= 0x80;
+            async Task<int> TryCollision(byte[] different)
+            {
+                using var stream = new MemoryStream(different, writable: false);
+                try
+                {
+                    Assert.False(await provider.TryCreateImmutableAsync(key, stream, ct));
+                    return 412;
+                }
+                catch (Amazon.S3.AmazonS3Exception error) when (error.StatusCode == System.Net.HttpStatusCode.Conflict)
+                { return 409; }
+            }
+            try
+            {
+                // Actual immutable PUTs to the exact already staged ciphertext
+                // key, not synthetic digest mismatches at the application.
+                var status = await Task.WhenAll(TryCollision(differentA), TryCollision(differentB));
+                Assert.All(status, code => Assert.Contains(code, new[] { 409, 412 }));
+                Assert.Equal(original, await provider.ReadAsync(key, ct));
+                Assert.Equal(digest, SHA256.HashData(original));
+                Assert.Equal(before, await CaptureOrdinalCutAsync(ct));
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                var row = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                Assert.Null(row.ReadyCommitSha256);
+                Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                Console.WriteLine($"V8_RISK_S3_KEY_COLLISION ID=R-110 REAL_CONDITIONAL_PUTS={status[0]},{status[1]} G1_CURRENT NO_READY_NO_RECEIPT CIPHER_SHA={Convert.ToHexString(digest)} DB_SHA={before.Db} OBJECTS_SHA={before.Objects}");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(original);
+                CryptographicOperations.ZeroMemory(differentA);
+                CryptographicOperations.ZeroMemory(differentB);
+            }
+        }
+
         private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
         {
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
@@ -2890,6 +3045,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                     await AssertGenerationAsync(file, 1, ct);
+                    if (S3KeyCollisionRequested)
+                        await VerifyActualS3KeyCollisionAsync(file, bytes, digest, ct);
                     if (AfterFirstStage is { } concurrent)
                     {
                         AfterFirstStage = null;
@@ -2999,6 +3156,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
                 await AssertGenerationAsync(file, 1, ct);
+                if (DbDiskFullRequested)
+                    await RejectActualPgDiskFullAsync(request, file, bytes, ct);
                 if (DbReadOnlyRequested)
                 {
                     Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -3052,6 +3211,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                 if (DbReadOnlyRequested) Console.WriteLine("V8_RISK_PG_READ_ONLY EXACT_FINAL_RETRY HTTP200");
+                if (DbDiskFullRequested) Console.WriteLine("V8_RISK_PG_DISK_FULL EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
