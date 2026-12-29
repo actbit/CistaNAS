@@ -244,6 +244,7 @@ jobs:
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-local-faults.trx
       - name: Kill isolated SQLite HTTPS testhost before and after the real receipt commit
         if: env.QA_REF == 'refs/heads/test/v8-risk-sqlite-wal-crash'
+        timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail
@@ -255,11 +256,12 @@ jobs:
             fixture="$(mktemp -d "$RUNNER_TEMP/cista-wal-${phase}-XXXXXXXX")"
             set +e
             CISTANAS_QA_SQLITE_REPLAY=1 CISTANAS_QA_SQLITE_WAL_PHASE="$phase" CISTANAS_QA_SQLITE_WAL_ROOT="$fixture" CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_V8_FUSE_DIAGNOSTICS=1 \
-              dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+              timeout --signal=TERM --kill-after=20s 5m dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
               --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback" \
               --logger "console;verbosity=normal"
             status=$?
             set -e
+            echo "Isolated child exit status=$status phase=$phase"
             test "$status" -ne 0
             test -s "$fixture/killed.json"
             test -s "$fixture/src.sqlite-wal"
@@ -275,10 +277,10 @@ jobs:
             cp "$fixture/killed.json" "artifacts/test-results/sqlite-wal-${phase}-killed.json"
             # Only unmount orphan mounts below this freshly created fixture.
             while IFS= read -r target; do
-              if [[ "$target" == "$fixture/"* ]]; then fusermount3 -uz "$target" || true; fi
+              if [[ "$target" == "$fixture/"* ]]; then timeout 10s fusermount3 -uz "$target" || true; fi
             done < <(findmnt -rn -o TARGET)
             CISTANAS_QA_SQLITE_WAL_RECOVER=1 CISTANAS_QA_SQLITE_WAL_PHASE="$phase" CISTANAS_QA_SQLITE_WAL_ROOT="$fixture" \
-              dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+              timeout --signal=TERM --kill-after=20s 5m dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
               --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.RecoverSqliteWalAfterActualTesthostKill" \
               --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-wal-${phase}.trx" --results-directory artifacts/test-results
             report="artifacts/test-results/sqlite-wal-${phase}.trx"
