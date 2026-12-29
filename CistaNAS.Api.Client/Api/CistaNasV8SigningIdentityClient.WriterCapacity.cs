@@ -21,7 +21,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var value = await ReadReceiverJsonAsync<V8OwnerWriterInitialCapacity>(response, 4096, deadline.Token).ConfigureAwait(false);
         if (value.Protocol != (IsVerifiedNormalWriterSession ? V8OwnerWriterInitialCapacity.NormalProtocol
                 : V8OwnerWriterInitialCapacity.LocalProtocol) || value.Scope != expected
-            || value.InitialRootLimit is < 1 or > 64 || value.AvailableInitialRoots < 0
+            || value.InitialRootLimit is < 1 or > V8NamespaceProjection.MaxEntries || value.AvailableInitialRoots < 0
             || value.AvailableInitialRoots > value.InitialRootLimit
             || value.MaxNewPlainLength <= 0 || value.MaxNewPlainLength > V8SequentialSavePreparation.MaxSupportedPlainLength)
             throw new InvalidDataException("The explicit writer capacity hint does not match this volume or bounded geometry.");
