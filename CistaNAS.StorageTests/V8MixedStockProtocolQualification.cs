@@ -2597,12 +2597,60 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 env[p + "OwnerFingerprint"] = cut.IndependentlyPinnedOwner.Fingerprint;
             }
         }
+        // Diagnostic only: enable ASP.NET request-duration events in this
+        // disposable stock host. Never emit raw paths, query strings, headers
+        // or request bodies. The test records only bounded route categories.
+        bool httpProfile = mixed && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_DENSE_HTTP_PROFILE") == "1";
+        Guid? priorDenseVolume = DenseLinuxVolume;
+        var requestMetrics = new System.Collections.Concurrent.ConcurrentQueue<(Guid Volume, string Route, int Status, double Ms)>();
+        if (httpProfile)
+        {
+            Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            env["Logging__LogLevel__Microsoft.AspNetCore.Hosting.Diagnostics"] = "Information";
+            env["Logging__Console__FormatterName"] = "simple";
+            env["Logging__Console__FormatterOptions__SingleLine"] = "true";
+        }
+
         using var host = new Process { StartInfo = spec, EnableRaisingEvents = true };
         var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Observe(string? line)
         {
             if (line is null) return;
+            if (httpProfile && line.Contains("Request finished HTTP/", StringComparison.Ordinal))
+            {
+                // ASP.NET's standard request-finished event includes a URL.
+                // Parse and immediately discard it; do not store/log raw URLs.
+                var m = System.Text.RegularExpressions.Regex.Match(line,
+                    @"Request finished HTTP/[^ ]+ (?<method>[A-Z]+) (?<url>https?://[^ ]+) - (?<status>[0-9]{3}) .*? (?<ms>[0-9]+(?:\.[0-9]+)?)ms\s*$");
+                if (m.Success && Uri.TryCreate(m.Groups["url"].Value, UriKind.Absolute, out var uri)
+                    && uri.IsLoopback && int.TryParse(m.Groups["status"].Value, out int status)
+                    && double.TryParse(m.Groups["ms"].Value, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out double milliseconds)
+                    && double.IsFinite(milliseconds) && milliseconds >= 0)
+                {
+                    string[] parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    int v = Array.IndexOf(parts, "volumes");
+                    if (v >= 0 && v + 1 < parts.Length && Guid.TryParse(parts[v + 1], out Guid volume))
+                    {
+                        string route = "";
+                        if (parts.Contains("resolved-sequential-continuation-v1"))
+                            route = parts.Contains("stage") ? "G2_STAGE" : parts.Contains("final-compact") || parts.Contains("final") ? "G2_FINAL"
+                                : parts.Contains("begin") ? "G2_BEGIN" : "G2_CONTROL";
+                        else if (parts.Contains("resolved-sequential-initial-v1"))
+                            route = parts.Contains("stage") ? "G1_STAGE" : parts.Contains("final-compact") || parts.Contains("final") ? "G1_FINAL" : "G1_CONTROL";
+                        else if (parts.Contains("resolved-differential-v1"))
+                            route = parts.Contains("stage") ? "G3_STAGE" : parts.Contains("final-compact") || parts.Contains("final") ? "G3_FINAL" : "G3_CONTROL";
+                        else if (parts.Contains("chunks"))
+                            route = uri.Query.Contains("generation=1", StringComparison.Ordinal) ? "G1_READ_CHUNK" : "OTHER_READ_CHUNK";
+                        else if (parts.Contains("files") && m.Groups["method"].Value == "GET") route = "FILE_CONTROL";
+                        if (route.Length > 0 && requestMetrics.Count < 10000) requestMetrics.Enqueue((volume, route, status, milliseconds));
+                    }
+                }
+                return;
+            }
+            if (httpProfile && line.Contains("Request starting HTTP/", StringComparison.Ordinal)) return;
             lines.Enqueue(line);
             if (line.Contains("Now listening on: " + origin.GetLeftPart(UriPartial.Authority), StringComparison.Ordinal)) ready.TrySetResult();
         }
@@ -2629,6 +2677,22 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 await V8SignedNamespaceRestoreTests.StopStockPgProcessAsync(host, ct);
                 if (mixed) Assert.Contains(lines, x => x.Contains("V8_MIXED_HTTP_AND_LEGACY_WRITERS_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
+                if (httpProfile && DenseLinuxVolume is Guid denseVolume && priorDenseVolume != denseVolume)
+                {
+                    host.WaitForExit(); // drain async output before summarizing the same real process
+                    var entries = requestMetrics.Where(a => a.Volume == denseVolume).ToArray();
+                    int begin = Array.FindIndex(entries, a => a.Route == "G2_BEGIN");
+                    int final = Array.FindLastIndex(entries, a => a.Route == "G2_FINAL");
+                    Assert.True(begin >= 0 && final > begin, "The actual G2 HTTP timing span was not observed.");
+                    var span = entries[begin..(final + 1)];
+                    Assert.True(span.Count(a => a.Route == "G2_STAGE" && a.Status == 200) >= 96, "Missing successful G2 stage request timings.");
+                    Assert.Contains(span, a => a.Route == "G2_FINAL" && a.Status == 200);
+                    foreach (var category in span.GroupBy(a => (a.Route, a.Status)).OrderBy(a => a.Key.Route))
+                    {
+                        double[] ms = category.Select(a => a.Ms).Order().ToArray();
+                        Console.WriteLine(FormattableString.Invariant($"V8_RISK_DENSE_HTTP_PROFILE ROUTE={category.Key.Route} STATUS={category.Key.Status} COUNT={ms.Length} TOTAL_MS={ms.Sum():F1} MEDIAN_MS={ms[ms.Length / 2]:F1} MAX_MS={ms[^1]:F1}"));
+                    }
+                }
             }
         }
         finally

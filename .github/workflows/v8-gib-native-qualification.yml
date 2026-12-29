@@ -192,6 +192,9 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-read-profile-96m || "$GITHUB_REF" == refs/heads/test/v8-risk-write-profile-96m ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB
             pages=96 bytes=100663296 candidates=128
+            if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-write-profile-96m ]]; then
+              export CISTANAS_QA_PG_DENSE_HTTP_PROFILE=1
+            fi
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
