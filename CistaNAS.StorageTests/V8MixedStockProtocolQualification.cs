@@ -58,11 +58,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool S3DelayRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_DELAY") == "1";
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL") == "1";
-    internal static bool ReplayRiskRequested => S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ReplayRiskRequested => S3DelayRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
@@ -1827,7 +1828,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
-            await using var faultInventory = (S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
+            await using var faultInventory = (S3DelayRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
             S3StorageProvider OpenFaultInventory()
             {
                 Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -1906,7 +1907,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         _replayG2Save = draft.Operation;
                         observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
                         observed.OrdinalInventory = faultInventory;
-                        if (StockS3FaultRequested || S3CapacityRequested)
+                        if (StockS3FaultRequested || S3CapacityRequested || S3DelayRequested)
                         {
                             observed.FaultInventory = faultInventory;
                             observed.FaultPathPrefix = "/" + _v8Bucket + "/" + _prefix.TrimEnd('/') + "/";
@@ -2033,6 +2034,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(last, exact.FileScope);
                     using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, last,
                         exact.VerifiedMetadata!, key, ct, ct);
+                    if (S3DelayRequested && generation == 1)
+                    {
+                        var reservation = new V8SequentialReservation(last, draft.Operation, LargeLength, 1048576);
+                        string path = "/" + _v8Bucket + "/" + _prefix.TrimEnd('/') + "/" + V8SequentialStagingService.ObjectKey(reservation, 0);
+                        byte[] destination = Enumerable.Repeat((byte)0xA6, 65536).ToArray(), sentinel = destination.ToArray();
+                        await RequireDelayedDeadlineAsync("GET", path, async stop =>
+                        {
+                            _ = await reader.ReadAsync(0, destination, stop);
+                        }, ct);
+                        Assert.Equal(sentinel, destination);
+                        Console.WriteLine("V8_RISK_S3_DELAY ID=R-111 ACTUAL_GET_DELAY CLIENT_DEADLINE DESTINATION_UNCHANGED");
+                    }
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     await VerifyPatternAsync(reader, LargeLength, 73, generation, hash, ct);
                     Console.WriteLine($"V8_MIXED_LARGE_FORWARD G{generation} BYTES={LargeLength} MAX_READ={body.MaxRead} SHA={Convert.ToHexString(hash.GetHashAndReset())}");
@@ -2413,6 +2426,61 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             hash.AppendData(SHA256.HashData(Assert.IsType<byte[]>(await objects.ReadAsync(key, ct))));
         }
         return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private static async Task RequireDelayedDeadlineAsync(string method, string path, Func<CancellationToken, Task> action, CancellationToken ct)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        Assert.Contains(method, new[] { "GET", "PUT" });
+        string runner = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!) + Path.DirectorySeparatorChar;
+        string control = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_S3_FAULT_CONTROL")!);
+        string trace = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_S3_FAULT_TRACE")!);
+        Assert.StartsWith(runner, control); Assert.StartsWith(runner, trace);
+        string pathSha = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path)));
+        Assert.False(File.Exists(control));
+        int traceBefore = File.Exists(trace) ? (await File.ReadAllLinesAsync(trace, ct)).Length : 0;
+        await File.WriteAllTextAsync(control + ".next", JsonSerializer.Serialize(new { path, method, delay=8 }), ct);
+        File.Move(control + ".next", control, overwrite: true);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task WaitFor(string marker)
+        {
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bound.CancelAfter(TimeSpan.FromSeconds(25));
+            while (true)
+            {
+                if (File.Exists(trace))
+                {
+                    foreach (string line in (await File.ReadAllLinesAsync(trace, bound.Token)).Skip(traceBefore))
+                    {
+                        try
+                        {
+                            using var record = JsonDocument.Parse(line);
+                            var root = record.RootElement;
+                            if (root.GetProperty("event").GetString() != marker) continue;
+                            Assert.Equal(pathSha, root.GetProperty("pathSha").GetString());
+                            Assert.Equal(method, root.GetProperty("method").GetString());
+                            Assert.InRange(root.GetProperty("status").GetInt32(), 200, 299);
+                            return;
+                        }
+                        catch (JsonException) { } // file append may still be in progress
+                    }
+                }
+                await Task.Delay(50, bound.Token);
+            }
+        }
+        try
+        {
+            Task pending = action(deadline.Token);
+            await WaitFor("upstream_complete");
+            Assert.False(pending.IsCompleted); // genuine object response is held by the relay
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(300));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            Assert.True(deadline.IsCancellationRequested && !ct.IsCancellationRequested);
+            await WaitFor("delay_elapsed");
+            Console.WriteLine($"V8_RISK_S3_DELAY ID=R-111 METHOD={method} UPSTREAM_SUCCESS BOUNDED_DELAY=8 CLIENT_DEADLINE");
+        }
+        finally { deadline.Cancel(); File.Delete(control); }
     }
 
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
@@ -2879,6 +2947,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         await AssertGenerationAsync(file, 1, ct);
                         await AssertStagedCountAsync(file, 0, ct);
                         Console.WriteLine($"V8_RISK_INTERRUPTION ID=R-087 DECLARED={bytes.Length} WRITTEN={shortBody.WrittenBytes} NO_ORDINAL G1_CURRENT");
+                    }
+                    if (S3DelayRequested)
+                    {
+                        var reservation = new V8SequentialReservation(new(file, 2), replaySave, LargeLength, 1048576);
+                        string objectKey = V8SequentialStagingService.ObjectKey(reservation, 0);
+                        var provider = Assert.IsAssignableFrom<IStorageProvider>(OrdinalInventory);
+                        Assert.False(await provider.ExistsAsync(objectKey, ct));
+                        string path = Assert.IsType<string>(FaultPathPrefix) + objectKey;
+                        await RequireDelayedDeadlineAsync("PUT", path, async stop =>
+                        {
+                            using var delayed = Copy(request, bytes);
+                            using var response = await base.SendAsync(delayed, stop);
+                        }, ct);
+                        // Real store accepted the exact body, but the client
+                        // never got its acknowledgement. No final receipt.
+                        Assert.Equal(bytes, await provider.ReadAsync(objectKey, ct));
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertOrdinalAsync(file, digest, ct);
+                        await using var verify = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                        Assert.False(await verify.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                        Assert.Null((await verify.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct)).ReadyCommitSha256);
+                        Console.WriteLine($"V8_RISK_S3_DELAY ID=R-111 ACTUAL_PUT_DELAY CLIENT_DEADLINE EXACT_STORED_CIPHER_SHA={Convert.ToHexString(digest)} G1_CURRENT NO_READY_NO_RECEIPT");
                     }
                     if (StockS3FaultRequested)
                         await RejectActualS3WritesAsync(request, file, bytes, digest, ct);
