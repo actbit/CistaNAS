@@ -495,7 +495,7 @@ jobs:
             grep -E 'V8_RISK_NATIVE_PINNED_READ G1=[0-9A-F]{64} NEW_G2=[0-9A-F]{64} BYTES=17825829' artifacts/test-results/pg-mixed-linux-native-gui.trx
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-storage-misroute ]]; then
             report=artifacts/test-results/pg-stock-gib-native.trx
-            for case in 'R-120 LEGACY_BUCKET' 'R-120 LEGACY_BUCKET_OTHER_PREFIX' 'R-120 WRONG_V8_PREFIX' 'R-123 EMPTY_BUCKET'; do
+            for case in 'R-120 LEGACY_BUCKET' 'R-120 LEGACY_BUCKET_OTHER_PREFIX' 'R-120 WRONG_V8_PREFIX' 'R-123 EMPTY_BUCKET' 'R-127 EMPTY_V7_HALF' 'R-128 EMPTY_V8_HALF'; do
               read -r risk variant <<< "$case"
               grep -E "V8_RISK_STORAGE_MISROUTE ID=${risk} VARIANT=${variant} PROCESS_EXIT=-?[0-9]+ NEVER_LISTENED BOTH_DB_SHA_EXACT V7_OBJECTS_SHA=[0-9A-F]{64} V8_OBJECTS_SHA=[0-9A-F]{64} EMPTY_BUCKET_UNCHANGED" "$report"
             done

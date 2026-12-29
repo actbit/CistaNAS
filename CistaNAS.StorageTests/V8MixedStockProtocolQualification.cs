@@ -2444,12 +2444,16 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__MixedLegacy__";
         const string distinct = "Mixed V7/V8 requires strict PostgreSQL with explicit distinct S3 buckets and V8 prefix.";
         const string admission = "The matching closed PostgreSQL V8 writer admission was refused.";
-        foreach (var (risk, variant, bucket, prefix, expected) in new[]
+        foreach (var (risk, variant, legacyBucket, bucket, prefix, expected) in new[]
         {
-            ("R-120", "LEGACY_BUCKET", _legacyBucket, _prefix, distinct),
-            ("R-120", "LEGACY_BUCKET_OTHER_PREFIX", _legacyBucket, _prefix + "-misroute", distinct),
-            ("R-120", "WRONG_V8_PREFIX", _v8Bucket, _prefix + "-misroute", admission),
-            ("R-123", "EMPTY_BUCKET", emptyBucket, _prefix, admission)
+            ("R-120", "LEGACY_BUCKET", _legacyBucket, _legacyBucket, _prefix, distinct),
+            ("R-120", "LEGACY_BUCKET_OTHER_PREFIX", _legacyBucket, _legacyBucket, _prefix + "-misroute", distinct),
+            ("R-120", "WRONG_V8_PREFIX", _legacyBucket, _v8Bucket, _prefix + "-misroute", admission),
+            ("R-123", "EMPTY_BUCKET", _legacyBucket, emptyBucket, _prefix, admission),
+            // The only replacement is a freshly empty isolated bucket; the
+            // complementary half stays the real, unchanged qualified store.
+            ("R-127", "EMPTY_V7_HALF", emptyBucket, _v8Bucket, _prefix, admission),
+            ("R-128", "EMPTY_V8_HALF", _legacyBucket, emptyBucket, _prefix, admission)
         })
         {
             var probe = new ProcessStartInfo(valid.FileName)
@@ -2460,6 +2464,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             foreach (var arg in valid.ArgumentList) probe.ArgumentList.Add(arg);
             probe.Environment.Clear();
             foreach (var item in valid.Environment) probe.Environment[item.Key] = item.Value;
+            probe.Environment["CistaNas__Storage__BucketOrContainer"] = legacyBucket;
             probe.Environment[mode + "V8BucketOrContainer"] = bucket;
             probe.Environment[mode + "V8PathPrefix"] = prefix;
             using var process = Process.Start(probe) ?? throw new IOException("Isolated misroute process did not start.");
