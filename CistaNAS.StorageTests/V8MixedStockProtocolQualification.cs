@@ -48,6 +48,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
+    private V8FileDekContext? _malformedTarget;
+    private string? _malformedDbSha;
+    private Guid _malformedG1Save;
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -61,6 +65,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeNoopOverflowRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeHandlesRequested) return 5;
             if (V8StockPgNativeGuiQualification.NativeTruncateRequested) return 6;
@@ -220,6 +225,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             using var input = new MemoryStream(NewV8Bytes, writable: false);
             var saved = await firstSave.SaveAsync(input, ct);
             Assert.Equal(1, saved.ContentGeneration);
+            if (MalformedRiskRequested)
+                await VerifyMalformedHttpAsync(origin, trust, token, saved, firstSave.Operation, ct);
             // Interleave an ordinary V7 write on the exact same JWT, host and shared Identity.
             _secondId = await WriteLegacyAsync(api, "old-after-v8.bin", _second, ct);
             _firstUpdated = _first.ToArray();
@@ -374,12 +381,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
                     freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
                 Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1, listing.Entries.Count);
+                if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
+                    Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-random-041.bin");
                 foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                 {
                     byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3);
                     var entry = Assert.Single(listing.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
                     var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
-                    Assert.Equal(risk is 26 or 40 ? 2 : 3, scope.ContentGeneration);
+                    Assert.Equal(risk is 26 or 38 or 40 ? 2 : 3, scope.ContentGeneration);
                     using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, group, ct, ct);
                     Assert.Equal(oracle.LongLength, reader.Length);
                     byte[] read = new byte[oracle.Length];
@@ -1013,6 +1022,136 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             finally { CryptographicOperations.ZeroMemory(key); }
         }
         Console.WriteLine("V8_RISK_BOUNDARY_RESTORED ID=R-014 NO_PUBLICATION_EXISTING_SHA_UNCHANGED");
+    }
+
+    // Exercise only the disposable real stock HTTPS server after a known
+    // successful G1. Each rejected call must preserve the exact catalog,
+    // immutable receipts and ordinal declarations before the next attempt.
+    private async Task VerifyMalformedHttpAsync(Uri origin, Func<HttpClientHandler> trust, string token,
+        V8PinnedReadScope current, Guid committedSave, CancellationToken ct)
+    {
+        Assert.Equal("true", Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+        Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
+        Assert.True(origin.IsLoopback && origin.Scheme == "https");
+        Assert.Equal(1L, current.ContentGeneration);
+        _malformedTarget = current.File; _malformedG1Save = committedSave;
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+        _malformedDbSha = await CaptureMalformedDbAsync(db, current.File, ct);
+        using var http = new HttpClient(trust()) { BaseAddress = origin };
+        string continuation = V8SequentialReplacementHttp.NormalResolvedContinuationPath(current.File);
+        string initial = V8SequentialReplacementHttp.NormalResolvedInitialPath(current.File);
+        var reservation = new V8SequentialReservation(new(current.File, 2), Guid.NewGuid(), NewV8Bytes.Length, 1048576);
+        string json = JsonSerializer.Serialize(reservation);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(json) < 4096);
+        using var malformed = new StringContent("{", System.Text.Encoding.UTF8, "application/json");
+        await Reject("R-306", continuation + "/begin", malformed, 409);
+        // Valid JSON plus whitespace: precisely one byte above the declared
+        // continuation begin limit. This tests the size gate, not JSON syntax.
+        using var huge = new StringContent(json.PadRight(4097), System.Text.Encoding.UTF8, "application/json");
+        Assert.Equal(4097L, huge.Headers.ContentLength);
+        await Reject("R-307", continuation + "/begin", huge, 400);
+        // Expect: 100-continue lets the real server reject a large declared
+        // request at headers. No huge buffer exists in this test client.
+        using var large = new UnreadableLargeRiskContent(16 * 1024 * 1024);
+        using (var request = new HttpRequestMessage(HttpMethod.Post, continuation + "/begin") { Content = large })
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            request.Headers.ExpectContinue = true;
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            Assert.Contains((int)response.StatusCode, new[] { 400, 413 });
+            Assert.Equal(0, large.ReadAttempts);
+            Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(db, current.File, ct));
+            Console.WriteLine($"V8_RISK_MALFORMED_LARGE_BODY HTTP={(int)response.StatusCode} DECLARED=16777216 SOURCE_READS=0");
+        }
+        foreach (var (id, ordinal) in new[] { ("R-308", -1), ("R-309", V8SequentialSavePreparation.MaxSupportedObjects) })
+        {
+            byte[] body = new byte[44];
+            using var content = new ByteArrayContent(body);
+            await Reject(id, initial + $"/stage/{committedSave:D}/{ordinal}", content, 400,
+                cipherHash: Convert.ToHexString(SHA256.HashData(body)));
+        }
+        using var emptySave = new StringContent(JsonSerializer.Serialize(reservation with { SaveId = Guid.Empty }), System.Text.Encoding.UTF8, "application/json");
+        await Reject("R-317", continuation + "/begin", emptySave, 409);
+        var emptyVolume = current.File with { VolumeId = Guid.Empty };
+        using var wrongVolume = new StringContent(JsonSerializer.Serialize(reservation with { Target = new(emptyVolume, 2) }), System.Text.Encoding.UTF8, "application/json");
+        await Reject("R-318", V8SequentialReplacementHttp.NormalResolvedContinuationPath(emptyVolume) + "/begin", wrongVolume, 404);
+        var invalidEpoch = current.File with { KeyEpoch = 0 };
+        using var wrongEpoch = new StringContent(JsonSerializer.Serialize(reservation with { Target = new(invalidEpoch, 2) }), System.Text.Encoding.UTF8, "application/json");
+        await Reject("R-316-zero", V8SequentialReplacementHttp.NormalResolvedContinuationPath(invalidEpoch) + "/begin", wrongEpoch, 404);
+        string[] jwt = token.Split('.');
+        Assert.Equal(3, jwt.Length);
+        jwt[2] = (jwt[2][0] == 'A' ? "B" : "A") + jwt[2][1..];
+        using var tampered = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        await Reject("R-172", continuation + "/begin", tampered, 401, bearer: string.Join('.', jwt));
+
+        async Task Reject(string id, string path, HttpContent content, int expected, string? cipherHash = null, string? bearer = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer ?? token);
+            if (cipherHash is not null) request.Headers.Add("X-Sequential-Cipher-Sha256", cipherHash);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            Assert.Equal(expected, (int)response.StatusCode);
+            if (expected == 404) Assert.Empty(await response.Content.ReadAsByteArrayAsync(ct));
+            Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(db, current.File, ct));
+            Console.WriteLine($"V8_RISK_MALFORMED ID={id} HTTP={expected} EXACT_DB_UNCHANGED");
+        }
+    }
+
+    private sealed class UnreadableLargeRiskContent : HttpContent
+    {
+        private readonly long length;
+        internal int ReadAttempts;
+        internal UnreadableLargeRiskContent(long length)
+        {
+            this.length = length;
+            Headers.ContentType = new("application/json");
+        }
+        protected override bool TryComputeLength(out long value) { value = length; return true; }
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+        {
+            Interlocked.Increment(ref ReadAttempts);
+            throw new IOException("The oversized request must be rejected before source read.");
+        }
+    }
+
+    private static async Task<string> CaptureMalformedDbAsync(AppDbContext db, V8FileDekContext f, CancellationToken ct)
+    {
+        var descriptors = await db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).ToArrayAsync(ct);
+        Assert.Equal(1, Assert.Single(descriptors).Generation);
+        var nodes = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).OrderBy(r => r.NodeId).ToArrayAsync(ct);
+        Assert.Single(nodes);
+        var admissions = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).OrderBy(r => r.SaveId).ToArrayAsync(ct);
+        Assert.Single(admissions);
+        var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).OrderBy(r => r.SaveId).ThenBy(r => r.Ordinal).ToArrayAsync(ct);
+        Assert.Equal(2, ordinals.Length);
+        var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).OrderBy(r => r.SaveId).ToArrayAsync(ct);
+        Assert.Equal(1, Assert.Single(receipts).CompletedGeneration);
+        Assert.False(await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct));
+        Assert.False(await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == Guid.Empty, ct));
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new { descriptors, nodes, admissions, ordinals, receipts });
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    internal async Task VerifyRetainedMalformedHttpAsync(AppDbContext independent, IStorageProvider live, IStorageProvider restored, CancellationToken ct)
+    {
+        var f = _malformedTarget ?? throw new InvalidOperationException("Malformed risk baseline missing.");
+        Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(independent, f, ct));
+        var committed = new V8SequentialReservation(new(f, 1), _malformedG1Save, NewV8Bytes.Length, 1048576);
+        string filePrefix = FormattableString.Invariant($"/{f.DeploymentId:N}/{f.VolumeId:N}/{f.FileId:N}/");
+        string[] expected = Enumerable.Range(0, 2).Select(i => V8SequentialStagingService.ObjectKey(committed, i)).Order(StringComparer.Ordinal).ToArray();
+        foreach (var storage in new[] { live, restored })
+        {
+            var keys = await storage.ListAsync(null, ct);
+            Assert.Equal(expected, keys.Where(k => k.Contains(filePrefix, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray());
+            Assert.Empty(keys.Where(k => k.Contains($"/{f.DeploymentId:N}/{Guid.Empty:N}/", StringComparison.Ordinal)));
+        }
+        Console.WriteLine("V8_RISK_MALFORMED_RESTORED_DB_AND_LIVE_OBJECT_KEYS_EXACT");
     }
 
     // Only run after the final independent paired backup has been verified.

@@ -267,6 +267,90 @@ public sealed class V8FuseRandomWriteSessionTests
     }
 
     [Fact]
+    public async Task AuthenticatedIdenticalPagesDoNotPublishAndMixedEditsKeepOnlyChangedOrdinal()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] original = Baseline(2 * Page + 19);
+        int confirmed = 0, publications = 0;
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 3), prior, original.Length,
+            (offset, destination, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                original.AsMemory((int)offset, destination.Length).CopyTo(destination);
+                return ValueTask.FromResult(destination.Length);
+            }, () => { }, publish: null, login: login.Token, publishDifferential: async (length, changed, read, ct) =>
+            {
+                publications++;
+                Assert.Equal(original.LongLength, length);
+                Assert.Equal(new[] { 1 }, changed);
+                byte[] body = await read(1, Page, ct);
+                byte[] expected = original.AsSpan(Page, Page).ToArray();
+                expected[7] ^= 0xff;
+                Assert.Equal(expected, body);
+                return new(prior.File, 3);
+            }, confirmUnchangedBaseline: _ => { confirmed++; return Task.CompletedTask; });
+        await session.WriteAsync(original.AsMemory(0, Page), 0);
+        await session.WriteAsync(original.AsMemory(Page * 2, 19), Page * 2L);
+        Assert.Equal(prior, await session.FsyncAsync());
+        Assert.Equal(1, confirmed);
+        Assert.Equal(0, publications);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        await session.WriteAsync(original.AsMemory(0, Page), 0);
+        await session.WriteAsync(new byte[] { (byte)(original[Page+7] ^ 0xff) }, Page + 7);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await session.FsyncAsync());
+        Assert.Equal(1, confirmed);
+        Assert.Equal(1, publications);
+    }
+
+    [Fact]
+    public async Task RestoredLengthAfterTruncationCannotElideDiscardedBaselineBytes()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] original = Enumerable.Repeat((byte)0x6e, Page + 1).ToArray();
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 3), prior, original.Length,
+            (offset, destination, ct) =>
+            {
+                original.AsMemory((int)offset, destination.Length).CopyTo(destination);
+                return ValueTask.FromResult(destination.Length);
+            }, () => { }, publish: null, login: login.Token,
+            publishDifferential: async (length, changed, read, ct) =>
+            {
+                Assert.Equal(original.LongLength, length);
+                Assert.Equal(new[] { 0, 1 }, changed);
+                var first = await read(0, Page, ct);
+                Assert.Equal(0x6e, first[0]);
+                Assert.All(first.Skip(1), value => Assert.Equal(0, value));
+                Assert.Equal(new byte[1], await read(1, 1, ct));
+                return new(prior.File, 3);
+            }, confirmUnchangedBaseline: _ => throw new InvalidOperationException("Truncated bytes cannot be skipped."));
+        await session.SetLengthAsync(1);
+        await session.SetLengthAsync(original.Length);
+        await session.WriteAsync(new byte[] { original[0] }, 0);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await session.FsyncAsync());
+    }
+
+    [Fact]
+    public async Task IdenticalWriteRejectsStaleAuthorityAndRetainsUnconfirmedDirtyPage()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] original = Baseline(Page);
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 3), prior, original.Length,
+            (offset, destination, ct) =>
+            {
+                original.AsMemory((int)offset, destination.Length).CopyTo(destination);
+                return ValueTask.FromResult(destination.Length);
+            }, () => { }, publish: null, login: login.Token,
+            publishDifferential: (_, _, _, _) => throw new InvalidOperationException("No publication permitted."),
+            confirmUnchangedBaseline: _ => throw new CistaNAS.FileSystem.E2eeConflictException("stale predecessor"));
+        await session.WriteAsync(original, 0);
+        await Assert.ThrowsAsync<CistaNAS.FileSystem.E2eeConflictException>(() => session.FsyncAsync());
+        Assert.Equal(Page, session.RetainedDirtyBytes);
+    }
+
+    [Fact]
     public async Task DifferentialChangedOrdinalBoundFailsBeforePublicationAndAllowsSmallerRetry()
     {
         using var login = new CancellationTokenSource();

@@ -48,6 +48,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // Only invoked from the explicit disposable native GUI risk profile.
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE") == "1")
+        {
+            ExerciseNativeOpenMoveRisks(mount, iteration);
+            return;
+        }
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_NOOP_OVERFLOW") == "1")
         {
             ExerciseNativeNoopOverflowRisks(mount, iteration);
@@ -319,6 +324,61 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     // R036 intentionally does not flush: only close releases the writer.
                 }
                 if (id == 36) Console.WriteLine("V8_RISK_HANDLE_CLOSE_ONLY_REOPEN");
+            }
+            VerifyHandleRisk(path, id, iteration, expected);
+        }
+    }
+
+    private static void ExerciseNativeOpenMoveRisks(string mount, int iteration)
+    {
+        const int page = 1048576;
+        foreach (int id in new[] { 41, 42 })
+        {
+            string original = Path.Combine(mount, $"risk-random-{id:D3}.bin");
+            string path = original;
+            byte[] expected = new byte[2 * page + 1];
+            for (int i = 0; i < expected.Length; i++)
+                expected[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+            if (iteration == 0)
+            {
+                using var writer = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected, 0);
+                RandomAccess.FlushToDisk(writer);
+            }
+            else if (iteration == 1)
+            {
+                expected[12345] ^= 0xff;
+                using var writer = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected.AsSpan(12345, 1), 12345);
+                RandomAccess.FlushToDisk(writer);
+            }
+            else
+            {
+                expected[12345] ^= 0xff;
+                expected[page + 77] ^= 0xff;
+                using var writer = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected.AsSpan(page + 77, 1), page + 77);
+                if (id == 41)
+                {
+                    path = Path.Combine(mount, "risk-random-041-moved.bin");
+                    File.Move(original, path);
+                    Assert.False(File.Exists(original));
+                    Assert.True(File.Exists(path));
+                    RandomAccess.FlushToDisk(writer);
+                    Assert.Equal(expected.LongLength, RandomAccess.GetLength(writer));
+                    Console.WriteLine("V8_RISK_OPEN_WRITER_RENAME_DIRTY_FLUSH_NEW_NAME_ONLY");
+                }
+                else
+                {
+                    // Until a verified unlink-on-open protocol exists, reject
+                    // rather than permitting a stale handle to resurrect a path.
+                    Assert.ThrowsAny<IOException>(() => File.Delete(path));
+                    Assert.True(File.Exists(path));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount, ".fuse_hidden*"));
+                    RandomAccess.FlushToDisk(writer);
+                    Assert.Equal(expected.LongLength, RandomAccess.GetLength(writer));
+                    Console.WriteLine("V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED NO_HIDDEN_NAME");
+                }
             }
             VerifyHandleRisk(path, id, iteration, expected);
         }
