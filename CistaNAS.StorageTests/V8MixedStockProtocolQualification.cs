@@ -2627,9 +2627,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
             var relay = new Npgsql.NpgsqlConnectionStringBuilder(_connection);
             Assert.Equal("127.0.0.1", relay.Host); Assert.StartsWith("backup_mixed", relay.Database); Assert.False(relay.Pooling);
-            Assert.True(int.TryParse(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_POSTCOMMIT_PORT"), out int port)
-                && port is > 1024 and < 65536 && port != relay.Port);
-            relay.Port = port; relay.SslMode = Npgsql.SslMode.Disable;
+            Assert.True(int.TryParse(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_POSTCOMMIT_PORT"), out int relayPort)
+                && relayPort is > 1024 and < 65536 && relayPort != relay.Port);
+            relay.Port = relayPort; relay.SslMode = Npgsql.SslMode.Disable;
             env["CistaNas__Database__ConnectionString"] = relay.ConnectionString;
         }
         else env["CistaNas__Database__ConnectionString"] = _connection;
