@@ -2813,10 +2813,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         byte[] ownerKey = ownerOpened.Borrow().ToArray();
                                         try
                                         {
-                                            var listing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                            var revokeOwnerListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
                                                 enrollment.Card, browserCreation.VolumeId, 1, ownerKey, dynamicStop, 1, dynamicStop));
                                             using var ownerReader = await dynamicClient.OpenVerifiedOwnerPinnedFileAsync(dynamicOwner, selectedScope,
-                                                Assert.Single(listing.Entries).VerifiedMetadata!, ownerKey, dynamicStop, dynamicStop);
+                                                Assert.Single(revokeOwnerListing.Entries).VerifiedMetadata!, ownerKey, dynamicStop, dynamicStop);
                                             Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(ownerReader, dynamicStop));
                                         }
                                         finally { CryptographicOperations.ZeroMemory(ownerKey); }
