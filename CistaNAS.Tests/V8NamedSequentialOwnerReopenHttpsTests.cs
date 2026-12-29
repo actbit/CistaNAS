@@ -253,6 +253,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         var sqliteCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1"
             ? new SqliteCommitConnectionDisconnect() : null;
+        var sqliteReadOnlyFault = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_READ_ONLY") == "1"
+            ? new SqliteReadOnlyFixture() : null;
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
         using var cert = normalGui is not null
             ? X509CertificateLoader.LoadPkcs12FromFile(Environment.GetEnvironmentVariable("CISTANAS_QA_V8_GUI_WRITER_TLS_PFX")
@@ -1543,7 +1545,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
@@ -5513,9 +5515,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
         AppDbContext Open()
         {
+            var sqliteConnection = new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(root.FullName, "src.sqlite"), Pooling = false,
+                Mode = sqliteReadOnlyFault?.Active == true ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate
+            };
             var options = new DbContextOptionsBuilder<AppDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Pooling=False",
-                    sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                .UseSqlite(sqliteConnection.ToString(), sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             // Normal resolved writer endpoints use this explicit database factory, not DI.
             if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
             return new AppDbContext(options.Options);
@@ -5786,8 +5792,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    private sealed class SqliteReadOnlyFixture
+    {
+        private int active;
+        internal bool Active { get => Volatile.Read(ref active) == 1; set => Volatile.Write(ref active, value ? 1 : 0); }
+    }
+
     private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot,
-        SqliteCommitConnectionDisconnect? disconnect) : DelegatingHandler(inner)
+        SqliteCommitConnectionDisconnect? disconnect, SqliteReadOnlyFixture? readOnly) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -6157,10 +6169,52 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(beforeDisconnect.Objects, (await CaptureOrdinalCutAsync(ct)).Objects);
                     Console.WriteLine($"V8_RISK_SQLITE_DB_DISCONNECT ID=R-112 ACTUAL_CONNECTION_CLOSED_BEFORE_COMMIT CLIENT_STATUS={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
                 }
+                if (readOnly is not null)
+                {
+                    Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    Assert.False(readOnly.Active);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var beforeReadOnly = await CaptureOrdinalCutAsync(ct);
+                    int status = 0;
+                    try
+                    {
+                        readOnly.Active = true;
+                        // Probe the same explicit writer context factory, against
+                        // the real source DB opened SQLite READONLY, not a fake result.
+                        await using (var probe = open())
+                        {
+                            await probe.Database.OpenConnectionAsync(ct);
+                            var connection = Assert.IsType<SqliteConnection>(probe.Database.GetDbConnection());
+                            Assert.Equal(SqliteOpenMode.ReadOnly, new SqliteConnectionStringBuilder(connection.ConnectionString).Mode);
+                            var error = await Assert.ThrowsAsync<SqliteException>(async () =>
+                            {
+                                await using var tx = connection.BeginTransaction(deferred: true);
+                                await using var command = connection.CreateCommand();
+                                command.Transaction = tx;
+                                command.CommandText = "UPDATE \"V8SequentialAdmissions\" SET \"KeyEpoch\"=\"KeyEpoch\" WHERE \"SaveId\"=$save";
+                                command.Parameters.AddWithValue("$save", replaySave);
+                                await command.ExecuteNonQueryAsync(ct);
+                                await tx.RollbackAsync(ct);
+                            });
+                            Assert.Equal(8, error.SqliteErrorCode); // SQLITE_READONLY
+                        }
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    }
+                    finally { readOnly.Active = false; }
+                    Assert.Equal(beforeReadOnly, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_READ_ONLY ID=R-114 ACTUAL_SQLITE_READONLY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeReadOnly.Objects}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                 if (disconnect is not null) Console.WriteLine("V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");
+                if (readOnly is not null) Console.WriteLine("V8_RISK_SQLITE_READ_ONLY EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
