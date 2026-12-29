@@ -2492,55 +2492,118 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             // Refuse to allocate anything unless this is the exact private tmpfs mount.
             Assert.Equal("tmpfs", await Command("stat", "-f", "-c", "%T", mount));
             Assert.Equal(mount, await Command("findmnt", "-n", "-o", "TARGET", "--target", mount));
-            string[] space = (await Command("stat", "-f", "-c", "%a:%S", mount)).Split(':');
-            Assert.Equal(2, space.Length);
-            long remaining = checked(long.Parse(space[0], System.Globalization.CultureInfo.InvariantCulture)
-                * long.Parse(space[1], System.Globalization.CultureInfo.InvariantCulture));
-            Assert.InRange(remaining, 2L * 1024 * 1024, 768L * 1024 * 1024);
             var provider = Assert.IsAssignableFrom<IStorageProvider>(FaultInventory);
             var reservation = new V8SequentialReservation(new(file, 2), replaySave, LargeLength, 1048576);
             string key = V8SequentialStagingService.ObjectKey(reservation, 0);
             Assert.False(await provider.ExistsAsync(key, ct));
-            var before = await CaptureOrdinalCutAsync(ct);
-            string filler = Path.Combine(mount, "qa-isolated-fill"), probe = Path.Combine(mount, "qa-isolated-probe");
-            Assert.False(File.Exists(filler)); Assert.False(File.Exists(probe));
-            int status = 0;
-            try
+            async Task<string> DigestExceptExactOrdinal()
             {
-                // The filler is outside SeaweedFS's bind-mounted data directory.
-                // It consumes only the bounded tmpfs, never the host filesystem.
-                await Command("fallocate", "-l", (remaining - 4096).ToString(System.Globalization.CultureInfo.InvariantCulture), filler);
-                var full = await Assert.ThrowsAnyAsync<IOException>(() => File.WriteAllBytesAsync(probe, new byte[1024 * 1024], ct));
-                Assert.True(full.Message.Contains("space", StringComparison.OrdinalIgnoreCase) || (full.HResult & 0xffff) is 28 or 112);
-                File.Delete(probe);
+                // This comparison is test-only. The single expected added
+                // ordinal is independently checked; every other V8 row must
+                // be identical even across the first failed PUT.
+                await using var shape = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                string[] tables = shape.Model.GetEntityTypes().Select(t => t.GetTableName())
+                    .Where(t => t is not null && t.StartsWith("V8", StringComparison.Ordinal))
+                    .Select(t => t!).Distinct().Order(StringComparer.Ordinal).ToArray();
+                Assert.Contains("V8SequentialOrdinals", tables);
+                await using var connection = new Npgsql.NpgsqlConnection(replayConnection!);
+                await connection.OpenAsync(ct);
+                await using var tx = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+                using var quote = new Npgsql.NpgsqlCommandBuilder();
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                long total = 0;
+                void Add(string value)
+                {
+                    byte[] data = System.Text.Encoding.UTF8.GetBytes(value);
+                    total = checked(total + data.Length);
+                    Assert.InRange(total, 1, 64L * 1024 * 1024);
+                    try { hash.AppendData(BitConverter.GetBytes(data.Length)); hash.AppendData(data); }
+                    finally { CryptographicOperations.ZeroMemory(data); }
+                }
+                foreach (string table in tables)
+                {
+                    Add(table);
+                    string filter = table == "V8SequentialOrdinals"
+                        ? " WHERE NOT (\"DeploymentId\"=@deployment AND \"VolumeId\"=@volume AND \"FileId\"=@file AND \"SaveId\"=@save AND \"Ordinal\"=0)" : "";
+                    await using var cmd = new Npgsql.NpgsqlCommand($"SELECT row_to_json(t)::text FROM public.{quote.QuoteIdentifier(table)} t{filter} ORDER BY row_to_json(t)::text COLLATE \"C\"", connection, tx);
+                    if (filter.Length > 0)
+                    {
+                        cmd.Parameters.AddWithValue("deployment", file.DeploymentId);
+                        cmd.Parameters.AddWithValue("volume", file.VolumeId);
+                        cmd.Parameters.AddWithValue("file", file.FileId);
+                        cmd.Parameters.AddWithValue("save", replaySave);
+                    }
+                    await using var rows = await cmd.ExecuteReaderAsync(ct);
+                    while (await rows.ReadAsync(ct)) Add(rows.GetString(0));
+                }
+                await tx.CommitAsync(ct);
+                return Convert.ToHexString(hash.GetHashAndReset());
+            }
+            var before = await CaptureOrdinalCutAsync(ct);
+            string withoutOrdinal = await DigestExceptExactOrdinal();
+            await AssertStagedCountAsync(file, 0, ct);
+
+            async Task<int> FailActualPut()
+            {
+                string[] space = (await Command("stat", "-f", "-c", "%a:%S", mount)).Split(':');
+                Assert.Equal(2, space.Length);
+                long remaining = checked(long.Parse(space[0], System.Globalization.CultureInfo.InvariantCulture)
+                    * long.Parse(space[1], System.Globalization.CultureInfo.InvariantCulture));
+                Assert.InRange(remaining, 2L * 1024 * 1024, 768L * 1024 * 1024);
+                string filler = Path.Combine(mount, "qa-isolated-fill"), probe = Path.Combine(mount, "qa-isolated-probe");
+                Assert.False(File.Exists(filler)); Assert.False(File.Exists(probe));
+                int status = 0;
                 try
                 {
-                    using var faulted = Copy(request, bytes);
-                    using var denied = await base.SendAsync(faulted, ct);
-                    Assert.False(denied.IsSuccessStatusCode);
-                    status = (int)denied.StatusCode;
+                    // The filler is outside SeaweedFS's bind-mounted data directory.
+                    // It consumes only the bounded tmpfs, never the host filesystem.
+                    await Command("fallocate", "-l", (remaining - 4096).ToString(System.Globalization.CultureInfo.InvariantCulture), filler);
+                    var full = await Assert.ThrowsAnyAsync<IOException>(() => File.WriteAllBytesAsync(probe, new byte[1024 * 1024], ct));
+                    Assert.True(full.Message.Contains("space", StringComparison.OrdinalIgnoreCase) || (full.HResult & 0xffff) is 28 or 112);
+                    File.Delete(probe);
+                    try
+                    {
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                    }
+                    catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
                 }
-                catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+                finally
+                {
+                    // Only these two synthetic files were created; do not remove
+                    // the provider data or any partially staged provider object.
+                    if (File.Exists(probe)) File.Delete(probe);
+                    if (File.Exists(filler)) File.Delete(filler);
+                }
+                return status;
             }
-            finally
+
+            async Task AssertOldAndBound()
             {
-                // Only these two synthetic files were created; do not remove
-                // the provider data or any partially staged provider object.
-                if (File.Exists(probe)) File.Delete(probe);
-                if (File.Exists(filler)) File.Delete(filler);
-            }
-            Assert.False(await provider.ExistsAsync(key, ct));
-            await AssertGenerationAsync(file, 1, ct);
-            await AssertStagedCountAsync(file, 1, ct);
-            await AssertOrdinalAsync(file, digest, ct);
-            await using (var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options))
-            {
+                Assert.False(await provider.ExistsAsync(key, ct));
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertStagedCountAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
                 var row = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
                 Assert.Null(row.ReadyCommitSha256);
                 Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
             }
-            Assert.Equal(before, await CaptureOrdinalCutAsync(ct));
-            Console.WriteLine($"V8_RISK_S3_CAPACITY ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP={status} OLD_G1 NO_READY_NO_RECEIPT DB_SHA={before.Db} OBJECTS_SHA={before.Objects}");
+
+            int firstStatus = await FailActualPut();
+            await AssertOldAndBound();
+            var bound = await CaptureOrdinalCutAsync(ct);
+            // Admission precedes immutable IO: the first real attempt must bind
+            // exactly ordinal zero even though no object was written.
+            Assert.NotEqual(before.Db, bound.Db);
+            Assert.Equal(before.Objects, bound.Objects);
+            Assert.Equal(withoutOrdinal, await DigestExceptExactOrdinal());
+            int repeatedStatus = await FailActualPut();
+            await AssertOldAndBound();
+            Assert.Equal(bound, await CaptureOrdinalCutAsync(ct));
+            Console.WriteLine($"V8_RISK_S3_CAPACITY ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP={firstStatus}/{repeatedStatus} OLD_G1 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA={bound.Db} OBJECTS_SHA={bound.Objects}");
         }
 
         private async Task RejectActualS3WritesAsync(HttpRequestMessage request, V8FileDekContext file,
