@@ -1655,15 +1655,15 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             var retainedV7 = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(actualLegacy, legacyBudget.MaxCiphertextBytes);
                             foreach (var (risk, v7, v8) in new[] { ("R-127", emptyV7, actualV8), ("R-128", actualLegacy, emptyV8) })
                             {
-                                bool closed = false;
+                                bool incompleteClosed = false;
                                 var error = await Record.ExceptionAsync(async () =>
                                 {
-                                    closed = await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8,
+                                    incompleteClosed = await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8,
                                         independent, v8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
                                         explicitlyQualifyCompatibleS3: true, priorPinnedCuts: mixedStartCuts, requireSignedVolumeCreationProofs: true,
                                         mixed: mixed with { Retained = v7 });
                                 });
-                                Assert.False(closed);
+                                Assert.False(incompleteClosed);
                                 Assert.True(error is null or InvalidDataException, "Expected incomplete pair rejection, not an unrelated exception.");
                                 Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
                                 Assert.Equal(liveDbSha, await V8PostgreSqlLogicalCut.ComputeAsync(candidate));
