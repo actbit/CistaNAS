@@ -1094,7 +1094,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             env[mode + "RequireSignedVolumeCreationProofs"] = "true";
                             env[mode + "CompatibleS3OptIn"] = "true";
                             env[mode + "VerificationMaxCiphertextBytes"] = budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1") ? "480" : "120";
+                            env[mode + "VerificationTimeoutSeconds"] = (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? "480" : "120";
                             env[mode + "MixedLegacy__Enabled"] = "true";
                             env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket;
                             env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-mixed";
@@ -1108,7 +1108,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 env[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
                                 env[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
                             }
-                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1") ? 10 : 3));
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW") == "1" || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_HANDLES") == "1") ? 10 : 3));
                             using var process = Process.Start(spec) ?? throw new IOException("Capture operator unavailable.");
                             try
                             {
@@ -1384,6 +1384,18 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                             body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                                         }, liveRead.Token);
                                         await VerifyRandomReader(latest, risk, 3);
+                                        if (risk == 38)
+                                        {
+                                            Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 2),
+                                                V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3));
+                                            var rewritten = Assert.Single(currentDelta.Objects.Where(c => changed.Contains(c.Ordinal)));
+                                            var old = Assert.Single(ordinals.Where(c => c.Ordinal == rewritten.Ordinal));
+                                            Assert.NotEqual(V8SequentialStagingService.ObjectKey(g2, old.Ordinal), rewritten.Key);
+                                            Assert.Contains(V8SequentialStagingService.ObjectKey(g2, old.Ordinal), history.Keys);
+                                            foreach (var retained in currentDelta.Objects.Where(c => !changed.Contains(c.Ordinal)))
+                                                Assert.Equal(V8SequentialStagingService.ObjectKey(g2, retained.Ordinal), retained.Key);
+                                            Console.WriteLine($"V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES={rewritten.Length} PRIOR_BODY_RETAINED");
+                                        }
                                         Console.WriteLine($"V8_RISK_RANDOM_CHANGED ID=R-{risk:D3} ORDINALS={string.Join(",", changed)}");
                                     }
                                     async Task VerifyRandomSequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
