@@ -43,6 +43,43 @@ public class UiRegressionTests(PlaywrightWebAppFixture fixture)
         Assert.True(await page.GetByRole(AriaRole.Button, new PageGetByRoleOptions { Name = "ログイン" }).IsVisibleAsync());
     }
 
+    [Fact]
+    public async Task LoginFlow_RateLimitShowsWaitWithoutAutomaticResend()
+    {
+        await using var context = await fixture.CreateAnonymousContextAsync();
+        var page = await context.NewPageAsync();
+        int attempts = 0;
+        await page.RouteAsync("**/api/v1/auth/login", async route =>
+        {
+            Interlocked.Increment(ref attempts);
+            await route.FulfillAsync(new RouteFulfillOptions
+            {
+                Status = 429,
+                Headers = new Dictionary<string, string> { ["Retry-After"] = "60" },
+                Body = "",
+            });
+        });
+        await page.GotoAsync(fixture.BaseUrl + "/login");
+        await WaitForWasmReady(page, "() => document.querySelector('form') !== null");
+        var username = page.Locator("form input").Nth(0);
+        var password = page.Locator("form input[type=password]");
+        await username.FillAsync(PlaywrightWebAppFixture.Username);
+        await username.PressAsync("Tab");
+        await password.FillAsync(PlaywrightWebAppFixture.Password);
+        await password.PressAsync("Tab");
+        var login = page.GetByRole(AriaRole.Button, new PageGetByRoleOptions { Name = "ログイン" });
+        await login.ClickAsync();
+        await Assertions.Expect(page.Locator(".alert-danger")).ToContainTextAsync("60 秒待ってから再試行");
+        Assert.Equal(1, Volatile.Read(ref attempts));
+        Assert.EndsWith("/login", page.Url, StringComparison.Ordinal);
+        // A later user action, not an automatic credential replay, can recover
+        // against the real fixture after the imposed test response is removed.
+        await page.UnrouteAsync("**/api/v1/auth/login");
+        await login.ClickAsync();
+        await page.WaitForURLAsync("**/volumes", new PageWaitForURLOptions { Timeout = 20000 });
+        Assert.Equal(1, Volatile.Read(ref attempts));
+    }
+
     /// <summary>ログイン画面操作で /volumes へ遷移し、NavMenu に「ログアウト」が表示される。</summary>
     [Fact]
     public async Task LoginFlow_NavigatesToVolumes()
