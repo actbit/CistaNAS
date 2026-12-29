@@ -327,7 +327,7 @@ jobs:
           [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
           if [[ "$QA_REF" == refs/heads/test/v8-risk-capacity-last-byte ]]; then
             docker exec "$pg" createdb -U fixture sequential_store_many_roots
-            export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_many_roots;Username=fixture;Password=$password;Pooling=false"
+            export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
             export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
             export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
             export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
