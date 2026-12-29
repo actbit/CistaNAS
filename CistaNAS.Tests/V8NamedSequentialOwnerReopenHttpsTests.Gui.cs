@@ -286,6 +286,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             for (int iteration = 0; iteration < 3; iteration++)
             {
                 if (iteration == 2) await LoginAndOpenOwnerAsync();
+                var mountWatch = System.Diagnostics.Stopwatch.StartNew();
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
@@ -304,6 +305,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 });
                 await WaitAsync($"native writable attach {iteration}", () => window.FindControl<TextBlock>("Status")!.Text == "読み書きでマウントしました。");
                 Assert.Equal(0, await MountpointAsync(mount.FullName));
+                if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G={iteration + 1} MOUNT_MS={mountWatch.ElapsedMilliseconds}");
                 if (iteration == 0)
                 {
                     using var file = File.OpenHandle(local, createNew ? FileMode.CreateNew : FileMode.Open,
@@ -311,6 +313,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (dense)
                     {
                         byte[] page = new byte[1048576];
+                        var writeWatch = System.Diagnostics.Stopwatch.StartNew();
+                        long previousMs = 0, previousBytes = 0;
                         // A genuine mounted file, each full page generated independently; no full-file RAM buffer.
                         for (long offset = 0; offset < fixture.Size; offset += page.Length)
                         {
@@ -319,7 +323,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             for (int i = 0; i < count; i++)
                                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
                             RandomAccess.Write(file, page.AsSpan(0, count), offset);
+                            long written = offset + count;
+                            if (written - previousBytes >= 16L * 1024 * 1024 || written == fixture.Size)
+                            {
+                                long elapsed = writeWatch.ElapsedMilliseconds;
+                                Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G=1 BYTES={written} TOTAL_MS={elapsed} DELTA_BYTES={written - previousBytes} DELTA_MS={elapsed - previousMs}");
+                                previousMs = elapsed; previousBytes = written;
+                            }
                         }
+                        CryptographicOperations.ZeroMemory(page);
                         Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={(fixture.Size + page.Length - 1) / page.Length} PAGE_BYTES=1048576");
                     }
                     else
@@ -327,7 +339,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         RandomAccess.Write(file, fixture.Patch, fixture.Offset);
                         if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
                     }
+                    var flushWatch = System.Diagnostics.Stopwatch.StartNew();
                     RandomAccess.FlushToDisk(file);
+                    if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G=1 FSYNC_MS={flushWatch.ElapsedMilliseconds}");
                 }
                 else if (mixed && !dense && iteration == 1
                     && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") == "1")
@@ -338,9 +352,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 else if (mixed)
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    var editWatch = System.Diagnostics.Stopwatch.StartNew();
                     RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
                         iteration == 1 ? 12345 : dense ? Math.Min(fixture.Size - 1, ((fixture.Size - 1) / 1048576) * 1048576 + 7) : 16 * 1048576 + 7);
+                    long writeMs = editWatch.ElapsedMilliseconds;
                     RandomAccess.FlushToDisk(file);
+                    if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G={iteration + 1} EDIT_ONE_BYTE_MS={writeMs} FSYNC_MS={editWatch.ElapsedMilliseconds - writeMs}");
                 }
                 await using (var file = File.OpenRead(local))
                 {
