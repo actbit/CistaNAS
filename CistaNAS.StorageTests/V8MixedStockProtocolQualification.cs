@@ -54,7 +54,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private Guid _malformedG1Save;
     internal static bool InterruptionRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_INTERRUPTION") == "1";
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
-    internal static bool ReplayRiskRequested => ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
+    internal static bool ReplayRiskRequested => OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
@@ -1840,6 +1841,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         private Guid replaySave;
         private string? replayConnection;
         private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        private byte[]? heldOrdinalBytes;
+        private HttpRequestMessage? heldOrdinal;
+        private V8SequentialObject? heldObject;
+        private bool sawOutOfOrder, rejectedMissing;
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                heldOrdinal?.Dispose();
+                if (heldOrdinalBytes is not null) CryptographicOperations.ZeroMemory(heldOrdinalBytes);
+            }
+            base.Dispose(disposing);
+        }
         private int stageAttempts, finalAttempts, beginAttempts, lastStageAttempts;
         private static readonly int LastOrdinal = E2eeCrypto.ComputeChunkCount(LargeLength, 1048576) - 1;
         internal void ArmReplayRisk(V8FileDekContext file, Guid save, string connection)
@@ -1852,6 +1866,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(2, stageAttempts); Assert.Equal(InterruptionRiskRequested ? 3 : 2, finalAttempts);
             if (InterruptionRiskRequested) { Assert.Equal(2, beginAttempts); Assert.Equal(2, lastStageAttempts); }
             Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
+            if (OrdinalRiskRequested)
+            {
+                Assert.True(sawOutOfOrder && rejectedMissing);
+                Assert.Null(heldOrdinal);
+                Assert.Null(heldOrdinalBytes);
+            }
             replayFile = null; replayConnection = null;
             Console.WriteLine("V8_RISK_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
         }
@@ -1877,6 +1897,35 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
                 if (uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/0", StringComparison.Ordinal))
                     return await ReplayStageAsync(request, f, ct);
+                if (OrdinalRiskRequested && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/1", StringComparison.Ordinal))
+                {
+                    // Deliberate lying transport for this isolated fault test:
+                    // retain ONLY one encrypted ordinal, do not send it yet.
+                    // The actual server must never trust this local fake receipt.
+                    Assert.Null(heldOrdinal);
+                    heldOrdinalBytes = await request.Content!.ReadAsByteArrayAsync(ct);
+                    string sha = Convert.ToHexString(SHA256.HashData(heldOrdinalBytes));
+                    Assert.Equal(sha, request.Headers.GetValues("X-Sequential-Cipher-Sha256").Single());
+                    heldObject = new(1, heldOrdinalBytes.Length, sha);
+                    heldOrdinal = Copy(request, heldOrdinalBytes);
+                    await AssertGenerationAsync(f, 1, ct);
+                    await AssertStagedCountAsync(f, 1, ct);
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = System.Net.Http.Json.JsonContent.Create(new V8SequentialStageReceipt(replaySave, heldObject)),
+                    };
+                }
+                if (OrdinalRiskRequested && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/2", StringComparison.Ordinal))
+                {
+                    Assert.NotNull(heldOrdinal);
+                    var accepted = await base.SendAsync(request, ct);
+                    Assert.Equal(System.Net.HttpStatusCode.OK, accepted.StatusCode);
+                    await AssertExactOrdinalsAsync(f, new[] { 0, 2 }, ct);
+                    await AssertGenerationAsync(f, 1, ct);
+                    sawOutOfOrder = true;
+                    Console.WriteLine("V8_RISK_ORDINAL ID=R-095 REAL_STAGE_0_2 ACCEPTED MISSING_1 G1_CURRENT");
+                    return accepted;
+                }
                 if (InterruptionRiskRequested && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/{LastOrdinal}", StringComparison.Ordinal) && ++lastStageAttempts == 1)
                 {
                     await AssertGenerationAsync(f, 1, ct);
@@ -1998,6 +2047,35 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 if (InterruptionRiskRequested) Assert.Equal(finalWire, SHA256.HashData(bytes));
                 finalWire = SHA256.HashData(bytes);
+                if (OrdinalRiskRequested)
+                {
+                    Assert.True(sawOutOfOrder);
+                    await AssertExactOrdinalsAsync(file, Enumerable.Range(0, LastOrdinal + 1).Where(i => i != 1).ToArray(), ct);
+                    using (var incomplete = Copy(request, bytes))
+                    using (var denied = await base.SendAsync(incomplete, ct))
+                        Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertExactOrdinalsAsync(file, Enumerable.Range(0, LastOrdinal + 1).Where(i => i != 1).ToArray(), ct);
+                    await using (var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options))
+                    {
+                        Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                        var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                        Assert.Null(admission.ReadyCommitSha256);
+                    }
+                    rejectedMissing = true;
+                    Console.WriteLine("V8_RISK_ORDINAL ID=R-311 GENUINE_FINAL_HTTP409 MISSING_1 G1_CURRENT NO_READY_NO_RECEIPT");
+                    using (var released = await base.SendAsync(heldOrdinal!, ct))
+                    {
+                        Assert.Equal(System.Net.HttpStatusCode.OK, released.StatusCode);
+                        var receipt = JsonSerializer.Deserialize<V8SequentialStageReceipt>(await released.Content.ReadAsByteArrayAsync(ct), options);
+                        Assert.Equal(new V8SequentialStageReceipt(replaySave, heldObject!), receipt);
+                    }
+                    heldOrdinal!.Dispose(); heldOrdinal = null;
+                    CryptographicOperations.ZeroMemory(heldOrdinalBytes!); heldOrdinalBytes = null;
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    await AssertGenerationAsync(file, 1, ct);
+                    Console.WriteLine("V8_RISK_ORDINAL ID=R-095 EXACT_MISSING_1_LATE_ACK ALL_ORDINALS G1_CURRENT");
+                }
                 using (var mismatch = Copy(request, bad))
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
@@ -2072,13 +2150,15 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 throw new IOException("Synthetic interruption halfway through encrypted request.");
             }
         }
-        private async Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+        private Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+            => AssertExactOrdinalsAsync(f, Enumerable.Range(0, count).ToArray(), ct);
+        private async Task AssertExactOrdinalsAsync(V8FileDekContext f, int[] expected, CancellationToken ct)
         {
             await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
             var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
                 r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave)
                 .OrderBy(r => r.Ordinal).Select(r => r.Ordinal).ToArrayAsync(ct);
-            Assert.Equal(Enumerable.Range(0, count).ToArray(), rows);
+            Assert.Equal(expected, rows);
         }
 
         private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
