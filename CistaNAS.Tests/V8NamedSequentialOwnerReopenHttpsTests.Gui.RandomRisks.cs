@@ -8,6 +8,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // Only invoked from the explicit disposable native GUI risk profile.
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_NOOP_OVERFLOW") == "1")
+        {
+            ExerciseNativeNoopOverflowRisks(mount, iteration);
+            return;
+        }
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_HANDLES") == "1")
         {
             ExerciseNativeHandleRisks(mount, iteration);
@@ -127,6 +132,58 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+
+    private static void ExerciseNativeNoopOverflowRisks(string mount, int iteration)
+    {
+        const int page = 1048576;
+        foreach (int id in new[] { 38, 40 })
+        {
+            string path = Path.Combine(mount, $"risk-random-{id:D3}.bin");
+            byte[] oracle = new byte[2 * page + 1];
+            for (int i = 0; i < oracle.Length; i++)
+                oracle[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+            if (iteration >= 1) oracle[12345] ^= 0xff;
+            if (iteration == 0)
+            {
+                using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(write, oracle, 0);
+                RandomAccess.FlushToDisk(write);
+            }
+            else if (iteration == 1)
+            {
+                using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(write, oracle.AsSpan(12345, 1), 12345);
+                RandomAccess.FlushToDisk(write);
+            }
+            else
+            {
+                using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                if (id == 38)
+                    RandomAccess.Write(write, oracle.AsSpan(page, page), page);
+                else
+                {
+                    var error = Record.Exception(() => RandomAccess.Write(write,
+                        new byte[] { 0x5a, 0xa5, 0xc3 }, long.MaxValue - 1));
+                    Assert.True(error is IOException or ArgumentOutOfRangeException,
+                        $"Expected bounded native overflow rejection, got {error?.GetType().Name ?? "success"}");
+                    Assert.Equal(oracle.LongLength, RandomAccess.GetLength(write));
+                    Console.WriteLine("V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED");
+                }
+                RandomAccess.FlushToDisk(write);
+            }
+            using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.Equal(oracle.LongLength, RandomAccess.GetLength(read));
+            byte[] actual = new byte[oracle.Length];
+            for (int at = 0; at < actual.Length;)
+            {
+                int got = RandomAccess.Read(read, actual.AsSpan(at), at);
+                Assert.InRange(got, 1, actual.Length - at);
+                at += got;
+            }
+            Assert.Equal(oracle, actual);
+            Console.WriteLine($"V8_RISK_RANDOM_NATIVE ID=R-{id:D3} ITERATION={iteration} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+        }
+    }
 
     private static void ExerciseNativeHandleRisks(string mount, int iteration)
     {

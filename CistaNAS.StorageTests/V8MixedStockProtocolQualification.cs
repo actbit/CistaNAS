@@ -60,6 +60,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeNoopOverflowRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeHandlesRequested) return 5;
             if (V8StockPgNativeGuiQualification.NativeTruncateRequested) return 6;
             if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
@@ -358,7 +359,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3);
                     var entry = Assert.Single(listing.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
                     var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
-                    Assert.Equal(risk == 26 ? 2 : 3, scope.ContentGeneration);
+                    Assert.Equal(risk is 26 or 40 ? 2 : 3, scope.ContentGeneration);
                     using var reader = await fresh.OpenVerifiedOwnerPinnedFileAsync(freshSession, scope, entry.VerifiedMetadata!, group, ct, ct);
                     Assert.Equal(oracle.LongLength, reader.Length);
                     byte[] read = new byte[oracle.Length];
