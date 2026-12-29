@@ -105,6 +105,9 @@ try {
     $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
     $env:CISTANAS_QA_PG_GUI_RESULTS = $results
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_PINNED_READ = '1'
+    }
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES = '1'
     }
@@ -144,6 +147,10 @@ try {
     $mixedGui = Get-Content (Join-Path $results 'pg-mixed-windows-native-gui.trx') -Raw
     foreach ($marker in @('V8_MIXED_WINDOWS_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT','V8_MIXED_WINDOWS_DOKAN_G1_G2_G3')) {
         if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
+        if ($mixedGui -notmatch 'V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE=[0-9a-f]{32} G2') { throw 'Missing independent login G2 commit' }
+        if ($mixedGui -notmatch 'V8_RISK_NATIVE_PINNED_READ G1=[0-9A-F]{64} NEW_G2=[0-9A-F]{64} BYTES=17825829') { throw 'Missing pinned native old and reopened new full SHA' }
     }
     $native = [regex]::Match($report,'V8_MIXED_NATIVE_WINDOWS_DOKAN_G1_G2_G3_RELOGIN EXPECTED_SHA=([0-9A-F]{64})')
     $restored = [regex]::Match($report,'V8_MIXED_NATIVE_WINDOWS_RESTORED_G3_ONE_CHANGED FULL_SHA=([0-9A-F]{64})')
