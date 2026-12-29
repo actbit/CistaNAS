@@ -58,7 +58,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ReplayRiskRequested => OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
-    internal static bool CommitCrashRequested => DbDisconnectRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
+    internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
+    internal static bool CommitCrashRequested => DbPostCommitRequested || DbDisconnectRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -1289,6 +1290,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
                 await ExecuteAsync($"SELECT pg_advisory_lock({gate}::bigint)");
                 bool triggerInstalled = false, released = false;
+                string? relayControl = null, relayTrace = null;
                 try
                 {
                     await ExecuteAsync($"""
@@ -1360,6 +1362,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         }
                         Assert.False(host.HasExited);
                     }
+                    else if (DbPostCommitRequested)
+                    {
+                        var runner = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!) + Path.DirectorySeparatorChar;
+                        relayControl = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_POSTCOMMIT_CONTROL")!);
+                        relayTrace = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_POSTCOMMIT_TRACE")!);
+                        Assert.StartsWith(runner, relayControl); Assert.StartsWith(runner, relayTrace);
+                        Assert.False(File.Exists(relayControl)); Assert.False(File.Exists(relayTrace));
+                        // The deferred receipt-only trigger identifies this exact
+                        // backend while its COMMIT is still waiting. Arm before unlock.
+                        await File.WriteAllTextAsync(relayControl + ".next", JsonSerializer.Serialize(new { pid = pid!.Value }), ct);
+                        File.Move(relayControl + ".next", relayControl, overwrite: false);
+                    }
                     else
                     {
                         host.Kill(entireProcessTree: true);
@@ -1385,6 +1399,38 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct);
                     published = current.Generation;
                     Assert.InRange(published, 1, 2);
+                    if (DbPostCommitRequested)
+                    {
+                        Assert.False(host.HasExited);
+                        Assert.True(File.Exists(relayTrace));
+                        string trace = Assert.Single(await File.ReadAllLinesAsync(relayTrace!, ct));
+                        using (var hit = JsonDocument.Parse(trace))
+                        {
+                            Assert.Equal(pid.Value, hit.RootElement.GetProperty("pid").GetInt32());
+                            Assert.Equal("COMMIT_COMPLETE_DROPPED", hit.RootElement.GetProperty("event").GetString());
+                        }
+                        Assert.Equal(2L, published);
+                        Assert.Equal(2L, (await finalDb.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r => r.SaveId == saveId, ct)).CompletedGeneration);
+                        Assert.Equal(2, await finalDb.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                        Assert.True(draft.CanConfirmFinal);
+                        Console.WriteLine($"V8_RISK_PG_POSTCOMMIT ID=R-113 REAL_COMMIT_COMPLETE_DROPPED G2_CURRENT ONE_RECEIPT STAGED=2 SERVER_ALIVE SAVE={saveId:N}");
+                        File.Delete(relayControl!); relayControl = null;
+                        await ExecuteAsync("""
+                            DROP TRIGGER qa_r091_commit_gate ON "V8SaveOperationReceipts";
+                            DROP FUNCTION qa_r091_commit_gate();
+                            """);
+                        triggerInstalled = false;
+                        var retry = await draft.SaveAsync(null, ct);
+                        Assert.Equal(draft.Target, retry);
+                        Assert.Equal(retry, await draft.SaveAsync(null, ct));
+                        await using var retriedDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                        Assert.Equal(2L, (await retriedDb.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                            r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct)).Generation);
+                        Assert.Equal(2L, (await retriedDb.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r => r.SaveId == saveId, ct)).CompletedGeneration);
+                        Assert.Equal(2, await retriedDb.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                        Console.WriteLine($"V8_RISK_PG_POSTCOMMIT EXACT_FINAL_RETRY SAVE={saveId:N} G2 ONE_RECEIPT STAGED=2 NO_NEW_SOURCE");
+                        return;
+                    }
                     if (DbDisconnectRequested)
                     {
                         Assert.Equal(1, published);
@@ -1437,6 +1483,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
                 finally
                 {
+                    if (relayControl is not null) File.Delete(relayControl);
                     if (!released) await ExecuteAsync($"SELECT pg_advisory_unlock({gate}::bigint)");
                     if (triggerInstalled) await ExecuteAsync("""
                         DROP TRIGGER qa_r091_commit_gate ON "V8SaveOperationReceipts";
@@ -1445,7 +1492,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
             }
             finally { CryptographicOperations.ZeroMemory(group); }
-        }, expectedCrash: !DbDisconnectRequested, hostStarted: host => stockHost = host);
+        }, expectedCrash: !DbDisconnectRequested && !DbPostCommitRequested, hostStarted: host => stockHost = host);
         Assert.NotEqual(Guid.Empty, saveId);
         return (Assert.IsType<V8PinnedReadScope>(original), saveId, published);
     }
@@ -2574,7 +2621,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         env["CistaNas__Network__SchemeMode"] = "https-redirect";
         env["CistaNas__DataRoot"] = runtime;
         env["CistaNas__Database__Provider"] = "postgresql";
-        env["CistaNas__Database__ConnectionString"] = _connection;
+        if (DbPostCommitRequested)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var relay = new Npgsql.NpgsqlConnectionStringBuilder(_connection);
+            Assert.Equal("127.0.0.1", relay.Host); Assert.StartsWith("backup_mixed", relay.Database); Assert.False(relay.Pooling);
+            Assert.True(int.TryParse(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_POSTCOMMIT_PORT"), out int port)
+                && port is > 1024 and < 65536 && port != relay.Port);
+            relay.Port = port; relay.SslMode = Npgsql.SslMode.Disable;
+            env["CistaNas__Database__ConnectionString"] = relay.ConnectionString;
+        }
+        else env["CistaNas__Database__ConnectionString"] = _connection;
         env["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "false";
         env["CistaNas__Storage__Provider"] = "s3";
         env["CistaNas__Storage__BucketOrContainer"] = _legacyBucket;

@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-db-disconnect]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-db-disconnect, test/v8-risk-pg-postcommit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -119,8 +119,9 @@ jobs:
         run: |
           set -euo pipefail
           dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -p:V8PgBrowserQualification=true
-          pg="" seaweed=""
+          pg="" seaweed="" pg_relay=""
           cleanup() {
+            if [ -n "$pg_relay" ]; then kill "$pg_relay" >/dev/null 2>&1 || true; wait "$pg_relay" >/dev/null 2>&1 || true; fi
             if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
             if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
           }
@@ -158,6 +159,17 @@ jobs:
           pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
           s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
           [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-pg-postcommit ]]; then
+            export CISTANAS_QA_PG_POSTCOMMIT_CONTROL="$RUNNER_TEMP/pg-postcommit-control.json"
+            export CISTANAS_QA_PG_POSTCOMMIT_TRACE="$RUNNER_TEMP/pg-postcommit-trace.jsonl"
+            port_file="$RUNNER_TEMP/pg-postcommit-relay.port"
+            python3 .github/qa/v8-pg-postcommit-relay.py --backend-port "$pg_port" --port-file "$port_file" \
+              --control "$CISTANAS_QA_PG_POSTCOMMIT_CONTROL" --trace "$CISTANAS_QA_PG_POSTCOMMIT_TRACE" &
+            pg_relay="$!"
+            for attempt in {1..40}; do if [ -s "$port_file" ]; then break; fi; sleep 0.25; done
+            export CISTANAS_QA_PG_POSTCOMMIT_PORT="$(cat "$port_file")"
+            [[ "$CISTANAS_QA_PG_POSTCOMMIT_PORT" =~ ^[0-9]+$ ]]
+          fi
           export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
           export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
           export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
@@ -217,6 +229,9 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-db-disconnect ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_DB_DISCONNECT=1
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-pg-postcommit ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_RISK_DB_POSTCOMMIT=1
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-token-expiry ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_TOKEN_EXPIRY=1
@@ -234,6 +249,10 @@ jobs:
             grep -E 'V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-pg-postcommit ]]; then
+            grep -E 'V8_RISK_PG_POSTCOMMIT ID=R-113 REAL_COMMIT_COMPLETE_DROPPED G2_CURRENT ONE_RECEIPT STAGED=2 SERVER_ALIVE SAVE=[0-9a-f]{32}' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_PG_POSTCOMMIT EXACT_FINAL_RETRY SAVE=[0-9a-f]{32} G2 ONE_RECEIPT STAGED=2 NO_NEW_SOURCE' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_COMMIT_CRASH_INDEPENDENT G1=[0-9A-F]{64} CURRENT_G2=[0-9A-F]{64} PRIOR_KEYS=[0-9]+ NEW_KEYS=[0-9]+ WRITER_RETAINED' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-db-disconnect ]]; then
             grep -E 'V8_RISK_DB_DISCONNECT ID=R-112 ACTUAL_COMMIT_BACKEND_TERMINATED G1=[0-9A-F]{64} NO_RECEIPT STAGED=2 SERVER_ALIVE' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_DB_DISCONNECT ID=R-112 EXACT_FINAL_RETRY SAVE=[0-9a-f]{32} G2 ONE_RECEIPT STAGED=2 NO_NEW_SOURCE' artifacts/test-results/pg-stock-gib-native.trx
