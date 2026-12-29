@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors]
   workflow_dispatch:
 permissions:
   contents: read
@@ -178,10 +178,14 @@ jobs:
           pg="$(docker run -d --rm -p 127.0.0.1::5432 \
             -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
             -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          bucket=paired-multi-fixture
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-s3-errors ]]; then
+            bucket=sequential-fixture
+          fi
           seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
             -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
             chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
-            mini -dir=/data -s3.port=8333 -bucket=paired-multi-fixture -s3.autoCreateBucket=false)"
+            mini -dir=/data -s3.port=8333 -bucket="$bucket" -s3.autoCreateBucket=false)"
           for attempt in {1..30}; do
             if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
             sleep 1
@@ -192,7 +196,7 @@ jobs:
               -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
               -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
               amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
-              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket paired-multi-fixture
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket "$bucket"
           }
           for attempt in {1..30}; do
             if probe; then break; fi
@@ -202,6 +206,22 @@ jobs:
           pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
           s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
           [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-s3-errors ]]; then
+            docker exec "$pg" createdb -U fixture sequential_store_fixture
+            export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+            export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+            export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+            export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+            export CISTANAS_QA_SEQUENTIAL_S3_ERRORS=1
+            dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
+              --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore" \
+              --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-s3-errors.trx" --results-directory artifacts/test-results
+            grep -F 'V8_RISK_S3_HTTP ID=R-104 HTTP=403 EXACT_ORDINAL_BOUND OLD_G1 NO_READY_NO_RECEIPT NO_OBJECT' artifacts/test-results/pg-s3-errors.trx
+            grep -F 'V8_RISK_S3_HTTP ID=R-105 HTTP=503 EXACT_ORDINAL_BOUND OLD_G1 NO_READY_NO_RECEIPT NO_OBJECT' artifacts/test-results/pg-s3-errors.trx
+            grep -F 'V8_RISK_S3_HTTP EXACT_RETRY_REAL_SEAWEEDFS' artifacts/test-results/pg-s3-errors.trx
+            grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/pg-s3-errors.trx
+            exit 0
+          fi
           export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
           export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
           export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
@@ -258,6 +278,9 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_REPLAY=1
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-pinned-read ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_LINUX_RISK_PINNED_READ=1
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-commit-crash ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_COMMIT_CRASH=1
@@ -278,6 +301,9 @@ jobs:
             grep -E 'V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-pinned-read ]]; then
+            grep -E 'V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE=[0-9a-f]{32} G2' artifacts/test-results/pg-mixed-linux-native-gui.trx
+            grep -E 'V8_RISK_NATIVE_PINNED_READ G1=[0-9A-F]{64} NEW_G2=[0-9A-F]{64} BYTES=17825829' artifacts/test-results/pg-mixed-linux-native-gui.trx
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-commit-crash ]]; then
             grep -E 'V8_RISK_COMMIT_CRASH_BARRIER SAVE=[0-9a-f]{32} SOURCE=1048617 STAGED=2 DB_G1 UNCOMMITTED' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_COMMIT_CRASH_ATOMIC G[12] EXACT_RECEIPT_STATE STAGED=2 REAL_PROCESS_EXIT' artifacts/test-results/pg-stock-gib-native.trx
