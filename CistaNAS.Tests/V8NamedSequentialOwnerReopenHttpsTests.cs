@@ -1799,11 +1799,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     priorDb = await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, login.Token);
                                     priorObjects = await CapacityObjectsSha();
                                 }
-                                using (var http = new HttpClient(TrustLoopback()) { BaseAddress = clientOrigin })
+                                using (var capacityProbe = new HttpClient(TrustLoopback()) { BaseAddress = clientOrigin })
                                 {
-                                    http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginClientOriginAsync(owner));
-                                    using var denied = await http.PostAsJsonAsync(ContinuationPath(target.File) + "/begin", tooLong, login.Token);
-                                    Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+                                    capacityProbe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginClientOriginAsync(owner));
+                                    using var capacityDenied = await capacityProbe.PostAsJsonAsync(ContinuationPath(target.File) + "/begin", tooLong, login.Token);
+                                    Assert.Equal(HttpStatusCode.Conflict, capacityDenied.StatusCode);
                                 }
                                 await using (var db = Open())
                                 {
