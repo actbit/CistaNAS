@@ -1864,6 +1864,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             file.Dispose();
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(1);
+                                            // The WAL crash targets the SQLite transaction, not a kernel FUSE
+                                            // callback. Detach the real G1 mount before killing the testhost.
+                                            if (walPhase is not null) return;
                                             bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
                                             Assert.False(pinnedRisk && !normalResolvedWire);
                                             // Separate authenticated sessions, with the ordinary bounded
@@ -2026,6 +2029,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     }), knownLengthCommunication: phrase, allowNestedFileCreate: true, allowInitialOverlayCreate: true,
                                         allowBoundedRandomReplacement: initialSameMount, allowPrivateDifferentialReplacement: initialSameMount,
                                         allowVolumeDifferentialReplacement: initialSameMount, resolvedStreams: resolvedStreams);
+                            if (walPhase is not null)
+                            {
+                                Assert.NotNull(replayG1);
+                                Assert.NotNull(replayG2);
+                                var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                                    session, ownerEnrollment.Card, volume, 1, group, login.Token));
+                                var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == streamPath));
+                                Assert.Equal(new V8PinnedReadScope(target.File, 1), entry.FileScope);
+                                Console.WriteLine("V8_RISK_SQLITE_WAL REAL_G1_MOUNT_DETACHED NORMAL_HTTPS_G2");
+                                using var draft = await client.PrepareNormalOwnerStreamAsync(session, state, ownerEnrollment.Card,
+                                    Path.GetFileName(streamPath), replayG2.LongLength, streamPath, entry.FileScope,
+                                    list.CatalogRevision, volumePass, phrase, login.Token, login.Token);
+                                using var body = new MemoryStream(replayG2, writable: false);
+                                await draft.SaveAsync(body, login.Token);
+                                throw new InvalidOperationException("WAL testhost did not terminate at the selected commit boundary.");
+                            }
                             if (!initialCloseOnly) Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CREATE_RANDOM_SPARSE_TRUNCATE_APPEND_FSYNC");
                         }
                         else if (OperatingSystem.IsLinux())

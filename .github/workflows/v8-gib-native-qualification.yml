@@ -272,8 +272,8 @@ jobs:
           mark = json.loads((root / "killed.json").read_text())
           assert mark["phase"] == phase
           assert mark["walBytes"] > 32 and (root / "src.sqlite-wal").stat().st_size == mark["walBytes"]
-          # A killed Linux child can remain a zombie when the test wrapper
-          # times out without reaping it. Zombies have no open DB handles.
+          # The group leader alone can be a zombie while a thread still holds
+          # a DB handle. Require all remaining tasks dead and exact locks absent.
           proc = pathlib.Path(f"/proc/{mark['pid']}")
           try:
               fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
@@ -282,9 +282,12 @@ jobs:
           if fields is not None:
               assert len(fields) >= 50, "Incomplete process stat"
               assert fields[0] == "Z" and int(fields[49]) == 9, "Original testhost not proven SIGKILL-dead"
-              # The kernel has already released the file table of a zombie.
-              # Do not require ptrace-gated /proc/PID/fd access. State Z and
-              # the actual SIGKILL exit code are mandatory.
+              for task in (proc / "task").glob("*/stat"):
+                  try:
+                      task_state = task.read_text().rsplit(")", 1)[1].split()[0]
+                  except FileNotFoundError:
+                      continue
+                  assert task_state in ("Z", "X"), f"Testhost task still alive: {task.parent.name} {task_state}"
           state = "REAPED" if fields is None else "SIGKILL_ZOMBIE"
           print(f"V8_RISK_SQLITE_WAL ID=R-117 PHASE={phase} ORIGINAL_PROCESS_GONE STATE={state} WAL_BYTES={mark['walBytes']}")
           PYWAL
@@ -293,8 +296,8 @@ jobs:
             while IFS= read -r target; do
               if [[ "$target" == "$fixture/"* ]]; then timeout 10s fusermount3 -uz "$target" || true; fi
             done < <(findmnt -rn -o TARGET)
-            # Diagnostic only: identify kernel locks on these exact disposable
-            # DB/WAL/SHM inodes; never terminate an unverified process.
+            # Require release of locks on only the exact disposable fixture
+            # DB/WAL/SHM inodes before reopening. Never kill unrelated processes.
             inspect_locks() {
               python3 - "$fixture" <<'PYLOCK'
           import os, pathlib, sys
@@ -306,19 +309,20 @@ jobs:
                   ids.add((os.major(st.st_dev),os.minor(st.st_dev),st.st_ino))
               except FileNotFoundError:
                   pass
+          count=0
           for line in pathlib.Path("/proc/locks").read_text().splitlines():
               fields=line.split()
               try:
                   pos=next(i for i,x in enumerate(fields) if x.count(":")==2)
                   major,minor,inode=fields[pos].split(":")
                   if (int(major,16),int(minor,16),int(inode)) in ids:
+                      count+=1
                       print("V8_RISK_SQLITE_WAL KERNEL_LOCK", fields[pos-4:pos])
               except (ValueError,StopIteration):
                   pass
+          assert count == 0, f"Exact fixture still has {count} locks"
+          print("V8_RISK_SQLITE_WAL EXACT_FIXTURE_LOCKS_RELEASED")
           PYLOCK
-              if command -v fuser >/dev/null 2>&1; then
-                fuser "$fixture/src.sqlite" "$fixture/src.sqlite-wal" "$fixture/src.sqlite-shm" 2>/dev/null || true
-              fi
             }
             inspect_locks
             set +e
@@ -328,7 +332,7 @@ jobs:
               --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-wal-${phase}.trx" --results-directory artifacts/test-results
             recovery_status=$?
             set -e
-            if [[ "$recovery_status" -ne 0 ]]; then inspect_locks; exit "$recovery_status"; fi
+            if [[ "$recovery_status" -ne 0 ]]; then inspect_locks || true; exit "$recovery_status"; fi
             report="artifacts/test-results/sqlite-wal-${phase}.trx"
             if [[ "$phase" == before ]]; then g=1; else g=2; fi
             grep -E "V8_RISK_SQLITE_WAL ID=R-117 PHASE=${phase} REAL_KILLED_TESTHOST WAL_BYTES=[0-9]+ SYNCHRONOUS=[12] INTEGRITY_OK G${g}_CURRENT RECEIPTS=${g}" "$report"
