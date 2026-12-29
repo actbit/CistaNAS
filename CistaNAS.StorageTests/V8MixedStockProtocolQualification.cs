@@ -57,7 +57,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
     internal static bool ReplayRiskRequested => OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
-    internal static bool CommitCrashRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
+    internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
+    internal static bool CommitCrashRequested => DbDisconnectRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -1330,9 +1331,41 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Console.WriteLine($"V8_RISK_COMMIT_CRASH_BARRIER SAVE={saveId:N} SOURCE={source.Position} STAGED=2 DB_G1 UNCOMMITTED");
                     var host = Assert.IsType<Process>(stockHost);
                     Assert.False(host.HasExited);
-                    host.Kill(entireProcessTree: true);
-                    await host.WaitForExitAsync(ct);
-                    Assert.NotEqual(0, host.ExitCode);
+                    if (DbDisconnectRequested)
+                    {
+                        // The only backend selected is the isolated candidate's
+                        // own exact advisory-gated COMMIT, never the DB server or
+                        // any other backend. Terminate it while the gate is held.
+                        await using var terminate = new Npgsql.NpgsqlCommand(
+                            "SELECT pg_terminate_backend(@pid) WHERE EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=@pid AND datname=current_database())", blocker);
+                        terminate.Parameters.AddWithValue("pid", pid!.Value);
+                        Assert.True(await terminate.ExecuteScalarAsync(ct) is true);
+                        using var rolledBack = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        rolledBack.CancelAfter(TimeSpan.FromSeconds(30));
+                        while (true)
+                        {
+                            await using var inspect = new Npgsql.NpgsqlCommand(
+                                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=@pid)", blocker);
+                            inspect.Parameters.AddWithValue("pid", pid.Value);
+                            if (await inspect.ExecuteScalarAsync(rolledBack.Token) is false) break;
+                            await Task.Delay(50, rolledBack.Token);
+                        }
+                        // The gate is still held; the terminated transaction
+                        // cannot race the unlock and publish its G2.
+                        await using (var rolled = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options))
+                        {
+                            Assert.Equal(1L, (await rolled.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                                r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct)).Generation);
+                            Assert.False(await rolled.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == saveId && r.CompletedGeneration != null, ct));
+                        }
+                        Assert.False(host.HasExited);
+                    }
+                    else
+                    {
+                        host.Kill(entireProcessTree: true);
+                        await host.WaitForExitAsync(ct);
+                        Assert.NotEqual(0, host.ExitCode);
+                    }
                     await ExecuteAsync($"SELECT pg_advisory_unlock({gate}::bigint)");
                     released = true;
                     // Do not terminate the PG backend or force rollback. Observe
@@ -1352,6 +1385,50 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct);
                     published = current.Generation;
                     Assert.InRange(published, 1, 2);
+                    if (DbDisconnectRequested)
+                    {
+                        Assert.Equal(1, published);
+                        Assert.False(await finalDb.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == saveId && r.CompletedGeneration != null, ct));
+                        Assert.Equal(2, await finalDb.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                        Assert.True(draft.CanConfirmFinal);
+                        Assert.False(host.HasExited);
+                        var unchanged = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                            session, card, NewVolume, 1, group, ct, 0, ct));
+                        var retained = Assert.Single(unchanged.Entries, e => e.RelativePath == NewV8Name);
+                        Assert.Equal(original, retained.FileScope);
+                        using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, original, retained.VerifiedMetadata!, group, ct, ct,
+                            allowAuthenticatedRamCache: true))
+                        {
+                            byte[] actual = new byte[NewV8Bytes.Length];
+                            for (int offset = 0; offset < actual.Length;)
+                            {
+                                int n = await reader.ReadAsync(offset, actual.AsMemory(offset), ct);
+                                Assert.InRange(n, 1, actual.Length - offset); offset += n;
+                            }
+                            Assert.Equal(NewV8Bytes, actual);
+                            Console.WriteLine($"V8_RISK_DB_DISCONNECT ID=R-112 ACTUAL_COMMIT_BACKEND_TERMINATED G1={Convert.ToHexString(SHA256.HashData(actual))} NO_RECEIPT STAGED=2 SERVER_ALIVE");
+                        }
+                        await ExecuteAsync("""
+                            DROP TRIGGER qa_r091_commit_gate ON "V8SaveOperationReceipts";
+                            DROP FUNCTION qa_r091_commit_gate();
+                            """);
+                        triggerInstalled = false;
+                        // The previous plaintext source was consumed. Reuse only
+                        // the exact captured final intent and operation ID.
+                        var retry = await draft.SaveAsync(null, ct);
+                        Assert.Equal(draft.Target, retry);
+                        var same = await draft.SaveAsync(null, ct);
+                        Assert.Equal(retry, same);
+                        await using var retriedDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                        var retried = await retriedDb.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                            r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct);
+                        Assert.Equal(2L, retried.Generation);
+                        Assert.Equal(2L, (await retriedDb.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r => r.SaveId == saveId, ct)).CompletedGeneration);
+                        Assert.Equal(2, await retriedDb.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                        published = retry.ContentGeneration;
+                        Console.WriteLine($"V8_RISK_DB_DISCONNECT ID=R-112 EXACT_FINAL_RETRY SAVE={saveId:N} G2 ONE_RECEIPT STAGED=2 NO_NEW_SOURCE");
+                        return;
+                    }
                     var receipts = await finalDb.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.SaveId == saveId).ToArrayAsync(ct);
                     if (published == 1) Assert.DoesNotContain(receipts, r => r.CompletedGeneration != null);
                     else Assert.Equal(2, Assert.Single(receipts).CompletedGeneration);
@@ -1368,7 +1445,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
             }
             finally { CryptographicOperations.ZeroMemory(group); }
-        }, expectedCrash: true, hostStarted: host => stockHost = host);
+        }, expectedCrash: !DbDisconnectRequested, hostStarted: host => stockHost = host);
         Assert.NotEqual(Guid.Empty, saveId);
         return (Assert.IsType<V8PinnedReadScope>(original), saveId, published);
     }
