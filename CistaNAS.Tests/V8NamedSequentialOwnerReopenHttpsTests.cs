@@ -1802,7 +1802,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 using (var capacityProbe = new HttpClient(TrustLoopback()) { BaseAddress = clientOrigin })
                                 {
                                     capacityProbe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginClientOriginAsync(owner));
-                                    using var capacityDenied = await capacityProbe.PostAsJsonAsync(ContinuationPath(target.File) + "/begin", tooLong, login.Token);
+                                    using var capacityBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(tooLong,
+                                        new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                                    capacityBody.Headers.ContentType = new("application/json");
+                                    using var capacityDenied = await capacityProbe.PostAsync(ContinuationPath(target.File) + "/begin", capacityBody, login.Token);
                                     Assert.Equal(HttpStatusCode.Conflict, capacityDenied.StatusCode);
                                 }
                                 await using (var db = Open())
