@@ -119,9 +119,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 name = signer is null ? V8NamespaceRecords.Seal(sourceName, group, mutation,
                     login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion)
                     : V8NamespaceRecords.SealWithSigner(sourceName, group, mutation, login.Pin, signer);
-                RequireFreeInitialName(names, name);
+                // Preserve the explicit capacity failure at the shared namespace ceiling.
+                // No body or mutation is attempted when the admission limit is exhausted.
                 var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
                 RequireInitialCapacity(capacity, length);
+                RequireFreeInitialName(names, name);
             }
             else
             {
