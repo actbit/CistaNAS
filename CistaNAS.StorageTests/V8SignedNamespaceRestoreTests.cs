@@ -919,13 +919,6 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         // Scale the offline verification ceiling for this fixture alone; never weaken pairing checks.
                         if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                             budget = new V8PairVerificationBudget(256L * 1024 * 1024, TimeSpan.FromMinutes(3));
-                        // Two 17MiB files, each with three retained generations,
-                        // add up to 102MiB plus authentication overhead and base
-                        // fixture objects. Keep the explicit bounded offline
-                        // verification large enough for the full retained set.
-                        // No change to the product admission or legacy budget.
-                        if (V8MixedStockProtocolQualification.ChangedCapRequested)
-                            budget = new V8PairVerificationBudget(256L * 1024 * 1024, TimeSpan.FromMinutes(5));
 #if CISTANAS_PG_NATIVE_QA
                         // The dedicated native case adds a distinct 17MiB G1/G2/G3
                         // retained lineage to the already qualified mixed fixture.
@@ -948,6 +941,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         if (V8StockPgNativeGuiQualification.NativeRandomRequested)
                             budget = new V8PairVerificationBudget(512L * 1024 * 1024, TimeSpan.FromMinutes(8));
 #endif
+                        // Apply this explicit synthetic fixture floor AFTER the native
+                        // profile selection, which otherwise overwrites it with 128MiB.
+                        // Two additional 17MiB files with retained G1/G2/G3 require
+                        // the complete aggregate verification, not a product change.
+                        if (V8MixedStockProtocolQualification.ChangedCapRequested)
+                        {
+                            budget = new V8PairVerificationBudget(Math.Max(budget.MaxCiphertextBytes, 256L * 1024 * 1024),
+                                budget.PerVerificationTimeout < TimeSpan.FromMinutes(5) ? TimeSpan.FromMinutes(5) : budget.PerVerificationTimeout);
+                            Console.WriteLine($"V8_RISK_CHANGED_CAP_RESTORE_BUDGET_BYTES={budget.MaxCiphertextBytes}");
+                        }
                         using var protocol = new V8MixedStockProtocolQualification(
                             Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
                             "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
