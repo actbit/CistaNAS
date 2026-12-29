@@ -1410,9 +1410,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     enrollment.Card, LargeName, LargeLength, last is null ? null : LargeName, last, 0,
                     key, signer, ct, ct);
                 // Separate authenticated reader, opened on G1 before writer B commits G2.
-                using var readPeer = ConcurrentReadRiskRequested && generation == 2
-                    ? new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), trust()) : null;
+                using var peerWire = ConcurrentReadRiskRequested && generation == 2 ? new MixedWriterObserver(trust()) : null;
+                using var readPeer = peerWire is not null
+                    ? new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), peerWire) : null;
                 V8PinnedFileReader? peerHandle = null;
+                CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? peerDraft = null;
                 using var peerLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 if (readPeer is not null)
                 {
@@ -1423,7 +1425,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     var oldEntry = Assert.Single(old.Entries, e => e.RelativePath == LargeName);
                     Assert.Equal(last, oldEntry.FileScope);
                     peerHandle = await readPeer.OpenVerifiedOwnerPinnedFileAsync(peerSession, last!, oldEntry.VerifiedMetadata!, key, peerLifetime.Token, ct);
+                    // Separately authenticate and prepare a different G2 operation against the exact same G1.
+                    var peerSigner = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, peerSession.Pin);
+                    try
+                    {
+                        peerDraft = await readPeer.PrepareNormalOwnerStreamWithCryptoAsync(peerSession, volume, enrollment.Card,
+                            LargeName, LargeLength, LargeName, last, 0, key, peerSigner, peerLifetime.Token, ct);
+                    }
+                    catch { peerSigner.Dispose(); throw; }
+                    Assert.NotEqual(draft.Operation, peerDraft.Operation);
+                    Assert.Equal(draft.Target, peerDraft.Target);
                 }
+                using var retainedPeerDraft = peerDraft;
                 using var retainedPeerHandle = peerHandle;
                 if (retainedPeerHandle is not null)
                 {
@@ -1441,6 +1454,26 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
                     _replayG2Save = draft.Operation;
                     observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
+                    if (retainedPeerDraft is not null)
+                    {
+                        observed.AfterFirstStage = async () =>
+                        {
+                            // A has actually staged its first ciphertext ordinal while G1 remains current.
+                            // B now attempts a distinct G2 save before A can finalize.
+                            using var competingBody = new PatternSource(LargeLength, 99, 2);
+                            var error = await Record.ExceptionAsync(() => retainedPeerDraft.SaveAsync(competingBody, ct));
+                            Assert.True(error is HttpRequestException or InvalidDataException, "Competing save must be rejected.");
+                            Assert.Equal(0, competingBody.BytesRead);
+                            Assert.Equal(0, peerWire!.Stages);
+                            Assert.False(retainedPeerDraft.CanConfirmFinal);
+                            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                            Guid loser = retainedPeerDraft.Operation;
+                            Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == loser, ct));
+                            Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == loser, ct));
+                            Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == loser, ct));
+                            Console.WriteLine($"V8_RISK_CONCURRENT_SAVE_G2_LOSER_REJECTED HTTP={peerWire.LastBeginStatus} SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT");
+                        };
+                    }
                 }
                 if (InterruptionRiskRequested && generation == 2)
                 {
@@ -1748,7 +1781,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
-        internal int Writes, Stages, UnauthorizedResponses;
+        internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
+        internal Func<Task>? AfterFirstStage;
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private string? replayConnection;
@@ -1801,6 +1835,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     return await ReplayFinalAsync(request, f, ct);
             }
             var response = await base.SendAsync(request, ct);
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal)) LastBeginStatus = (int)response.StatusCode;
             if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) UnauthorizedResponses++;
             return response;
         }
@@ -1841,6 +1876,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                     await AssertGenerationAsync(file, 1, ct);
+                    if (AfterFirstStage is { } concurrent)
+                    {
+                        AfterFirstStage = null;
+                        await concurrent();
+                        await AssertGenerationAsync(file, 1, ct);
+                    }
                     byte[] changed = bytes.ToArray(); changed[changed.Length / 2] ^= 1;
                     try
                     {

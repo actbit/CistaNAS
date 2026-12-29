@@ -339,6 +339,7 @@ jobs:
           fi
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read ]]; then
             grep -F 'V8_RISK_CONCURRENT_READ_G1_BEFORE_G2_COMMIT' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_CONCURRENT_SAVE_G2_LOSER_REJECTED HTTP=(0|404|409) SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_CONCURRENT_READ_G1_(PINNED_FULL_SHA=[0-9A-F]{64}|INVALIDATED HTTP=(404|409) DESTINATION_UNCHANGED)' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_CONCURRENT_READ_G2_REOPEN_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
           fi
