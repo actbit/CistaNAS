@@ -1856,6 +1856,69 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             file.Dispose();
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(1);
+                                            if (Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_RECIPIENT_TWO_SESSIONS") == "1")
+                                            {
+                                                Assert.True(native && normalResolvedWire && sqliteReplayRisk);
+                                                // Two actual authenticated clients, independent receiver key
+                                                // unlock, HTTP transport, reader/cache and login lifetime.
+                                                using var deviceALife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                                using var deviceBLife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                                using var deviceA = new CistaNasV8SigningIdentityClient(clientOrigin,
+                                                    await LoginClientOriginAsync(receiver), TrustLoopback());
+                                                using var deviceB = new CistaNasV8SigningIdentityClient(clientOrigin,
+                                                    await LoginClientOriginAsync(receiver), TrustLoopback());
+                                                async Task<V8PinnedFileReader> OpenDevice(CistaNasV8SigningIdentityClient device, CancellationToken life)
+                                                {
+                                                    var receiverSession = device.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(
+                                                        await device.GetOwnAsync(life)), deployment, recipientPin);
+                                                    var receiverSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                                                        await device.ReadReceiverSlotAsync(receiverSession, slot, life));
+                                                    var deviceKey = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                                                        await device.ReadReceivedKeyAsync(receiverSession, expectedKey, receiverSlot, ownerPin));
+                                                    var deviceCatalog = Assert.IsType<V8VerifiedNamespace>(await device.ListVerifiedReceiverNamespaceAsync(
+                                                        receiverSession, deviceKey, slotPass, life));
+                                                    var deviceEntry = Assert.Single(deviceCatalog.Entries, e => e.RelativePath == streamPath);
+                                                    Assert.Equal(new V8PinnedReadScope(target.File, 1), deviceEntry.FileScope);
+                                                    return await device.OpenRecipientPinnedFileAsync(receiverSession, deviceKey, deviceEntry.FileScope!,
+                                                        deviceEntry.VerifiedMetadata!, slotPass, life, allowAuthenticatedRamCache: true);
+                                                }
+                                                async Task<string> DeviceSha(V8PinnedFileReader deviceReader, CancellationToken life)
+                                                {
+                                                    using var deviceHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                                    byte[] deviceBuffer = new byte[V8PinnedFileReader.MaxReadBytes];
+                                                    try
+                                                    {
+                                                        Assert.Equal(streamLength, deviceReader.Length);
+                                                        for (long at = 0; at < deviceReader.Length;)
+                                                        {
+                                                            int count = await deviceReader.ReadAsync(at, deviceBuffer, life);
+                                                            Assert.Equal((int)Math.Min(deviceBuffer.Length, deviceReader.Length - at), count);
+                                                            deviceHash.AppendData(deviceBuffer.AsSpan(0, count)); at += count;
+                                                        }
+                                                        return Convert.ToHexString(deviceHash.GetHashAndReset());
+                                                    }
+                                                    finally { CryptographicOperations.ZeroMemory(deviceBuffer); }
+                                                }
+                                                using var deviceAReader = await OpenDevice(deviceA, deviceALife.Token);
+                                                using var deviceBReader = await OpenDevice(deviceB, deviceBLife.Token);
+                                                string expectedDeviceSha = Convert.ToHexString(SHA256.HashData(overlayOracle!));
+                                                var simultaneous = await Task.WhenAll(DeviceSha(deviceAReader, deviceALife.Token),
+                                                    DeviceSha(deviceBReader, deviceBLife.Token));
+                                                Assert.All(simultaneous, actual => Assert.Equal(expectedDeviceSha, actual));
+                                                // Same cancellation and client disposal contract as logout.
+                                                // It invalidates only this login and its authenticated RAM.
+                                                deviceALife.Cancel();
+                                                Assert.True(deviceAReader.Cancellation.IsCancellationRequested);
+                                                byte[] untouched = Enumerable.Repeat((byte)0xA6, 64).ToArray(), attempt = untouched.ToArray();
+                                                Exception? stopped = await Record.ExceptionAsync(async () =>
+                                                    { _ = await deviceAReader.ReadAsync(0, attempt, login.Token); });
+                                                Assert.True(stopped is OperationCanceledException or ObjectDisposedException, stopped?.ToString());
+                                                Assert.Equal(untouched, attempt);
+                                                deviceA.Dispose();
+                                                Assert.False(deviceBReader.Cancellation.IsCancellationRequested);
+                                                Assert.Equal(expectedDeviceSha, await DeviceSha(deviceBReader, deviceBLife.Token));
+                                                Console.WriteLine($"V8_RISK_RECIPIENT_TWO_SESSIONS ID=R-079 PARALLEL_AUTHENTICATED_G1 SHA={expectedDeviceSha} FIRST_LOGOUT_READER_DENIED_BUFFER_UNCHANGED SECOND_FULL_REREAD");
+                                            }
                                             bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
                                             Assert.False(pinnedRisk && !normalResolvedWire);
                                             // Separate authenticated sessions, with the ordinary bounded
