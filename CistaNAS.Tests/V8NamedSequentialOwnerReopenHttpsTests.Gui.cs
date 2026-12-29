@@ -137,6 +137,37 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    // Profile real mounted sequential reads without skipping any bytes or
+    // changing the authenticated product transport. Keep the original SHA oracle.
+    private static async Task<byte[]> ProfileDenseReadAsync(FileStream file, int generation, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0, next = 16L * 1024 * 1024, previousBytes = 0;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        long previousMs = 0;
+        try
+        {
+            while (true)
+            {
+                int n = await file.ReadAsync(buffer, ct);
+                if (n == 0) break;
+                hash.AppendData(buffer, 0, n);
+                total += n;
+                if (total >= next || total == file.Length)
+                {
+                    long elapsed = watch.ElapsedMilliseconds;
+                    Console.WriteLine($"V8_RISK_DENSE_READ_PROFILE G={generation} BYTES={total} TOTAL_MS={elapsed} DELTA_BYTES={total - previousBytes} DELTA_MS={elapsed - previousMs}");
+                    previousMs = elapsed; previousBytes = total;
+                    next = total + 16L * 1024 * 1024;
+                }
+            }
+            Assert.Equal(file.Length, total);
+            return hash.GetHashAndReset();
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
+    }
+
     private static byte[] DenseGuiSha(long size, int generation)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -157,6 +188,57 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Guid DeploymentId, Guid VolumeId, V8SlotSignerPin Pin, string RelativePath,
         byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, long Offset,
         byte[] ExpectedSha, long Size, CancellationToken Stop);
+
+    private static async Task ExerciseNativePinnedReadAsync(GuiMountFixture fixture, string local,
+        Func<HttpMessageHandler> createHandler)
+    {
+        // Real native read handle A on the mounted volume; client B
+        // uses a separate ordinary login and commits through HTTPS.
+        // Prime only part of the old file, never a full RAM copy.
+        await using var held = new FileStream(local, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+        byte[] first = new byte[65536];
+        await held.ReadExactlyAsync(first, fixture.Stop);
+        byte[] expectedG1 = new byte[checked((int)fixture.Size)];
+        fixture.Patch.CopyTo(expectedG1, 0);
+        fixture.Patch.CopyTo(expectedG1, checked((int)fixture.Offset));
+        Assert.Equal(expectedG1.AsSpan(0, first.Length).ToArray(), first);
+        using var peerHttp = new HttpClient(createHandler()) { BaseAddress = fixture.Origin };
+        string token = await new CistaNasApiClient(peerHttp).LoginAsync(fixture.UserName, fixture.LoginPassword, fixture.Stop);
+        using var peer = new CistaNasV8SigningIdentityClient(fixture.Origin, token, createHandler());
+        var identity = Assert.IsType<V8OwnSigningIdentity>(await peer.GetOwnAsync(fixture.Stop));
+        var card = Assert.IsType<V8IdentityEnrollment>(identity.Enrollment).Card;
+        var session = peer.BindOwnerVolumes(identity, fixture.DeploymentId, fixture.Pin);
+        var volume = Assert.IsType<V8OwnOwnerVolume>(await peer.ReadOwnOwnerVolumeAsync(session, fixture.VolumeId, fixture.Stop));
+        using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, fixture.VolumePassword);
+        byte[] group = unlock.Borrow().ToArray();
+        try
+        {
+            var names = Assert.IsType<V8VerifiedNamespace>(await peer.ListVerifiedOwnerNamespaceAsync(
+                session, card, fixture.VolumeId, 1, group, fixture.Stop, 0, fixture.Stop));
+            var entry = Assert.Single(names.Entries, e => e.RelativePath == fixture.RelativePath);
+            var old = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+            Assert.Equal(1, old.ContentGeneration);
+            byte[] expectedG2 = expectedG1.ToArray();
+            expectedG2[12345] = 0x55;
+            using var draft = await peer.PrepareNormalOwnerStreamAsync(session, volume, card, fixture.RelativePath,
+                fixture.Size, fixture.RelativePath, old, names.CatalogRevision,
+                fixture.VolumePassword, fixture.CommunicationPassword, fixture.Stop, fixture.Stop);
+            using var input = new MemoryStream(expectedG2, writable: false);
+            var current = await draft.SaveAsync(input, fixture.Stop);
+            Assert.Equal(2, current.ContentGeneration);
+            Assert.Equal(old.File, current.File);
+            Console.WriteLine($"V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE={draft.Operation:N} G2");
+            held.Position = 0;
+            string oldSha = Convert.ToHexString(await SHA256.HashDataAsync(held, fixture.Stop));
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(expectedG1)), oldSha);
+            await using var reopened = File.OpenRead(local);
+            string latestSha = Convert.ToHexString(await SHA256.HashDataAsync(reopened, fixture.Stop));
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(expectedG2)), latestSha);
+            Console.WriteLine($"V8_RISK_NATIVE_PINNED_READ G1={oldSha} NEW_G2={latestSha} BYTES={fixture.Size}");
+        }
+        finally { CryptographicOperations.ZeroMemory(group); }
+    }
 
     private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
         => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
@@ -249,6 +331,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     RandomAccess.FlushToDisk(file);
                 }
+                else if (mixed && !dense && iteration == 1
+                    && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") == "1")
+                {
+                    await ExerciseNativePinnedReadAsync(fixture, local,
+                        () => new HttpClientHandler { AllowAutoRedirect = false });
+                }
                 else if (mixed)
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -259,7 +347,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await using (var file = File.OpenRead(local))
                 {
                     Assert.Equal(fixture.Size, file.Length);
-                    byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
+                    byte[] sha = dense ? await ProfileDenseReadAsync(file, iteration + 1, fixture.Stop)
+                        : await SHA256.HashDataAsync(file, fixture.Stop);
                     byte[] expected = fixture.ExpectedSha;
                     if (dense) expected = DenseGuiSha(fixture.Size, iteration + 1);
                     else if (mixed)

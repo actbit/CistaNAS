@@ -3615,6 +3615,88 @@ public sealed class V8SequentialCommittedStoreTests
         {
             await using var independent = open(false);
             await AssertPriorAsync(independent, request, ct);
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_S3_ERRORS") == "1"
+                && objects is S3StorageProvider && named && request.PreviousGeneration == 1 && item.Ordinal == 1 && RetryCount == 0)
+            {
+                Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                    && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                string key = V8SequentialStagingService.ObjectKey(request, item.Ordinal);
+                Assert.False(await objects.ExistsAsync(key, ct));
+                foreach (var (status, code, risk) in new[]
+                {
+                    (System.Net.HttpStatusCode.Forbidden, "AccessDenied", "R-104"),
+                    (System.Net.HttpStatusCode.ServiceUnavailable, "ServiceUnavailable", "R-105"),
+                })
+                {
+                    // Actual SDK HTTP response, not a thrown fake exception. The
+                    // isolated error endpoint has no upstream and never writes.
+                    // Existing real SeaweedFS objects remain on the original provider.
+                    await using var failedContext = open(false);
+                    var tcp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                    tcp.Start();
+                    int port = ((System.Net.IPEndPoint)tcp.LocalEndpoint).Port;
+                    tcp.Stop();
+                    string endpoint = $"http://127.0.0.1:{port}/";
+                    using var listener = new System.Net.HttpListener();
+                    listener.Prefixes.Add(endpoint);
+                    listener.Start();
+                    using var expires = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    expires.CancelAfter(TimeSpan.FromSeconds(45));
+                    async Task RejectPutAsync()
+                    {
+                        var incoming = await listener.GetContextAsync().WaitAsync(expires.Token);
+                        try
+                        {
+                            Assert.Equal("PUT", incoming.Request.HttpMethod);
+                            Assert.Equal("*", incoming.Request.Headers["If-None-Match"]);
+                            Assert.EndsWith("/" + key, incoming.Request.Url!.AbsolutePath, StringComparison.Ordinal);
+                            // Drain only the encrypted request; never publish it.
+                            await incoming.Request.InputStream.CopyToAsync(Stream.Null, expires.Token);
+                            byte[] xml = System.Text.Encoding.UTF8.GetBytes($"<Error><Code>{code}</Code><Message>isolated qualification</Message></Error>");
+                            incoming.Response.StatusCode = (int)status;
+                            incoming.Response.ContentType = "application/xml";
+                            incoming.Response.ContentLength64 = xml.Length;
+                            await incoming.Response.OutputStream.WriteAsync(xml, expires.Token);
+                        }
+                        finally { incoming.Response.Close(); }
+                    }
+                    Task reject = RejectPutAsync();
+                    var sdk = new AmazonS3Client("synthetic-fault-access", "synthetic-fault-secret", new AmazonS3Config
+                    {
+                        RegionEndpoint = Amazon.RegionEndpoint.USEast1,
+                        ServiceURL = endpoint, ForcePathStyle = true, MaxErrorRetry = 0,
+                    });
+                    await using var deniedProvider = new S3StorageProvider("sequential-fixture", "us-east-1",
+                        endpoint, "isolated-http-fault", sdk, new S3ConditionalRequestOptions(),
+                        enableImmutableCreate: true, isolatedImmutableFixture: true);
+                    try
+                    {
+                        var denied = await Assert.ThrowsAsync<AmazonS3Exception>(() => new V8SequentialStagingService(
+                            failedContext, deniedProvider, owner, enableSecondNamedReplacement, enableBoundedNamedHistory,
+                            limits, enableNamedInitial, enableInitialContinuation).StageAsync(request, item, payload, expires.Token));
+                        Assert.Equal(status, denied.StatusCode);
+                        await reject;
+                    }
+                    finally
+                    {
+                        listener.Stop();
+                        if (!reject.IsCompleted) await reject.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    await using var afterFault = open(false);
+                    await AssertPriorAsync(afterFault, request, ct);
+                    var row = Assert.Single(await afterFault.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                        .Where(r => r.SaveId == request.SaveId && r.Ordinal == item.Ordinal).ToArrayAsync(ct));
+                    Assert.Equal(Convert.FromHexString(item.CiphertextSha256), row.CiphertextSha256);
+                    Assert.Equal(item.CiphertextLength, row.CiphertextLength);
+                    var admission = Assert.Single(await afterFault.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                        .Where(r => r.SaveId == request.SaveId).ToArrayAsync(ct));
+                    Assert.Null(admission.ReadyCommitSha256);
+                    Assert.False(await afterFault.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == request.SaveId, ct));
+                    Assert.False(await objects.ExistsAsync(key, ct));
+                    Console.WriteLine($"V8_RISK_S3_HTTP ID={risk} HTTP={(int)status} EXACT_ORDINAL_BOUND OLD_G1 NO_READY_NO_RECEIPT NO_OBJECT");
+                }
+                Console.WriteLine("V8_RISK_S3_HTTP EXACT_RETRY_REAL_SEAWEEDFS");
+            }
             var result = await new V8SequentialStagingService(independent, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory,
                 retryWithDefaultPolicy ? null : limits, enableNamedInitial, enableInitialContinuation).StageAsync(request, item, payload, ct);
             if (item.Ordinal == 1 && RetryCount == 0)

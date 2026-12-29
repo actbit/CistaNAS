@@ -81,6 +81,10 @@ else
             }
         }
         catch (OperationCanceledException) { }
+        catch (CistaNAS.Shared.LoginRateLimitException ex)
+        {
+            if (!_lifetime.IsCancellationRequested) _error = ex.Message;
+        }
         catch
         {
             _error = "ログイン中にエラーが発生しました。";

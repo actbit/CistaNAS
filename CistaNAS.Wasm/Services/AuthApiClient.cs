@@ -22,6 +22,7 @@ public sealed class AuthApiClient
     {
         using var response = await _http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(username, password), ct);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) return null;
+        LoginRateLimitException.ThrowIfRateLimited(response);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<LoginResponse>(ct);
     }
