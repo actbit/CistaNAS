@@ -5386,7 +5386,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 if (sqliteCommitDisconnect is not null && restoredDatabase is null)
                     o.AddInterceptors(sqliteCommitDisconnect);
                 if (dbFullFault is not null && restoredDatabase is null)
-                    o.AddInterceptors(dbFullFault);
+                    o.AddInterceptors(dbFullFault, dbFullFault.TransactionObserver);
             });
             builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
@@ -5534,7 +5534,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite(sqliteConnection.ToString(), sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             // Normal resolved writer endpoints use this explicit database factory, not DI.
             if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
-            if (dbFullFault is not null) options.AddInterceptors(dbFullFault);
+            if (dbFullFault is not null) options.AddInterceptors(dbFullFault, dbFullFault.TransactionObserver);
             return new AppDbContext(options.Options);
         }
 
@@ -5831,9 +5831,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         private int active, errors;
         internal string DatabasePath => Path.Combine(root, "src.sqlite");
         internal int Errors => Volatile.Read(ref errors);
+        internal DbTransactionInterceptor TransactionObserver { get; }
 
         internal SqliteDbFullFault(string directory)
         {
+            TransactionObserver = new ObserveTransactionFailure(this);
             Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
             string temp = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!);
@@ -5881,6 +5883,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         public override void CommandFailed(DbCommand command, CommandErrorEventData eventData) => Observe(eventData.Exception);
         public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData, CancellationToken cancellationToken = default)
         { Observe(eventData.Exception); return Task.CompletedTask; }
+
+        // SQLite's actual SQLITE_FULL was raised by provider CommitAsync in
+        // the readiness transaction, not by an EF SQL command. Observe both
+        // paths without altering the failing operation or its result.
+        private sealed class ObserveTransactionFailure(SqliteDbFullFault owner) : DbTransactionInterceptor
+        {
+            public override void TransactionFailed(DbTransaction transaction, TransactionErrorEventData eventData)
+                => owner.Observe(eventData.Exception);
+            public override Task TransactionFailedAsync(DbTransaction transaction, TransactionErrorEventData eventData,
+                CancellationToken cancellationToken = default)
+            { owner.Observe(eventData.Exception); return Task.CompletedTask; }
+        }
     }
 
     private sealed class SqliteReadOnlyFixture
