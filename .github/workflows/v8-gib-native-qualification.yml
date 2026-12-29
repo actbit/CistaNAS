@@ -354,6 +354,8 @@ jobs:
             if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-owner-read-lease ]]; then
               grep -E 'V8_RISK_CONCURRENT_READ_G1_PINNED_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
               grep -F 'V8_RISK_CONCURRENT_READ_LEASE_NO_REOPEN_NO_TOKEN_OTHER_LOGIN_DENIED' artifacts/test-results/pg-stock-gib-native.trx
+              grep -F 'V8_RISK_CONCURRENT_READ_LEASE_WRONG_ACCOUNT_TOKEN_EPOCH_FILE_GENERATION_DENIED' artifacts/test-results/pg-stock-gib-native.trx
+              grep -E 'V8_RISK_CONCURRENT_READ_AFTER_G3 G1=[0-9A-F]{64} G2=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             fi
           fi
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
