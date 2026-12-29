@@ -293,10 +293,42 @@ jobs:
             while IFS= read -r target; do
               if [[ "$target" == "$fixture/"* ]]; then timeout 10s fusermount3 -uz "$target" || true; fi
             done < <(findmnt -rn -o TARGET)
+            # Diagnostic only: identify kernel locks on these exact disposable
+            # DB/WAL/SHM inodes; never terminate an unverified process.
+            inspect_locks() {
+              python3 - "$fixture" <<'PYLOCK'
+          import os, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          ids=set()
+          for suffix in ("src.sqlite", "src.sqlite-wal", "src.sqlite-shm"):
+              try:
+                  st=(root/suffix).stat()
+                  ids.add((os.major(st.st_dev),os.minor(st.st_dev),st.st_ino))
+              except FileNotFoundError:
+                  pass
+          for line in pathlib.Path("/proc/locks").read_text().splitlines():
+              fields=line.split()
+              try:
+                  pos=next(i for i,x in enumerate(fields) if x.count(":")==2)
+                  major,minor,inode=fields[pos].split(":")
+                  if (int(major,16),int(minor,16),int(inode)) in ids:
+                      print("V8_RISK_SQLITE_WAL KERNEL_LOCK", fields[pos-4:pos])
+              except (ValueError,StopIteration):
+                  pass
+          PYLOCK
+              if command -v fuser >/dev/null 2>&1; then
+                fuser "$fixture/src.sqlite" "$fixture/src.sqlite-wal" "$fixture/src.sqlite-shm" 2>/dev/null || true
+              fi
+            }
+            inspect_locks
+            set +e
             CISTANAS_QA_SQLITE_WAL_RECOVER=1 CISTANAS_QA_SQLITE_WAL_PHASE="$phase" CISTANAS_QA_SQLITE_WAL_ROOT="$fixture" \
               timeout --signal=TERM --kill-after=20s 5m dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
               --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.RecoverSqliteWalAfterActualTesthostKill" \
               --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-wal-${phase}.trx" --results-directory artifacts/test-results
+            recovery_status=$?
+            set -e
+            if [[ "$recovery_status" -ne 0 ]]; then inspect_locks; exit "$recovery_status"; fi
             report="artifacts/test-results/sqlite-wal-${phase}.trx"
             if [[ "$phase" == before ]]; then g=1; else g=2; fi
             grep -E "V8_RISK_SQLITE_WAL ID=R-117 PHASE=${phase} REAL_KILLED_TESTHOST WAL_BYTES=[0-9]+ SYNCHRONOUS=[12] INTEGRITY_OK G${g}_CURRENT RECEIPTS=${g}" "$report"

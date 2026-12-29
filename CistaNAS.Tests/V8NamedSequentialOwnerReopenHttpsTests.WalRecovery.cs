@@ -98,6 +98,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             try
             {
                 Assert.Equal(visible + 2, revision);
+                // Complete the crash-recovery read phase on a fresh
+                // connection before the normal authority-fenced descriptor
+                // transaction; do not let a read cursor/connection from the
+                // diagnostic checks keep any WAL locks alive.
+                await recovered.Database.CloseConnectionAsync();
+                Console.WriteLine($"V8_RISK_SQLITE_WAL ID=R-117 PHASE={phase} INTEGRITY_AND_GENERATION_OK READ_CONNECTION_CLOSED G{visible}");
                 var current = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(recovered)
                     .DescribeNamedOwnAsync(new(expected.File, visible), pin, ct));
                 await VerifyBytes(current, storage, group, visible, visible == 1 ? expected.G1Sha : expected.G2Sha, "RECOVERED");
