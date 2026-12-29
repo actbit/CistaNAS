@@ -1848,8 +1848,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             await VerifySameMountGeneration(1);
                                             bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
                                             Assert.False(pinnedRisk && !normalResolvedWire);
-                                            // Separate authenticated sessions and no plaintext cache:
-                                            // every full SHA below reads actual encrypted bodies.
+                                            // Separate authenticated sessions, with the ordinary bounded
+                                            // one-chunk RAM cache. Each full pass starts at zero
+                                            // after the preceding pass ended on the last ordinal.
+                                            // Every ordinal therefore requires a fresh server fetch.
                                             using var peerLife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
                                             using var peerOwner = pinnedRisk ? new CistaNasV8SigningIdentityClient(
                                                 clientOrigin, await LoginClientOriginAsync(owner), TrustLoopback()) : null;
@@ -1875,7 +1877,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                                 var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
                                                 Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
                                                 return await peerOwner.OpenVerifiedOwnerPinnedFileAsync(peerSession!, entry.FileScope!,
-                                                    entry.VerifiedMetadata!, group, peerLife.Token, allowAuthenticatedRamCache: false);
+                                                    entry.VerifiedMetadata!, group, peerLife.Token, allowAuthenticatedRamCache: true);
                                             }
                                             async Task<V8PinnedFileReader> OpenPeerReceiver(long generation)
                                             {
@@ -1884,12 +1886,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                                 var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
                                                 Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
                                                 return await peerReceiver.OpenRecipientPinnedFileAsync(peerReceiverSession!, peerKey!, entry.FileScope!,
-                                                    entry.VerifiedMetadata!, slotPass, peerLife.Token, allowAuthenticatedRamCache: false);
+                                                    entry.VerifiedMetadata!, slotPass, peerLife.Token, allowAuthenticatedRamCache: true);
                                             }
                                             async Task<string> FullPeerSha(V8PinnedFileReader reader)
                                             {
                                                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                                                byte[] buffer = new byte[1024 * 1024];
+                                                byte[] buffer = new byte[V8PinnedFileReader.MaxReadBytes];
                                                 try
                                                 {
                                                     Assert.Equal(streamLength, reader.Length);
