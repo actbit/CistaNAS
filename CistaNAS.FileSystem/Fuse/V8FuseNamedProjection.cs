@@ -802,7 +802,15 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     if (directory || !replace || _replaceFile is null || !_files.TryGetValue(dest, out replacement))
                         throw new E2eeFileExistsException();
                 }
-                if (!directory && HasConflictingFileMoveHandle(source, dest, replacement is not null))
+                // libfuse emulates unlink-on-open by renaming to a private
+                // .fuse_hidden temporary name. This must not become a signed
+                // user-visible namespace mutation through the open-move lane
+                // while our unlink-on-open lifecycle is deliberately fenced.
+                bool fuseHidden = Options.Platform == E2eeFusePlatform.LinuxFuse3
+                    && destLeaf.StartsWith(".fuse_hidden", StringComparison.Ordinal);
+                if (!directory && (fuseHidden
+                    ? HasConflictingNamespaceHandle(source, dest)
+                    : HasConflictingFileMoveHandle(source, dest, replacement is not null)))
                     throw new E2eeConflictException("Close the conflicting file handle before renaming.");
             }
             if (directory)

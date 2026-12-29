@@ -277,9 +277,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     // rather than permitting a stale handle to resurrect a path.
                     Assert.ThrowsAny<IOException>(() => File.Delete(path));
                     Assert.True(File.Exists(path));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount, ".fuse_hidden*"));
                     RandomAccess.FlushToDisk(writer);
                     Assert.Equal(expected.LongLength, RandomAccess.GetLength(writer));
-                    Console.WriteLine("V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED");
+                    Console.WriteLine("V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED NO_HIDDEN_NAME");
                 }
             }
             VerifyHandleRisk(path, id, iteration, expected);
