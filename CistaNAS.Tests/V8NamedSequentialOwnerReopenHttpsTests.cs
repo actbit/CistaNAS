@@ -5633,6 +5633,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        private byte[]? heldOrdinalBytes;
+        private HttpRequestMessage? heldOrdinal;
+        private V8SequentialObject? heldObject;
+        private bool sawOutOfOrder, rejectedMissing;
+        private static bool OrdinalRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_ORDINALS") == "1";
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                heldOrdinal?.Dispose();
+                if (heldOrdinalBytes is not null) CryptographicOperations.ZeroMemory(heldOrdinalBytes);
+            }
+            base.Dispose(disposing);
+        }
         private int stageAttempts, finalAttempts, beginAttempts, lastStageAttempts;
         private static bool Interrupt => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_INTERRUPTION") == "1";
         private const int LastOrdinal = 9; // 9 MiB + 37 bytes at 1 MiB per ordinal.
@@ -5645,6 +5659,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             Assert.Equal(2, stageAttempts); Assert.Equal(2, finalAttempts);
             Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
+            if (OrdinalRisk)
+            {
+                Assert.True(sawOutOfOrder && rejectedMissing);
+                Assert.Null(heldOrdinal);
+                Assert.Null(heldOrdinalBytes);
+            }
             if (Interrupt) { Assert.Equal(2, beginAttempts); Assert.Equal(2, lastStageAttempts); }
             replayFile = null;
             Console.WriteLine("V8_RISK_SQLITE_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
@@ -5664,6 +5684,35 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.ExpectedGeneration == 1, ct));
                     Console.WriteLine("V8_RISK_SQLITE_INTERRUPTION ID=R-085 BEGIN_NOT_SENT NO_ADMISSION G1_CURRENT");
                     throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before begin");
+                }
+                if (OrdinalRisk && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/1", StringComparison.Ordinal))
+                {
+                    // Fault harness only: the genuine server has not seen
+                    // ordinal 1. Hold its encrypted bytes, acknowledge locally
+                    // so the stock writer produces the real exact signed final.
+                    Assert.Null(heldOrdinal);
+                    heldOrdinalBytes = await request.Content!.ReadAsByteArrayAsync(ct);
+                    string sha = Convert.ToHexString(SHA256.HashData(heldOrdinalBytes));
+                    Assert.Equal(sha, request.Headers.GetValues("X-Sequential-Cipher-Sha256").Single());
+                    heldObject = new(1, heldOrdinalBytes.Length, sha);
+                    heldOrdinal = Copy(request, heldOrdinalBytes);
+                    await AssertGenerationAsync(f, 1, ct);
+                    await AssertStagedCountAsync(f, 1, ct);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = System.Net.Http.Json.JsonContent.Create(new V8SequentialStageReceipt(replaySave, heldObject)),
+                    };
+                }
+                if (OrdinalRisk && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/2", StringComparison.Ordinal))
+                {
+                    Assert.NotNull(heldOrdinal);
+                    var accepted = await base.SendAsync(request, ct);
+                    Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+                    await AssertExactOrdinalsAsync(f, new[] { 0, 2 }, ct);
+                    await AssertGenerationAsync(f, 1, ct);
+                    sawOutOfOrder = true;
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-095 REAL_STAGE_0_2 ACCEPTED MISSING_1 G1_CURRENT");
+                    return accepted;
                 }
                 if (Interrupt && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/{LastOrdinal}", StringComparison.Ordinal) && ++lastStageAttempts == 1)
                 {
@@ -5780,6 +5829,36 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_RISK_SQLITE_INTERRUPTION ID=R-089 LAST_STAGE_ACKNOWLEDGED FINAL_NOT_SENT G1_CURRENT");
                     throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before final");
                 }
+                if (OrdinalRisk)
+                {
+                    Assert.True(sawOutOfOrder);
+                    var missing = Enumerable.Range(0, LastOrdinal + 1).Where(i => i != 1).ToArray();
+                    await AssertExactOrdinalsAsync(file, missing, ct);
+                    using (var incomplete = Copy(request, bytes))
+                    using (var denied = await base.SendAsync(incomplete, ct))
+                        Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+                    // AssertGenerationAsync also proves no G2 receipt.
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertExactOrdinalsAsync(file, missing, ct);
+                    await using (var db = open())
+                    {
+                        var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                        Assert.Null(admission.ReadyCommitSha256);
+                    }
+                    rejectedMissing = true;
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-311 GENUINE_FINAL_HTTP409 MISSING_1 G1_CURRENT NO_READY_NO_RECEIPT");
+                    using (var released = await base.SendAsync(heldOrdinal!, ct))
+                    {
+                        Assert.Equal(HttpStatusCode.OK, released.StatusCode);
+                        var receipt = JsonSerializer.Deserialize<V8SequentialStageReceipt>(await released.Content.ReadAsByteArrayAsync(ct), options);
+                        Assert.Equal(new V8SequentialStageReceipt(replaySave, heldObject!), receipt);
+                    }
+                    heldOrdinal!.Dispose(); heldOrdinal = null;
+                    CryptographicOperations.ZeroMemory(heldOrdinalBytes!); heldOrdinalBytes = null;
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    await AssertGenerationAsync(file, 1, ct);
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-095 EXACT_MISSING_1_LATE_ACK ALL_ORDINALS G1_CURRENT");
+                }
                 using (var mismatch = Copy(request, bad))
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
@@ -5862,13 +5941,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 throw new IOException("Synthetic interruption halfway through encrypted request.");
             }
         }
-        private async Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+        private Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+            => AssertExactOrdinalsAsync(f, Enumerable.Range(0, count).ToArray(), ct);
+        private async Task AssertExactOrdinalsAsync(V8FileDekContext f, int[] expected, CancellationToken ct)
         {
             await using var db = open();
             var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
                 r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave)
                 .OrderBy(r => r.Ordinal).Select(r => r.Ordinal).ToArrayAsync(ct);
-            Assert.Equal(Enumerable.Range(0, count).ToArray(), rows);
+            Assert.Equal(expected, rows);
         }
         private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
         {
