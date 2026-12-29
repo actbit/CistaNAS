@@ -1620,8 +1620,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             var priorKeys = (await liveV8.ListAsync(null, liveRead.Token)).ToHashSet(StringComparer.Ordinal);
                             var priorDb = await V8PostgreSqlLogicalCut.ComputeAsync(independent);
                             var crash = await protocol.VerifyCommitCrashAsync(actualCuts, pin, enrollment.Card, stockVolumePassword, phrase);
-                            var after = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
-                            Assert.NotNull(after.State.WriterId); // never silently clear an abruptly killed writer
+                            var crashWriter = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.NotNull(crashWriter.State.WriterId); // never silently clear an abruptly killed writer
                             var afterKeys = (await liveV8.ListAsync(null, liveRead.Token)).ToHashSet(StringComparer.Ordinal);
                             Assert.Subset(afterKeys, priorKeys);
                             // Dump the stopped candidate even when its admission
