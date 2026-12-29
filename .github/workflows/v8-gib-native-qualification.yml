@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-pinned-sqlite]
   workflow_dispatch:
 permissions:
   contents: read
@@ -90,6 +90,24 @@ jobs:
           done
           grep -F 'V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3' artifacts/test-results/sqlite-replay-native.trx
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-replay-native.trx
+      - name: Verify real SQLite FUSE and separate owner/recipient pinned readers
+        if: github.ref == 'refs/heads/test/v8-risk-pinned-sqlite'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/test-results
+          CISTANAS_QA_SQLITE_REPLAY=1 CISTANAS_QA_SQLITE_PINNED_READ=1 CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_V8_FUSE_DIAGNOSTICS=1 \
+            dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-pinned-native.trx" --results-directory artifacts/test-results
+          grep -E 'V8_RISK_SQLITE_PINNED_BEFORE_G2 OWNER_RECIPIENT_G1=[0-9A-F]{64}' artifacts/test-results/sqlite-pinned-native.trx
+          grep -E 'V8_RISK_SQLITE_PINNED_AFTER_G2 HELD_OWNER_G1=[0-9A-F]{64} NEW_OWNER_RECEIVER_G2=[0-9A-F]{64} OLD_RECEIVER_HTTP404_UNCHANGED' artifacts/test-results/sqlite-pinned-native.trx
+          grep -E 'V8_RISK_SQLITE_PINNED_AFTER_G3 HELD_OWNER_G1=[0-9A-F]{64} HELD_OWNER_G2=[0-9A-F]{64} NEW_OWNER_RECEIVER_G3=[0-9A-F]{64} OLD_RECEIVER_HTTP404_UNCHANGED' artifacts/test-results/sqlite-pinned-native.trx
+          grep -E 'V8_RISK_SQLITE_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2' artifacts/test-results/sqlite-pinned-native.trx
+          for g in 1 2; do
+            grep -E "V8_RISK_SQLITE_REPLAY_RESTORED_G${g} BYTES=9437221 SHA=[0-9A-F]{64}" artifacts/test-results/sqlite-pinned-native.trx
+          done
+          grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-pinned-native.trx
       - name: Verify real SQLite FUSE HTTPS interrupted transfer and retained independent generations
         if: github.ref == 'refs/heads/test/v8-risk-replay-sqlite' || github.ref == 'refs/heads/test/v8-risk-communication-combined'
         shell: bash
@@ -114,7 +132,7 @@ jobs:
           grep -F 'V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3' artifacts/test-results/sqlite-interruption-native.trx
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-interruption-native.trx
       - name: Verify Chromium signed create and offline share against stock PostgreSQL and SeaweedFS
-        if: github.ref != 'refs/heads/test/v8-risk-replay-sqlite'
+        if: github.ref != 'refs/heads/test/v8-risk-replay-sqlite' && github.ref != 'refs/heads/test/v8-risk-pinned-sqlite'
         shell: bash
         run: |
           set -euo pipefail

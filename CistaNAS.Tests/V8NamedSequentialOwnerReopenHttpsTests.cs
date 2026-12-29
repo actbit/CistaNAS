@@ -1846,15 +1846,121 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             file.Dispose();
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(1);
+                                            bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
+                                            Assert.False(pinnedRisk && !normalResolvedWire);
+                                            // Separate authenticated sessions and no plaintext cache:
+                                            // every full SHA below reads actual encrypted bodies.
+                                            using var peerLife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                            using var peerOwner = pinnedRisk ? new CistaNasV8SigningIdentityClient(
+                                                clientOrigin, await LoginClientOriginAsync(owner), TrustLoopback()) : null;
+                                            using var peerReceiver = pinnedRisk ? new CistaNasV8SigningIdentityClient(
+                                                clientOrigin, await LoginClientOriginAsync(receiver), TrustLoopback()) : null;
+                                            V8OwnerVolumesSession? peerSession = null;
+                                            V8ReceiverSlotsSession? peerReceiverSession = null;
+                                            CistaNasV8SigningIdentityClient.V8ReceivedKey? peerKey = null;
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.True(native && normalResolvedWire && initialSameMount);
+                                                peerSession = peerOwner!.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(
+                                                    await peerOwner.GetOwnAsync()), deployment, ownerPin);
+                                                peerReceiverSession = peerReceiver!.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(
+                                                    await peerReceiver.GetOwnAsync()), deployment, recipientPin);
+                                                var registration = Assert.IsType<V8ReceiverSlotRegistration>(await peerReceiver.ReadReceiverSlotAsync(peerReceiverSession, slot));
+                                                peerKey = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await peerReceiver.ReadReceivedKeyAsync(peerReceiverSession, expectedKey, registration, ownerPin));
+                                            }
+                                            async Task<V8PinnedFileReader> OpenPeerOwner(long generation)
+                                            {
+                                                var catalog = Assert.IsType<V8VerifiedNamespace>(await peerOwner!.ListVerifiedOwnerNamespaceAsync(
+                                                    peerSession!, ownerEnrollment.Card, volume, 1, group, peerLife.Token));
+                                                var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
+                                                Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
+                                                return await peerOwner.OpenVerifiedOwnerPinnedFileAsync(peerSession!, entry.FileScope!,
+                                                    entry.VerifiedMetadata!, group, peerLife.Token, allowAuthenticatedRamCache: false);
+                                            }
+                                            async Task<V8PinnedFileReader> OpenPeerReceiver(long generation)
+                                            {
+                                                var catalog = Assert.IsType<V8VerifiedNamespace>(await peerReceiver!.ListVerifiedReceiverNamespaceAsync(
+                                                    peerReceiverSession!, peerKey!, slotPass, peerLife.Token));
+                                                var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
+                                                Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
+                                                return await peerReceiver.OpenRecipientPinnedFileAsync(peerReceiverSession!, peerKey!, entry.FileScope!,
+                                                    entry.VerifiedMetadata!, slotPass, peerLife.Token, allowAuthenticatedRamCache: false);
+                                            }
+                                            async Task<string> FullPeerSha(V8PinnedFileReader reader)
+                                            {
+                                                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                                byte[] buffer = new byte[1024 * 1024];
+                                                try
+                                                {
+                                                    Assert.Equal(streamLength, reader.Length);
+                                                    for (long offset = 0; offset < reader.Length;)
+                                                    {
+                                                        int read = await reader.ReadAsync(offset, buffer, peerLife.Token);
+                                                        Assert.Equal((int)Math.Min(buffer.Length, reader.Length - offset), read);
+                                                        hash.AppendData(buffer.AsSpan(0, read)); offset += read;
+                                                    }
+                                                    return Convert.ToHexString(hash.GetHashAndReset());
+                                                }
+                                                finally { CryptographicOperations.ZeroMemory(buffer); }
+                                            }
+                                            async Task AssertRecipientOldDenied(V8PinnedFileReader reader)
+                                            {
+                                                byte[] sentinel = Enumerable.Repeat((byte)0xA6, 64).ToArray(), buffer = sentinel.ToArray();
+                                                var denied = await Assert.ThrowsAsync<HttpRequestException>(async () =>
+                                                {
+                                                    _ = await reader.ReadAsync(1024 * 1024, buffer, peerLife.Token);
+                                                });
+                                                Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                                                Assert.Equal(sentinel, buffer);
+                                            }
+                                            using var oldPeerG1 = pinnedRisk ? await OpenPeerOwner(1) : null;
+                                            using var oldReceiverG1 = pinnedRisk ? await OpenPeerReceiver(1) : null;
+                                            string? g1Sha = pinnedRisk ? Convert.ToHexString(SHA256.HashData(overlayOracle!)) : null;
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldReceiverG1!));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_BEFORE_G2 OWNER_RECIPIENT_G1={g1Sha}");
+                                            }
                                             using (var g2 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
                                                 RandomAccess.Write(g2, nextG2, nextOffset);
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(2);
+                                            using var newPeerG2 = pinnedRisk ? await OpenPeerOwner(2) : null;
+                                            using var newReceiverG2 = pinnedRisk ? await OpenPeerReceiver(2) : null;
+                                            string? g2Sha = null;
+                                            if (pinnedRisk)
+                                            {
+                                                byte[] expectedG2 = overlayOracle!.ToArray();
+                                                try
+                                                {
+                                                    nextG2.CopyTo(expectedG2, checked((int)nextOffset));
+                                                    g2Sha = Convert.ToHexString(SHA256.HashData(expectedG2));
+                                                }
+                                                finally { CryptographicOperations.ZeroMemory(expectedG2); }
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g2Sha, await FullPeerSha(newPeerG2!));
+                                                await AssertRecipientOldDenied(oldReceiverG1!);
+                                                Assert.Equal(g2Sha, await FullPeerSha(newReceiverG2!));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_AFTER_G2 HELD_OWNER_G1={g1Sha} NEW_OWNER_RECEIVER_G2={g2Sha} OLD_RECEIVER_HTTP404_UNCHANGED");
+                                            }
                                             using (var g3 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
                                                 RandomAccess.Write(g3, nextG3, nextOffset);
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(3);
                                             nextG3.CopyTo(overlayOracle!, checked((int)nextOffset));
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g2Sha, await FullPeerSha(newPeerG2!));
+                                                await AssertRecipientOldDenied(newReceiverG2!);
+                                                using var newPeerG3 = await OpenPeerOwner(3);
+                                                using var newReceiverG3 = await OpenPeerReceiver(3);
+                                                string g3Sha = Convert.ToHexString(SHA256.HashData(overlayOracle!));
+                                                Assert.Equal(g3Sha, await FullPeerSha(newPeerG3));
+                                                Assert.Equal(g3Sha, await FullPeerSha(newReceiverG3));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_AFTER_G3 HELD_OWNER_G1={g1Sha} HELD_OWNER_G2={g2Sha} NEW_OWNER_RECEIVER_G3={g3Sha} OLD_RECEIVER_HTTP404_UNCHANGED");
+                                            }
                                             Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3");
                                             if (initialMultiOverlay)
                                             {
