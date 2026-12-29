@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial, test/v8-risk-capacity-last-byte]
   workflow_dispatch:
 permissions:
   contents: read
@@ -325,7 +325,26 @@ jobs:
           pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
           s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
           [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
-          if [[ "$QA_REF" == refs/heads/test/v8-risk-s3-errors ]]; then
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-capacity-last-byte ]]; then
+            docker exec "$pg" createdb -U fixture sequential_store_many_roots
+            export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_many_roots;Username=fixture;Password=$password;Pooling=false"
+            export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+            export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+            export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+            export CISTANAS_QA_SEQUENTIAL_CAPACITY_LAST_BYTE=1
+            dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
+              --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteFourInitialNamedRootsRestore|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore" \
+              --logger "console;verbosity=normal" --logger "trx;LogFileName=capacity-last-byte.trx" --results-directory artifacts/test-results
+            report=artifacts/test-results/capacity-last-byte.trx
+            for mode in SQLITE PG_SEAWEED; do
+              grep -E "V8_RISK_CAPACITY_LAST_BYTE ID=R-121 MODE=${mode} REQUIRED=[0-9]+ LIMIT=[0-9]+ PLUS_ONE_DENIED NO_ADMISSION_NO_ORDINAL_NO_RECEIPT G1_CURRENT OBJECT_KEYS_EXACT" "$report"
+              for remaining in 0 1; do
+                grep -E "V8_RISK_CAPACITY_LAST_BYTE ID=R-121 MODE=${mode} PLAIN=[0-9]+ CHARGED_CIPHER=[0-9]+ REMAINING=${remaining} EXACT_RECEIPT" "$report"
+              done
+              grep -E "V8_BOOTSTRAP_FOUR_${mode}_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=[0-9]+ G3" "$report"
+            done
+            exit 0
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-errors ]]; then
             docker exec "$pg" createdb -U fixture sequential_store_fixture
             export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
             export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
