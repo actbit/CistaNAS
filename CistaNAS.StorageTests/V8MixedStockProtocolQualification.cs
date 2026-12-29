@@ -58,6 +58,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool StorageMisrouteRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STORAGE_MISROUTE") == "1";
+    private bool _storageMisrouteChecked;
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
@@ -2394,6 +2396,94 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    private async Task VerifyStorageMisroutesAsync(ProcessStartInfo valid, CancellationToken ct)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        Assert.StartsWith("qa-mixed-v7-", _legacyBucket); Assert.StartsWith("qa-mixed-v8-", _v8Bucket);
+        var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
+        Assert.True(endpoint.IsLoopback && endpoint.Scheme == "http");
+        var conn = new Npgsql.NpgsqlConnectionStringBuilder(_connection);
+        Assert.Equal("127.0.0.1", conn.Host); Assert.StartsWith("backup_mixed", conn.Database); Assert.False(conn.Pooling);
+        Amazon.S3.AmazonS3Client Sdk() => new(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!,
+            Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!, new Amazon.S3.AmazonS3Config
+            { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true });
+        string emptyBucket = "qa-mixed-v8-misroute-" + Guid.NewGuid().ToString("N");
+        using (var sdk = Sdk()) await sdk.PutBucketAsync(emptyBucket, ct);
+        await using var oldObjects = new S3StorageProvider(_legacyBucket, "us-east-1", endpoint.AbsoluteUri, "", Sdk());
+        await using var newObjects = new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, "", Sdk());
+        await using var emptyObjects = new S3StorageProvider(emptyBucket, "us-east-1", endpoint.AbsoluteUri, "", Sdk());
+        async Task<string> Digest(IStorageProvider provider)
+        {
+            var manifest = new List<(string Key, long Bytes, string Sha)>();
+            string[] keys = (await provider.ListAsync(null, ct)).Order(StringComparer.Ordinal).ToArray();
+            Assert.InRange(keys.Length, 1, 256);
+            long total = 0;
+            foreach (var key in keys)
+            {
+                var bytes = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+                try
+                {
+                    total = checked(total + bytes.LongLength);
+                    Assert.InRange(total, 0, 128L * 1024 * 1024);
+                    manifest.Add((key, bytes.LongLength, Convert.ToHexString(SHA256.HashData(bytes))));
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+            return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                manifest.Select(x => new { x.Key, x.Bytes, x.Sha }).ToArray())));
+        }
+        async Task<(string V8, string V7)> DatabaseDigest()
+        {
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+            return (await V8PostgreSqlLogicalCut.ComputeAsync(db, ct), await V8PostgreSqlLogicalCut.ComputeLegacyAsync(db, ct));
+        }
+        var before = await DatabaseDigest();
+        string oldSha = await Digest(oldObjects), newSha = await Digest(newObjects);
+        Assert.Empty(await emptyObjects.ListAsync(null, ct));
+        const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__MixedLegacy__";
+        const string distinct = "Mixed V7/V8 requires strict PostgreSQL with explicit distinct S3 buckets and V8 prefix.";
+        const string admission = "The matching closed PostgreSQL V8 writer admission was refused.";
+        foreach (var (risk, variant, bucket, prefix, expected) in new[]
+        {
+            ("R-120", "LEGACY_BUCKET", _legacyBucket, _prefix, distinct),
+            ("R-120", "LEGACY_BUCKET_OTHER_PREFIX", _legacyBucket, _prefix + "-misroute", distinct),
+            ("R-120", "WRONG_V8_PREFIX", _v8Bucket, _prefix + "-misroute", admission),
+            ("R-123", "EMPTY_BUCKET", emptyBucket, _prefix, admission)
+        })
+        {
+            var probe = new ProcessStartInfo(valid.FileName)
+            {
+                UseShellExecute = false, WorkingDirectory = valid.WorkingDirectory,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in valid.ArgumentList) probe.ArgumentList.Add(arg);
+            probe.Environment.Clear();
+            foreach (var item in valid.Environment) probe.Environment[item.Key] = item.Value;
+            probe.Environment[mode + "V8BucketOrContainer"] = bucket;
+            probe.Environment[mode + "V8PathPrefix"] = prefix;
+            using var process = Process.Start(probe) ?? throw new IOException("Isolated misroute process did not start.");
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bound.CancelAfter(TimeSpan.FromSeconds(30));
+            var stdout = process.StandardOutput.ReadToEndAsync(bound.Token);
+            var stderr = process.StandardError.ReadToEndAsync(bound.Token);
+            try
+            {
+                await process.WaitForExitAsync(bound.Token);
+                string result = await stdout + await stderr;
+                Assert.NotEqual(0, process.ExitCode);
+                Assert.Contains(expected, result, StringComparison.Ordinal);
+                Assert.DoesNotContain("Now listening on:", result, StringComparison.Ordinal);
+                Assert.Equal(before, await DatabaseDigest());
+                Assert.Equal(oldSha, await Digest(oldObjects));
+                Assert.Equal(newSha, await Digest(newObjects));
+                Assert.Empty(await emptyObjects.ListAsync(null, ct));
+                Console.WriteLine($"V8_RISK_STORAGE_MISROUTE ID={risk} VARIANT={variant} PROCESS_EXIT={process.ExitCode} NEVER_LISTENED BOTH_DB_SHA_EXACT V7_OBJECTS_SHA={oldSha} V8_OBJECTS_SHA={newSha} EMPTY_BUCKET_UNCHANGED");
+            }
+            finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+        }
+    }
+
     private async Task<string> CaptureReadOnlyObjectsAsync(CancellationToken ct)
     {
         var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
@@ -3418,6 +3508,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             env["Logging__Console__FormatterOptions__SingleLine"] = "true";
         }
 
+        if (mixed && StorageMisrouteRequested && !_storageMisrouteChecked)
+        {
+            await VerifyStorageMisroutesAsync(spec, ct);
+            _storageMisrouteChecked = true;
+        }
         using var host = new Process { StartInfo = spec, EnableRaisingEvents = true };
         var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
