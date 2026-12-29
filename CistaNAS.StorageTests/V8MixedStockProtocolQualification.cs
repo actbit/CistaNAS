@@ -47,6 +47,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool ReplayRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    private Guid _replayG2Save;
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -1247,7 +1249,15 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     key, signer, ct, ct);
                 using var body = new PatternSource(LargeLength, 73, generation);
                 int stages = observed.Stages;
+                if (ReplayRiskRequested && generation == 2)
+                {
+                    Assert.Equal("true", Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+                    Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
+                    _replayG2Save = draft.Operation;
+                    observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
+                }
                 last = await draft.SaveAsync(body, ct);
+                if (ReplayRiskRequested && generation == 2) observed.FinishReplayRisk();
                 Assert.Equal(generation, last.ContentGeneration);
                 Assert.Equal(LargeLength, body.BytesRead);
                 Assert.InRange(body.MaxRead, 1, 1024 * 1024);
@@ -1380,6 +1390,60 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Console.WriteLine($"V8_MIXED_PRACTICAL_RETAINED COUNT={PracticalRoots} SPARSE_G3_ONE_CHANGED FULL_SHA={restoredSha}");
     }
 
+    internal async Task VerifyRetainedReplayRiskAsync(AppDbContext independent, IStorageProvider currentObjects,
+        IStorageProvider historyObjects, IReadOnlySet<string> historyKeys, IStorageProvider live,
+        V8VerifiedNamespace projection, string owner, V8SlotSignerPin pin, V8ContactIdentityCard card,
+        byte[] group, CancellationToken ct)
+    {
+        var entry = Assert.Single(projection.Entries, x => x.RelativePath == LargeName);
+        var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+        Assert.Equal(3, scope.ContentGeneration);
+        var f = scope.File;
+        var canonical = await independent.Set<V8FileDescriptorRecord>().AsNoTracking()
+            .SingleAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct);
+        Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
+        var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(independent, f, initial!, pin, card, ct));
+        var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(independent, scope, owner, ct));
+        var anchor = Assert.Single(await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.Committed).ToArrayAsync(ct));
+        Assert.Equal(_replayG2Save, anchor.BaselineSaveId);
+        var prior = Assert.Single(await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == _replayG2Save).ToArrayAsync(ct));
+        Assert.Equal(1L, prior.ExpectedGeneration);
+        var rows = await independent.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == _replayG2Save)
+            .OrderBy(r => r.Ordinal).ToArrayAsync(ct);
+        Assert.Equal(E2eeCrypto.ComputeChunkCount(LargeLength, 1048576), rows.Length);
+        var receipt = Assert.Single(await independent.Set<V8SaveOperationReceipt>().AsNoTracking()
+            .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == _replayG2Save).ToArrayAsync(ct));
+        Assert.Equal(2L, receipt.CompletedGeneration);
+        var g2 = new V8SequentialReservation(new(f, 2), prior.SaveId, prior.ExpectedPlaintextLength, 1048576);
+        await VerifySequential(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, 1);
+        await VerifySequential(g2, anchor.BaselineEncryptedMetadata, delta.Intent.Dek,
+            rows.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), 2);
+        var expected = rows.Select(r => V8SequentialStagingService.ObjectKey(g2, r.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+        string path = FormattableString.Invariant($"v8/sequential-objects/{f.DeploymentId:N}/{f.VolumeId:N}/{f.FileId:N}/{f.KeyEpoch}/{_replayG2Save:N}/");
+        Assert.Equal(expected, (await live.ListAsync(null, ct)).Where(k => k.StartsWith(path, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray());
+        Console.WriteLine($"V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS={expected.Length} RETAINED_G1_G2_AND_CURRENT_G3");
+
+        async Task VerifySequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
+            IReadOnlyList<V8SequentialObject> objects, int generation)
+        {
+            var layout = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, group,
+                objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+            using var reader = V8PinnedFileReader.Open(reservation.Target, layout, group, async (request, destination, token) =>
+            {
+                string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                var storage = historyKeys.Contains(key) ? historyObjects : currentObjects;
+                byte[] body = Assert.IsType<byte[]>(await storage.ReadAsync(key, token));
+                body.AsSpan().CopyTo(destination.Span); return new(request, body.Length);
+            }, ct);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await VerifyPatternAsync(reader, LargeLength, 73, generation, hash, ct);
+            Console.WriteLine($"V8_RISK_REPLAY_RESTORED_G{generation} BYTES={LargeLength} SHA={Convert.ToHexString(hash.GetHashAndReset())}");
+        }
+    }
+
     private static (string Name, int Length, int Seed, int Generation) SmallFile(int n)
         => ($"mixed-practical-{n:D2}.bin", 4096 + n, 103 + n, 1);
 
@@ -1452,6 +1516,23 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         internal int Writes, Stages, UnauthorizedResponses;
+        private V8FileDekContext? replayFile;
+        private Guid replaySave;
+        private string? replayConnection;
+        private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        private int stageAttempts, finalAttempts;
+        internal void ArmReplayRisk(V8FileDekContext file, Guid save, string connection)
+        {
+            Assert.Null(replayFile);
+            replayFile = file; replaySave = save; replayConnection = connection;
+        }
+        internal void FinishReplayRisk()
+        {
+            Assert.Equal(2, stageAttempts); Assert.Equal(2, finalAttempts);
+            Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
+            replayFile = null; replayConnection = null;
+            Console.WriteLine("V8_RISK_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
+        }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.Method == HttpMethod.Post
@@ -1460,9 +1541,140 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Writes++;
                 if (request.RequestUri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal)) Stages++;
             }
+            if (replayFile is { } f && request.Method == HttpMethod.Post && request.RequestUri is { } uri
+                && uri.IsLoopback && uri.Scheme == "https" && uri.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(f), StringComparison.Ordinal))
+            {
+                if (uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/0", StringComparison.Ordinal))
+                    return await ReplayStageAsync(request, f, ct);
+                if (uri.AbsolutePath.EndsWith("/final-compact", StringComparison.Ordinal))
+                    return await ReplayFinalAsync(request, f, ct);
+            }
             var response = await base.SendAsync(request, ct);
             if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) UnauthorizedResponses++;
             return response;
+        }
+
+        private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
+        {
+            byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
+            try
+            {
+                byte[] digest = SHA256.HashData(bytes);
+                if (++stageAttempts == 1)
+                {
+                    stageSha = digest;
+                    using var acknowledged = await base.SendAsync(request, ct);
+                    Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
+                    stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                    await AssertGenerationAsync(file, 1, ct);
+                    byte[] changed = bytes.ToArray(); changed[changed.Length / 2] ^= 1;
+                    try
+                    {
+                        // Correct digest but different body at the bound ordinal.
+                        using var different = Copy(request, changed, sha: Convert.ToHexString(SHA256.HashData(changed)));
+                        using var conflict = await base.SendAsync(different, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.Conflict, conflict.StatusCode);
+                        Console.WriteLine("V8_RISK_REPLAY ID=R-093 HTTP=409 DIFFERENT_IMMUTABLE_ORDINAL_REJECTED");
+                        // Body and original digest disagree.
+                        using var wrongHash = Copy(request, changed, sha: Convert.ToHexString(digest));
+                        using var mismatch = await base.SendAsync(wrongHash, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.Conflict, mismatch.StatusCode);
+                        Console.WriteLine("V8_RISK_REPLAY ID=R-312 HTTP=409 WRONG_CIPHER_SHA_REJECTED");
+                        // Exact body sent to an unreserved save ID cannot stage.
+                        var wrongId = new Uri(request.RequestUri!.AbsoluteUri.Replace(replaySave.ToString("N"), Guid.NewGuid().ToString("N"), StringComparison.Ordinal));
+                        Assert.NotEqual(request.RequestUri, wrongId);
+                        using var wrongSave = Copy(request, bytes, wrongId, Convert.ToHexString(digest));
+                        using var missing = await base.SendAsync(wrongSave, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+                        Console.WriteLine("V8_RISK_REPLAY ID=R-094 HTTP=404 WRONG_SAVE_ID_REJECTED");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(changed); }
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertOrdinalAsync(file, digest, ct);
+                    // Transport lost the acknowledgement after the real server wrote.
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost stage acknowledgement");
+                }
+                Assert.Equal(2, stageAttempts); Assert.Equal(stageSha, digest);
+                var response = await base.SendAsync(request, ct);
+                Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(stageReceipt, await response.Content.ReadAsByteArrayAsync(ct));
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                Console.WriteLine("V8_RISK_REPLAY ID=R-092 SAME_CIPHER_SAME_RECEIPT ONE_ORDINAL");
+                return response;
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+
+        private async Task<HttpResponseMessage> ReplayFinalAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
+        {
+            byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
+            var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var intent = Assert.IsType<V8SequentialCompactFinal>(JsonSerializer.Deserialize<V8SequentialCompactFinal>(bytes, options));
+            Assert.Equal(replaySave, intent.Reservation.SaveId);
+            Assert.Equal(2, intent.Reservation.Target.ContentGeneration);
+            byte[] changed = intent.IntentSha256.ToArray(); changed[0] ^= 1;
+            byte[] bad = JsonSerializer.SerializeToUtf8Bytes(intent with { IntentSha256 = changed }, options);
+            if (++finalAttempts == 1)
+            {
+                finalWire = SHA256.HashData(bytes);
+                using (var mismatch = Copy(request, bad))
+                using (var denied = await base.SendAsync(mismatch, ct))
+                    Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
+                await AssertGenerationAsync(file, 1, ct);
+                using var acknowledged = await base.SendAsync(request, ct);
+                Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
+                finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                await AssertGenerationAsync(file, 2, ct);
+                // Exact real commit has happened; only caller's acknowledgement is lost.
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
+            }
+            Assert.Equal(2, finalAttempts); Assert.Equal(finalWire, SHA256.HashData(bytes));
+            var response = await base.SendAsync(request, ct);
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(finalReceipt, await response.Content.ReadAsByteArrayAsync(ct));
+            using (var mismatch = Copy(request, bad))
+            using (var denied = await base.SendAsync(mismatch, ct))
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
+            await AssertGenerationAsync(file, 2, ct);
+            Console.WriteLine("V8_RISK_REPLAY ID=R-090 RESPONSE_LOST_G2_ONCE SAME_EXACT_RECEIPT");
+            Console.WriteLine("V8_RISK_REPLAY ID=R-096 DUPLICATE_FINAL_SAME_RECEIPT");
+            Console.WriteLine("V8_RISK_REPLAY ID=R-097 MISMATCH_BEFORE_AND_AFTER_HTTP409 EXACT_RECEIPT_RETAINED");
+            return response;
+        }
+
+        private static HttpRequestMessage Copy(HttpRequestMessage original, byte[] bytes, Uri? uri = null, string? sha = null)
+        {
+            var copy = new HttpRequestMessage(original.Method, uri ?? original.RequestUri)
+            { Version = original.Version, VersionPolicy = original.VersionPolicy, Content = new ByteArrayContent(bytes) };
+            foreach (var header in original.Headers) copy.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            foreach (var header in original.Content!.Headers)
+                if (!header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                    copy.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            if (sha is not null)
+            {
+                copy.Headers.Remove("X-Sequential-Cipher-Sha256");
+                copy.Headers.Add("X-Sequential-Cipher-Sha256", sha);
+            }
+            return copy;
+        }
+        private async Task AssertGenerationAsync(V8FileDekContext f, long expected, CancellationToken ct)
+        {
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+                .SingleAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct);
+            Assert.Equal(expected, row.Generation);
+            var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking()
+                .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave).ToArrayAsync(ct);
+            if (expected == 1) Assert.Empty(receipts);
+            else Assert.Equal(2L, Assert.Single(receipts).CompletedGeneration);
+        }
+        private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
+        {
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+            var ordinal = Assert.Single(await db.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave && r.Ordinal == 0).ToArrayAsync(ct));
+            Assert.Equal(digest, ordinal.CiphertextSha256);
         }
     }
 

@@ -1161,9 +1161,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var output = File.Create(actualDump))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
                         string actualPair = Path.Combine(root.FullName, "mixed-actual-retained-pair");
-                        bool includeRetainedDeltaHistory = false;
+                        bool includeRetainedDeltaHistory = V8MixedStockProtocolQualification.ReplayRiskRequested;
 #if CISTANAS_PG_BROWSER_QA
-                        includeRetainedDeltaHistory = V8StockPgNativeGuiQualification.DenseLinuxRequested;
+                        includeRetainedDeltaHistory |= V8StockPgNativeGuiQualification.DenseLinuxRequested;
 #endif
 #if CISTANAS_PG_NATIVE_QA || CISTANAS_PG_BROWSER_QA
                         includeRetainedDeltaHistory |= V8StockPgNativeGuiQualification.NativeRandomRequested;
@@ -1207,6 +1207,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Console.WriteLine("V8_MIXED_RETAINED_V8_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
                             await protocol.VerifyRetainedPracticalAsync(independent, actualV8, projection, owner,
                                 restoredGroup, liveRead.Token);
+                            if (V8MixedStockProtocolQualification.ReplayRiskRequested)
+                            {
+                                var historyObjects = new LocalStorageProvider(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
+                                var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects, actualCuts, budget, liveRead.Token);
+                                await protocol.VerifyRetainedReplayRiskAsync(independent, actualV8, historyObjects,
+                                    history.Keys.ToHashSet(StringComparer.Ordinal), liveV8, projection, owner, pin, enrollment.Card, restoredGroup, liveRead.Token);
+                            }
                         }
                         finally { CryptographicOperations.ZeroMemory(restoredGroup); }
 #if CISTANAS_PG_BROWSER_QA
