@@ -251,6 +251,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
+        string? dbFullRoot = sqliteReplayRisk ? Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_FULL_ROOT") : null;
+        var dbFullFault = dbFullRoot is null ? null : new SqliteDbFullFault(dbFullRoot);
+        string sourceDatabasePath = dbFullFault is null ? Path.Combine(root.FullName, "src.sqlite") : dbFullFault.DatabasePath;
         bool sqlitePostCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1";
         var sqliteCommitDisconnect = sqliteReplayRisk && (sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
             ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect) : null;
@@ -1133,7 +1136,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 restoredReadObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory),
                     enableImmutableCreate: true);
                 Assert.NotEqual(storage.RecoveryIdentity, restoredReadObjects.RecoveryIdentity);
-                Assert.NotEqual(Path.Combine(root.FullName, "src.sqlite"), restoredDatabase);
+                Assert.NotEqual(sourceDatabasePath, restoredDatabase);
                 if (second)
                 {
                 // Independently retained G2 remains verifiable after publishing G3.
@@ -1548,7 +1551,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault, dbFullFault) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
@@ -2409,7 +2412,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 var cuts = new[] { new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, finalCut), ownerPin),
                     new V8QuiescedLocalPair.VolumeCut(new(deployment, otherResolvedVolume, 1, 0), otherPin!) };
-                var reports = await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(root.FullName, "src.sqlite"),
+                var reports = await V8QuiescedLocalPair.CopyManyAsync(sourceDatabasePath,
                     Path.Combine(root.FullName, "objects"), pair, cuts, login.Token, includeRetainedDeltaHistory: sqliteReplayRisk);
                 Assert.Equal(reports, await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, cuts, login.Token));
@@ -5198,7 +5201,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         Task<V8PairedSnapshotReport> CaptureStoppedPairAsync(string directory, long revision)
-            => V8QuiescedLocalPair.CopyAsync(Path.Combine(root.FullName, "src.sqlite"), Path.Combine(root.FullName, "objects"),
+            => V8QuiescedLocalPair.CopyAsync(sourceDatabasePath, Path.Combine(root.FullName, "objects"),
                 directory, new(deployment, volume, 1, revision), ownerPin, login.Token, backupBudget);
 
         async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
@@ -5356,7 +5359,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
                 o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert!));
             });
-            string path = restoredDatabase ?? Path.Combine(root.FullName, "src.sqlite");
+            string path = restoredDatabase ?? sourceDatabasePath;
             var options = new CistaNasOptions
             {
                 DataRoot = root.FullName,
@@ -5382,6 +5385,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
                 if (sqliteCommitDisconnect is not null && restoredDatabase is null)
                     o.AddInterceptors(sqliteCommitDisconnect);
+                if (dbFullFault is not null && restoredDatabase is null)
+                    o.AddInterceptors(dbFullFault);
             });
             builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
@@ -5520,7 +5525,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             var sqliteConnection = new SqliteConnectionStringBuilder
             {
-                DataSource = Path.Combine(root.FullName, "src.sqlite"), Pooling = false,
+                DataSource = sourceDatabasePath, Pooling = false,
                 Mode = sqliteReadOnlyFault?.Active == true ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
                 // Only the disposable lock-fault profile shortens the actual provider's busy timeout.
                 DefaultTimeout = sqliteLockFault?.Active == true ? 1 : 30
@@ -5529,6 +5534,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite(sqliteConnection.ToString(), sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             // Normal resolved writer endpoints use this explicit database factory, not DI.
             if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
+            if (dbFullFault is not null) options.AddInterceptors(dbFullFault);
             return new AppDbContext(options.Options);
         }
 
@@ -5816,6 +5822,67 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    // Fill only the dedicated, hosted-only bounded SQLite filesystem. The
+    // immutable ciphertext body provider remains on a separate filesystem.
+    private sealed class SqliteDbFullFault : DbCommandInterceptor
+    {
+        private readonly string root;
+        private readonly string filler;
+        private int active, errors;
+        internal string DatabasePath => Path.Combine(root, "src.sqlite");
+        internal int Errors => Volatile.Read(ref errors);
+
+        internal SqliteDbFullFault(string directory)
+        {
+            Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            string temp = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!);
+            root = Path.GetFullPath(directory);
+            Assert.StartsWith(temp.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, root, StringComparison.Ordinal);
+            Assert.StartsWith("cista-db-full-", Path.GetFileName(root), StringComparison.Ordinal);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+            var mounted = Assert.Single(DriveInfo.GetDrives(), d => d.Name.TrimEnd(Path.DirectorySeparatorChar) == root.TrimEnd(Path.DirectorySeparatorChar));
+            Assert.Equal("tmpfs", mounted.DriveFormat);
+            Assert.InRange(mounted.TotalSize, 8L * 1024 * 1024, 64L * 1024 * 1024);
+            filler = Path.Combine(root, "isolated-enospc-probe");
+        }
+
+        internal void Fill()
+        {
+            Assert.False(File.Exists(filler));
+            Assert.True(File.Exists(DatabasePath));
+            Assert.Equal(0, Interlocked.Exchange(ref active, 1));
+            using var stream = new FileStream(filler, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.WriteThrough);
+            byte[] page = new byte[4096];
+            var actual = Assert.ThrowsAny<IOException>(() =>
+            {
+                // The bounded 32MiB tmpfs cannot consume more than 64MiB.
+                for (long n = 0; n < 64L * 1024 * 1024; n += page.Length) stream.Write(page);
+                stream.Flush(flushToDisk: true);
+            });
+            Assert.True(actual.Message.Contains("space", StringComparison.OrdinalIgnoreCase)
+                || (actual.HResult & 0xffff) is 28 or 112, "Expected actual isolated database filesystem ENOSPC.");
+        }
+
+        internal void Release()
+        {
+            Interlocked.Exchange(ref active, 0);
+            if (File.Exists(filler)) File.Delete(filler);
+        }
+
+        private void Observe(Exception error)
+        {
+            if (Volatile.Read(ref active) == 0) return;
+            for (Exception? current = error; current is not null; current = current.InnerException)
+                if (current is SqliteException { SqliteErrorCode: 13 })
+                { Interlocked.Increment(ref errors); return; }
+        }
+
+        public override void CommandFailed(DbCommand command, CommandErrorEventData eventData) => Observe(eventData.Exception);
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData, CancellationToken cancellationToken = default)
+        { Observe(eventData.Exception); return Task.CompletedTask; }
+    }
+
     private sealed class SqliteReadOnlyFixture
     {
         private int active;
@@ -5824,7 +5891,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot,
         SqliteCommitConnectionDisconnect? disconnect, SqliteReadOnlyFixture? readOnly,
-        SqliteReadOnlyFixture? writeLock) : DelegatingHandler(inner)
+        SqliteReadOnlyFixture? writeLock, SqliteDbFullFault? dbFull) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -6331,9 +6398,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(beforeLock, await CaptureOrdinalCutAsync(ct));
                     Console.WriteLine($"V8_RISK_SQLITE_LOCK ID=R-116 ACTUAL_BEGIN_IMMEDIATE_BUSY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} DB_AND_OBJECTS_EXACT_SHA={beforeLock.Db}:{beforeLock.Objects}");
                 }
+                if (dbFull is not null)
+                {
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var oldCut = await CaptureOrdinalCutAsync(ct);
+                    int status = 0;
+                    try
+                    {
+                        dbFull.Fill();
+                        using var faulted = Copy(request, bytes);
+                        using var refused = await base.SendAsync(faulted, ct);
+                        Assert.False(refused.IsSuccessStatusCode);
+                        status = (int)refused.StatusCode;
+                        Assert.True(dbFull.Errors >= 1, "The real SQLite command must encounter SQLITE_FULL, not only an HTTP failure.");
+                    }
+                    finally { dbFull.Release(); }
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    Assert.Equal(oldCut, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_DB_FULL ID=R-115 ACTUAL_DB_TMPFS_ENOSPC SQLITE_ERROR13 HTTP={status} G1_CURRENT NO_RECEIPT DB_AND_OBJECTS_EXACT {oldCut.Db}:{oldCut.Objects}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                if (dbFull is not null) Console.WriteLine("V8_RISK_SQLITE_DB_FULL ID=R-115 EXACT_FINAL_RETRY HTTP200");
                 if (disconnect is not null) Console.WriteLine(disconnect.AfterCommit
                     ? "V8_RISK_SQLITE_POSTCOMMIT EXACT_FINAL_RETRY HTTP200 SAME_RECEIPT"
                     : "V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");

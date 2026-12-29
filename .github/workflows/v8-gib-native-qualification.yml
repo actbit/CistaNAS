@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial, test/v8-risk-sqlite-db-full]
   workflow_dispatch:
 permissions:
   contents: read
@@ -241,6 +241,30 @@ jobs:
             grep -E "V8_RISK_SQLITE_REPLAY_RESTORED_G${g} BYTES=9437221 SHA=[0-9A-F]{64}" artifacts/test-results/sqlite-local-faults.trx
           done
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-local-faults.trx
+      - name: Verify actual SQLite database filesystem ENOSPC and exact finalize retry
+        if: env.QA_REF == 'refs/heads/test/v8-risk-sqlite-db-full'
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          mkdir -p artifacts/test-results
+          dbroot="$(mktemp -d "$RUNNER_TEMP/cista-db-full-XXXXXXXX")"
+          sudo -n mount -t tmpfs -o "size=32m,mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,noexec" cistanas-qa-database "$dbroot"
+          trap 'sudo -n umount "$dbroot" && rmdir "$dbroot"' EXIT
+          test "$(stat -f -c %T "$dbroot")" = tmpfs
+          CISTANAS_QA_SQLITE_REPLAY=1 CISTANAS_QA_SQLITE_DB_FULL_ROOT="$dbroot" CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_V8_FUSE_DIAGNOSTICS=1 \
+            dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-db-full.trx" --results-directory artifacts/test-results
+          report=artifacts/test-results/sqlite-db-full.trx
+          grep -E 'V8_RISK_SQLITE_DB_FULL ID=R-115 ACTUAL_DB_TMPFS_ENOSPC SQLITE_ERROR13 HTTP=[0-9]+ G1_CURRENT NO_RECEIPT DB_AND_OBJECTS_EXACT [0-9A-Fa-f]{64}:[0-9A-Fa-f]{64}' "$report"
+          grep -F 'V8_RISK_SQLITE_DB_FULL ID=R-115 EXACT_FINAL_RETRY HTTP200' "$report"
+          for gen in 1 2; do
+            grep -E "V8_RISK_SQLITE_REPLAY_RESTORED_G${gen} BYTES=9437221 SHA=[0-9A-F]{64}" "$report"
+          done
+          grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' "$report"
       - name: Verify real SQLite FUSE HTTPS interrupted transfer and retained independent generations
         if: env.QA_REF == 'refs/heads/test/v8-risk-replay-sqlite' || env.QA_REF == 'refs/heads/test/v8-risk-communication-combined'
         shell: bash
@@ -265,7 +289,7 @@ jobs:
           grep -F 'V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3' artifacts/test-results/sqlite-interruption-native.trx
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-interruption-native.trx
       - name: Verify Chromium signed create and offline share against stock PostgreSQL and SeaweedFS
-        if: env.QA_REF != 'refs/heads/test/v8-risk-replay-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-ordinal-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-ordinal-digest-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-pinned-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-local-faults' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-db-disconnect' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-readonly' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-lock' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-postcommit' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-diskfull' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-faults-combined'
+        if: env.QA_REF != 'refs/heads/test/v8-risk-replay-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-ordinal-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-ordinal-digest-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-pinned-sqlite' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-local-faults' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-db-disconnect' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-readonly' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-lock' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-postcommit' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-diskfull' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-faults-combined' && env.QA_REF != 'refs/heads/test/v8-risk-sqlite-db-full'
         shell: bash
         run: |
           set -euo pipefail
