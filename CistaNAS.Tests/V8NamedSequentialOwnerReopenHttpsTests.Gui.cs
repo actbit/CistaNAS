@@ -207,6 +207,25 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         finally { CryptographicOperations.ZeroMemory(group); }
     }
 
+    private static async Task WithSeparateLinuxMountAsync(GuiMountFixture fixture, Func<string, Task> exercise)
+    {
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = fixture.Origin };
+        var api = new CistaNasApiClient(http);
+        string token = await api.LoginAsync(fixture.UserName, fixture.LoginPassword, fixture.Stop);
+        var peer = Directory.CreateTempSubdirectory("qa-v8-concurrent-fuse-");
+        File.SetUnixFileMode(peer.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var login = CancellationTokenSource.CreateLinkedTokenSource(fixture.Stop);
+        try
+        {
+            await V8LinuxPackagedReadOnlySession.RunNormalWriterAsync(peer.FullName, fixture.Origin, token,
+                fixture.DeploymentId, fixture.VolumeId, fixture.Pin,
+                _ => ValueTask.FromResult(fixture.VolumePassword.ToArray()),
+                _ => ValueTask.FromResult(fixture.CommunicationPassword.ToArray()), login.Token,
+                _ => exercise(peer.FullName), fixture.Stop);
+        }
+        finally { peer.Delete(recursive: false); }
+    }
+
     private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
         => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
             fixture.Identity.DeploymentId, fixture.VolumeId, fixture.Pin, fixture.RelativePath,
@@ -331,7 +350,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
-                if (riskRandom) ExerciseNativeRandomRisks(mount.FullName, iteration);
+                if (riskRandom && NativeConcurrentRiskRequested)
+                    await ExerciseNativeConcurrentRisksAsync(mount.FullName, iteration, exercise => WithSeparateLinuxMountAsync(fixture, exercise));
+                else if (riskRandom) ExerciseNativeRandomRisks(mount.FullName, iteration);
                 if (riskBoundaries)
                 {
                     int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
