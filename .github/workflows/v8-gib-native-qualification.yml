@@ -289,7 +289,7 @@ jobs:
             -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
             -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
           bucket=paired-multi-fixture
-          if [[ "$QA_REF" == refs/heads/test/v8-risk-s3-errors ]]; then
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-s3-errors || "$QA_REF" == refs/heads/test/v8-risk-capacity-last-byte ]]; then
             bucket=sequential-fixture
           fi
           seaweed_extra=()
