@@ -132,26 +132,13 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         => info.Context is Handle h && handles.Contains(h) ? h : throw new ObjectDisposedException("Dokan context");
     private static bool Allows(FileShare share, Handle h)
         => (!h.Read || share.HasFlag(FileShare.Read)) && (!h.Write || share.HasFlag(FileShare.Write)) && (!h.Delete || share.HasFlag(FileShare.Delete));
-    // Hosted QA only: log callback outcomes and flags, never names/content.
-    private static bool FolderQaTrace => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
-        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
-        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_FOLDER_CREATE") == "1";
-    private static NtStatus TraceStatus(string callback, NtStatus status, string detail = "")
-    {
-        if (FolderQaTrace) Console.WriteLine($"V8_RISK_DOKAN_FOLDER_CALLBACK {callback} STATUS={status} {detail}");
-        return status;
-    }
-    private NtStatus Run(Func<NtStatus> action, [System.Runtime.CompilerServices.CallerMemberName] string callback = "")
+    private NtStatus Run(Func<NtStatus> action)
     {
         lock (gate)
         {
-            if (closed != 0 || lifetime.IsCancellationRequested || closeFailed || detaching) return TraceStatus(callback, DokanResult.NotReady);
-            try
-            {
-                var status = action();
-                return FolderQaTrace && status != DokanResult.Success ? TraceStatus(callback, status) : status;
-            }
-            catch (Exception error) { return TraceStatus(callback, Status(error), error.GetType().Name); }
+            if (closed != 0 || lifetime.IsCancellationRequested || closeFailed || detaching) return DokanResult.NotReady;
+            try { return action(); }
+            catch (Exception error) { return Status(error); }
         }
     }
     private static NtStatus Status(Exception error) => error switch
@@ -170,13 +157,19 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     };
 
     public NtStatus CreateFile(string fileName, DokanFileAccess access, FileShare share, FileMode mode,
-        FileOptions options, FileAttributes attributes, IDokanFileInfo info) => TraceStatus("CreateFile", Run(() =>
+        FileOptions options, FileAttributes attributes, IDokanFileInfo info) => Run(() =>
     {
         if (info.Context is not null) return DokanResult.InvalidHandle;
         var (path, entry) = Resolve(fileName);
         bool exists = entry is not null, directory = entry?.IsDirectory ?? (info.IsDirectory || attributes.HasFlag(FileAttributes.Directory));
         bool read = (access & ReadAccess) != 0, write = (access & WriteAccess) != 0, delete = (access & DeleteAccess) != 0;
-        bool append = mode == FileMode.Append || (access & DokanFileAccess.AppendData) != 0 && (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite | DokanFileAccess.GenericAll)) == 0;
+        // FILE_ADD_SUBDIRECTORY and FILE_APPEND_DATA share the same
+        // Windows access bit. A directory open with this right is the
+        // destination-parent preflight of a native directory move, not a
+        // request to append file data. Explicit FileMode.Append still fails
+        // for directories, and file append semantics are unchanged.
+        bool append = mode == FileMode.Append || !directory && (access & DokanFileAccess.AppendData) != 0
+            && (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite | DokanFileAccess.GenericAll)) == 0;
         bool truncate = mode is FileMode.Create or FileMode.Truncate;
         bool canCreate = mode is FileMode.Create or FileMode.CreateNew or FileMode.OpenOrCreate or FileMode.Append;
         if (exists && mode == FileMode.CreateNew) return DokanResult.FileExists;
@@ -210,7 +203,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         handles.Add(h);
         info.Context = h;
         return DokanResult.Success;
-    }), FolderQaTrace ? $"DIR={info.IsDirectory} ATTR={attributes} ACCESS={access} SHARE={share} MODE={mode} OPT={options} DELETE_PENDING={info.DeletePending}" : "");
+    });
     public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
     {
         int count = 0;
@@ -346,8 +339,8 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         return DokanResult.Success;
     });
     public NtStatus DeleteFile(string fileName, IDokanFileInfo info) => ApproveDelete(info, false);
-    public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => TraceStatus("DeleteDirectory", ApproveDelete(info, true));
-    public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => TraceStatus("MoveFile", Run(() =>
+    public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => ApproveDelete(info, true);
+    public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => Run(() =>
     {
         var h = Active(info);
         if (!h.Delete || h.Id is not null || h.DeleteApproved || h.Path.Length == 0)
@@ -371,7 +364,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         foreach (var other in handles.Where(Movable)) other.Path = dest;
         h.Path = dest;
         return DokanResult.Success;
-    }), FolderQaTrace ? $"DIR={info.IsDirectory} REPLACE={replace}" : "");
+    });
 
     public void Cleanup(string fileName, IDokanFileInfo info)
     {
@@ -447,9 +440,9 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     }
     public NtStatus SetFileAttributes(string fileName, FileAttributes attributes, IDokanFileInfo info) => DokanResult.NotImplemented;
     public NtStatus SetFileTime(string fileName, DateTime? creationTime, DateTime? lastAccessTime, DateTime? lastWriteTime, IDokanFileInfo info) => DokanResult.NotImplemented;
-    public NtStatus SetFileSecurity(string fileName, FileSystemSecurity security, AccessControlSections sections, IDokanFileInfo info) => TraceStatus("SetFileSecurity", DokanResult.AccessDenied);
+    public NtStatus SetFileSecurity(string fileName, FileSystemSecurity security, AccessControlSections sections, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus GetFileSecurity(string fileName, out FileSystemSecurity? security, AccessControlSections sections, IDokanFileInfo info)
-    { security = null; return TraceStatus("GetFileSecurity", DokanResult.NotImplemented); }
+    { security = null; return DokanResult.NotImplemented; }
     public NtStatus FindStreams(string fileName, out IList<FileInformation> streams, IDokanFileInfo info)
     { streams = []; return DokanResult.NotImplemented; }
     public NtStatus LockFile(string fileName, long offset, long length, IDokanFileInfo info) => DokanResult.NotImplemented;
