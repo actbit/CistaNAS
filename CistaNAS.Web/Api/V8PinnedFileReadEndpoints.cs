@@ -23,8 +23,8 @@ internal static class V8PinnedFileReadEndpoints
     // immutable ciphertext references, never a plaintext buffer or secret key.
     // Offline-only reclamation cannot run concurrently with this writer; a
     // process restart invalidates every lease. Any future live GC must fence it.
-    private sealed record LeaseChunk(string Key, int Ordinal, int Length, string Sha256, int Revision);
-    private sealed class ReadLeaseCache
+    internal sealed record LeaseChunk(string Key, int Ordinal, int Length, string Sha256, int Revision);
+    internal sealed class ReadLeaseCache(TimeProvider? timeProvider = null)
     {
         private const int MaxLeases = 128, MaxReferences = 262144;
         private static readonly TimeSpan Idle = TimeSpan.FromMinutes(10), Absolute = TimeSpan.FromHours(4);
@@ -32,7 +32,7 @@ internal static class V8PinnedFileReadEndpoints
             long Created, long LastUsed);
         private readonly Dictionary<Guid, Lease> leases = new();
         private readonly object gate = new();
-        private readonly TimeProvider clock = TimeProvider.System;
+        private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
         private int references;
         private void Expire(long now)
         {

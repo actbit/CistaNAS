@@ -53,6 +53,7 @@ jobs:
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
+              <Compile Include="../CistaNAS.Tests/V8OwnerReadLeaseCacheTests.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
               <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
@@ -61,6 +62,14 @@ jobs:
           EOF
           dotnet build QaV8PgGui -c Release -m:1 -p:BuildInParallel=false
           cp -a "$RUNNER_TEMP/v8-pg-gui-fuse/runtimes" QaV8PgGui/bin/Release/net10.0/
+      - name: Verify bounded owner read lease lifetime and scope
+        if: github.ref == 'refs/heads/test/v8-risk-owner-read-lease'
+        shell: bash
+        run: |
+          mkdir -p artifacts/test-results
+          dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+            --filter FullyQualifiedName~V8OwnerReadLeaseCacheTests \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=owner-read-lease-cache.trx" --results-directory artifacts/test-results
       - name: Verify real SQLite FUSE HTTPS lost responses and retained independent generations
         if: github.ref == 'refs/heads/test/v8-risk-replay-sqlite' || github.ref == 'refs/heads/test/v8-risk-communication-combined'
         shell: bash
