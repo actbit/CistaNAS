@@ -1284,7 +1284,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Equal(heldBytes.Length, await heldRecipient.ReadAsync(0, heldBytes));
                     Assert.Equal(second, heldBytes);
                     var originalCount = await scopeDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == slotId).Select(x => x.VolumeCount).SingleAsync();
-                    var originalKeys = (await storage.ListAsync()).Order(StringComparer.Ordinal).ToArray();
+                    var originalKeys = (await storage.ListAsync(null)).Order(StringComparer.Ordinal).ToArray();
                     Assert.True(await secondTyped.RevokeReceivedVolumeAsync(secondBinding, secondAttachment, secondLifetime.Token));
                     Assert.True(await secondTyped.RevokeReceivedVolumeAsync(secondBinding, secondAttachment, secondLifetime.Token));
                     Assert.Equal(originalCount - 1, await scopeDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == slotId).Select(x => x.VolumeCount).SingleAsync());
@@ -1298,7 +1298,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     });
                     Assert.Equal(HttpStatusCode.NotFound, deniedRead.StatusCode);
                     Assert.Equal(untouched, deniedBuffer);
-                    Assert.Equal(originalKeys, (await storage.ListAsync()).Order(StringComparer.Ordinal).ToArray());
+                    Assert.Equal(originalKeys, (await storage.ListAsync(null)).Order(StringComparer.Ordinal).ToArray());
                     Console.WriteLine("V8_RISK_RECIPIENT_REVOKE ID=R-177 ACTUAL_HTTPS_DELETE REPLAY_IDEMPOTENT OWNER_WRONG_EPOCH_DENIED OLD_HANDLE_404_UNCHANGED QUOTA_ONCE OBJECT_KEYS_EXACT");
                     Assert.Empty((await FilePageAsync(recipientFiles)).Items);
                     Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
