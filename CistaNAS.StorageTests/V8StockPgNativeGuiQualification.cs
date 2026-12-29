@@ -212,6 +212,10 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_GIB");
         if (dense && TwoGibBoundaryRequested) Set("TWO_GIB_BOUNDARY", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_TWO_GIB_BOUNDARY");
+        if (mixed && !dense && (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_PINNED_READ") == "1"
+            || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_PINNED_READ") == "1"))
+            Set("RISK_PINNED_READ", "1");
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_PINNED_READ");
         if (mixed && !dense && NativeBoundaryRequested) Set("RISK_BOUNDARIES", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
         if (mixed && !dense && NativeRandomRequested) Set("RISK_RANDOM", "1");
