@@ -1119,14 +1119,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(System.Net.HttpStatusCode.OK, proofResponse.StatusCode);
             using var signed = JsonDocument.Parse(await proofResponse.Content.ReadAsByteArrayAsync(ct));
             string proof = signed.RootElement.GetProperty("proof").GetRawText();
-            foreach (string bearer in new[] { recipientToken, outsiderToken })
+            foreach (var (bearer, name) in new[] { (recipientToken, Recipient), (outsiderToken, outside) })
             {
+                // An authentic owner's proof replayed by another principal is
+                // invalid before catalog lookup (owner ID mismatch).
                 using var denied = await Request(HttpMethod.Put, "/api/v8/owner" + sharedPath + "/owner-proof" + sharedQuery,
                     bearer, new StringContent(proof, System.Text.Encoding.UTF8, "application/json"));
-                Assert.Equal(System.Net.HttpStatusCode.NotFound, denied.StatusCode);
+                Assert.Equal(System.Net.HttpStatusCode.BadRequest, denied.StatusCode);
+                Assert.Empty(await denied.Content.ReadAsByteArrayAsync(ct));
+                // Match the authenticated principal's ID in the unsigned JSON
+                // while retaining the original owner's signature. The catalog
+                // authorization must independently deny the non-owner.
+                string accountId = await db.Users.AsNoTracking().Where(u => u.UserName == name).Select(u => u.Id).SingleAsync(ct);
+                var changed = System.Text.Json.Nodes.JsonNode.Parse(proof)!.AsObject();
+                Assert.NotEqual(accountId, changed["ownerId"]!.GetValue<string>());
+                changed["ownerId"] = accountId;
+                using var unauthorized = await Request(HttpMethod.Put, "/api/v8/owner" + sharedPath + "/owner-proof" + sharedQuery,
+                    bearer, new StringContent(changed.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
+                Assert.Equal(System.Net.HttpStatusCode.NotFound, unauthorized.StatusCode);
+                Assert.Empty(await unauthorized.Content.ReadAsByteArrayAsync(ct));
             }
         }
-        Console.WriteLine("V8_RISK_AUTH ID=R-176 GRANTED_RECEIVER_READ_200 OWNER_PROOF_MUTATION_404 OUTSIDER_404");
+        Console.WriteLine("V8_RISK_AUTH ID=R-176 GRANTED_RECEIVER_READ_200 OWNER_PROOF_REPLAY_400 NONOWNER_CLAIM_404 OUTSIDER_404");
         Assert.Equal(unchanged, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
         Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(db, current.File, ct));
         Console.WriteLine("V8_RISK_AUTH EXACT_DB_UNCHANGED NO_ADMISSIONS");
