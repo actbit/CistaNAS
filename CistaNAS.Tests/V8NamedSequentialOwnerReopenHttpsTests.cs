@@ -5511,9 +5511,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             return Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>()).AccessToken;
         }
 
-        AppDbContext Open() => new(new DbContextOptionsBuilder<AppDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Pooling=False",
-                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options);
+        AppDbContext Open()
+        {
+            var options = new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Pooling=False",
+                    sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+            // Normal resolved writer endpoints use this explicit database factory, not DI.
+            if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
+            return new AppDbContext(options.Options);
+        }
 
     }
 
