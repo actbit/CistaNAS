@@ -303,7 +303,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // namespace can fail closed instead of moving a newer tree.
                 string peerOld = Path.Combine(peer, oldParent), peerNew = Path.Combine(peer, newParent);
                 Assert.Equal(first, File.ReadAllBytes(Path.Combine(peerOld, name)));
-                Directory.Move(peerOld, peerNew);
+                Console.WriteLine("V8_RISK_NATIVE_FOLDER_CREATE FRESH_MOVER_START");
+                try { Directory.Move(peerOld, peerNew); }
+                catch (IOException)
+                {
+                    Console.WriteLine($"V8_RISK_NATIVE_FOLDER_CREATE FRESH_MOVER_FAILED OLD_EXISTS={Directory.Exists(peerOld)} NEW_EXISTS={Directory.Exists(peerNew)}");
+                    throw;
+                }
                 Assert.False(Directory.Exists(peerOld));
                 Assert.True(Directory.Exists(peerNew));
                 Assert.ThrowsAny<IOException>(() =>
