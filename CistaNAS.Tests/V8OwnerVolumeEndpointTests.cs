@@ -1264,7 +1264,42 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     using (var stillValidBearer = await recipientFiles.GetAsync(recipientFile + Query(2)))
                         Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
                     await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
-                    Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                    // Ordinary authenticated recipient voluntarily removes their
+                    // own delivered attachment. The owner and a stale epoch cannot
+                    // use this route to mutate the recipient's slot.
+                    string revokePath = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}?epoch=1";
+                    using (var wrongActor = await ownerFiles.DeleteAsync(revokePath))
+                        Assert.Equal(HttpStatusCode.NotFound, wrongActor.StatusCode);
+                    using (var wrongEpoch = await secondDevice.DeleteAsync(revokePath.Replace("epoch=1", "epoch=2")))
+                        Assert.Equal(HttpStatusCode.NotFound, wrongEpoch.StatusCode);
+                    using var secondTyped = new CistaNasV8SigningIdentityClient(origin, otherDeviceToken, NewHandler());
+                    var secondBinding = secondTyped.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(
+                        await secondTyped.GetOwnAsync()), deployment, recipientPin);
+                    var secondSlot = Assert.IsType<V8ReceiverSlotRegistration>(await secondTyped.ReadReceiverSlotAsync(secondBinding, slotId));
+                    var secondAttachment = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                        await secondTyped.ReadReceivedKeyAsync(secondBinding, expectedShare, secondSlot, ownerPin));
+                    using var heldRecipient = await secondTyped.OpenDeliveredRecipientFileAsync(secondBinding, secondAttachment,
+                        new(file.FileId, 2), new(file, 2), slotPassword, secondLifetime.Token, allowAuthenticatedRamCache: false);
+                    byte[] heldBytes = new byte[second.Length];
+                    Assert.Equal(heldBytes.Length, await heldRecipient.ReadAsync(0, heldBytes));
+                    Assert.Equal(second, heldBytes);
+                    var originalCount = await scopeDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == slotId).Select(x => x.VolumeCount).SingleAsync();
+                    var originalKeys = (await storage.ListAsync()).Order(StringComparer.Ordinal).ToArray();
+                    Assert.True(await secondTyped.RevokeReceivedVolumeAsync(secondBinding, secondAttachment, secondLifetime.Token));
+                    Assert.True(await secondTyped.RevokeReceivedVolumeAsync(secondBinding, secondAttachment, secondLifetime.Token));
+                    Assert.Equal(originalCount - 1, await scopeDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == slotId).Select(x => x.VolumeCount).SingleAsync());
+                    var revokedGrant = await scopeDb.Set<V8SlotVolume>().AsNoTracking().SingleAsync(x => x.SlotId == slotId && x.VolumeId == volume);
+                    Assert.True(revokedGrant.IsRevoked);
+                    Assert.Null(revokedGrant.SignedEnvelope);
+                    byte[] untouched = Enumerable.Repeat((byte)0xA6, 64).ToArray(), deniedBuffer = untouched.ToArray();
+                    var deniedRead = await Assert.ThrowsAsync<HttpRequestException>(async () =>
+                    {
+                        _ = await heldRecipient.ReadAsync(4096, deniedBuffer, secondLifetime.Token);
+                    });
+                    Assert.Equal(HttpStatusCode.NotFound, deniedRead.StatusCode);
+                    Assert.Equal(untouched, deniedBuffer);
+                    Assert.Equal(originalKeys, (await storage.ListAsync()).Order(StringComparer.Ordinal).ToArray());
+                    Console.WriteLine("V8_RISK_RECIPIENT_REVOKE ID=R-177 ACTUAL_HTTPS_DELETE REPLAY_IDEMPOTENT OWNER_WRONG_EPOCH_DENIED OLD_HANDLE_404_UNCHANGED QUOTA_ONCE OBJECT_KEYS_EXACT");
                     Assert.Empty((await FilePageAsync(recipientFiles)).Items);
                     Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
                     var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
@@ -1275,6 +1310,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await DeniedAsync(recipientFiles, recipientFile + Query(2), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
                     await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
+                    Console.WriteLine($"V8_RISK_RECIPIENT_REVOKE OWNER_FULL_SHA={Convert.ToHexString(SHA256.HashData(second))}");
                     var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
                     Assert.True(await new V8VolumeAuthorityStore(db).RetireAsync(deployment, volume, ownerId, 1));
                     await DeniedAsync(ownerFiles, ownerFile + Query(2), HttpStatusCode.NotFound);

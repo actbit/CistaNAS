@@ -150,18 +150,41 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         finally { db.Entry(link).State = EntityState.Detached; }
     }
 
-    internal async Task<bool> RevokeOwnAttachmentAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
+    internal Task<bool> RevokeOwnAttachmentAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
         Guid volumeId, CancellationToken ct = default)
+        => RevokeOwnAttachmentCoreAsync(deploymentId, authenticatedRecipientId, slotId, volumeId, null, ct);
+
+    // Only the recipient removes an attachment they own. The explicit epoch
+    // makes stale requests fail closed, and an exact revoked retry returns true
+    // without consuming a second quota slot.
+    internal Task<bool> RevokeOwnAttachmentAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
+        Guid volumeId, int expectedEpoch, CancellationToken ct = default)
+        => expectedEpoch < 1 ? Task.FromResult(false)
+            : RevokeOwnAttachmentCoreAsync(deploymentId, authenticatedRecipientId, slotId, volumeId, expectedEpoch, ct);
+
+    private async Task<bool> RevokeOwnAttachmentCoreAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
+        Guid volumeId, int? expectedEpoch, CancellationToken ct)
     {
         RequireIdentity(authenticatedRecipientId);
+        if (deploymentId == Guid.Empty || slotId == Guid.Empty || volumeId == Guid.Empty) return false;
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        var slot = db.V8VolumeSlots.Where(s => s.DeploymentId == deploymentId && s.SlotId == slotId && s.RecipientId == authenticatedRecipientId
-            && s.VolumeCount > 0);
-        if (await slot.ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount - 1), ct) != 1)
-            return false;
+        var slot = db.V8VolumeSlots.Where(s => s.DeploymentId == deploymentId && s.SlotId == slotId && s.RecipientId == authenticatedRecipientId);
 
-        int revoked = await db.Set<V8SlotVolume>()
-            .Where(v => v.SlotId == slotId && v.VolumeId == volumeId && !v.IsRevoked)
+        // Serialize with all attachment changes using the slot authority row,
+        // before inspecting the grant. SQLite and PostgreSQL both hold the row
+        // until commit. Do not free capacity or remove any content object.
+        if (await slot.ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount), ct) != 1)
+            return false;
+        var grants = db.Set<V8SlotVolume>().Where(v => v.SlotId == slotId && v.VolumeId == volumeId);
+        if (expectedEpoch is int epoch) grants = grants.Where(v => v.Epoch == epoch);
+        var grant = await grants.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (grant is null) return false;
+        if (grant.IsRevoked) return expectedEpoch.HasValue && grant.SignedEnvelope is null;
+        if (grant.SignedEnvelope is null) return false;
+        if (await slot.Where(s => s.VolumeCount > 0)
+            .ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount - 1), ct) != 1)
+            return false;
+        int revoked = await grants.Where(v => !v.IsRevoked && v.SignedEnvelope != null)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.IsRevoked, true)
                 .SetProperty(v => v.SignedEnvelope, (byte[]?)null), ct);
         if (revoked != 1) return false;
