@@ -63,6 +63,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
+    internal static bool CapacityRaceRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CAPACITY_RACE") == "1";
+    private int? capacityRaceWinnerSeed;
     internal static int PracticalRoots
     {
         get
@@ -76,6 +78,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (V8StockPgNativeGuiQualification.NativeTruncateRequested) return 6;
             if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
 #endif
+            if (CapacityRaceRequested) return 3;
             return 8;
         }
     }
@@ -1743,7 +1746,67 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             using var waitingDraft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
                 enrollment.Card, "prepared-before-capacity-filled.bin", 1, null, null, 0, key, waitingSigner, ct, ct);
             Assert.Equal(writes, observed.Writes);
-            for (int n = 0; n < PracticalRoots - 2; n++)
+            if (CapacityRaceRequested)
+            {
+                Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                    && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                Assert.Equal(3, PracticalRoots);
+                var oneLeft = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                    await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+                Assert.Equal(1, oneLeft.AvailableInitialRoots);
+                using var raceWire = new MixedWriterObserver(trust());
+                using var peer = new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), raceWire);
+                var peerSession = peer.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await peer.GetOwnAsync(ct)), _deployment, pin);
+                var (name, length, seed, generation) = SmallFile(0);
+                using var signerA = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, session.Pin);
+                using var signerB = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, peerSession.Pin);
+                using var a = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume, enrollment.Card,
+                    name, length, null, null, 0, key, signerA, ct, ct);
+                using var b = await peer.PrepareNormalOwnerStreamWithCryptoAsync(peerSession, volume, enrollment.Card,
+                    name, length, null, null, 0, key, signerB, ct, ct);
+                Assert.NotEqual(a.Target.File.FileId, b.Target.File.FileId);
+                Assert.NotEqual(a.Operation, b.Operation);
+                // Both actual normal begin requests pass their independent
+                // client preflight before either reaches the server.
+                int atGate = 0;
+                var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                async Task BothBegin(CancellationToken stop)
+                {
+                    if (Interlocked.Increment(ref atGate) == 2) gate.TrySetResult();
+                    await gate.Task.WaitAsync(TimeSpan.FromSeconds(20), stop);
+                }
+                observed.BeforeBegin = BothBegin;
+                raceWire.BeforeBegin = BothBegin;
+                using var bodyA = new PatternSource(length, seed, generation);
+                using var bodyB = new PatternSource(length, seed + 89, generation);
+                V8PinnedReadScope? resultA = null, resultB = null;
+                int stagesA = observed.Stages, stagesB = raceWire.Stages;
+                async Task<Exception?> SaveA() => await Record.ExceptionAsync(async () => { resultA = await a.SaveAsync(bodyA, ct); });
+                async Task<Exception?> SaveB() => await Record.ExceptionAsync(async () => { resultB = await b.SaveAsync(bodyB, ct); });
+                var errors = await Task.WhenAll(SaveA(), SaveB());
+                Assert.Equal(2, atGate);
+                Assert.True((resultA is not null) != (resultB is not null));
+                bool aWon = resultA is not null;
+                var winner = aWon ? a : b;
+                var loser = aWon ? b : a;
+                Assert.Null(errors[aWon ? 0 : 1]);
+                Assert.True(errors[aWon ? 1 : 0] is HttpRequestException or InvalidDataException or V8InitialCapacityException);
+                Assert.Equal(winner.Target, aWon ? resultA : resultB);
+                Assert.Equal(length, aWon ? bodyA.BytesRead : bodyB.BytesRead);
+                Assert.Equal(0, aWon ? bodyB.BytesRead : bodyA.BytesRead);
+                Assert.Equal(0, aWon ? raceWire.Stages - stagesB : observed.Stages - stagesA);
+                Assert.False(loser.CanConfirmFinal);
+                await using (var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options))
+                {
+                    Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == loser.Operation, ct));
+                    Assert.Equal(1L, (await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r => r.SaveId == winner.Operation, ct)).CompletedGeneration);
+                }
+                capacityRaceWinnerSeed = aWon ? seed : seed + 89;
+                Console.WriteLine($"V8_RISK_CAPACITY_RACE ID=R-073 R-082 TWO_REAL_BEGIN SAME_NAME_DISTINCT_IDS ONE_WINNER LOSER_HTTP={(aWon ? raceWire.LastBeginStatus : observed.LastBeginStatus)} SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT");
+            }
+            else for (int n = 0; n < PracticalRoots - 2; n++)
             {
                 var (name, length, seed, generation) = SmallFile(n);
                 using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
@@ -1839,6 +1902,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
         string restoredSha = Convert.ToHexString(hash.GetHashAndReset());
         Assert.Equal(practicalSha, restoredSha);
+        if (CapacityRaceRequested) Console.WriteLine($"V8_RISK_CAPACITY_RACE INDEPENDENT_RESTORE_COUNT={PracticalRoots} FULL_SHA={restoredSha}");
         Console.WriteLine($"V8_MIXED_PRACTICAL_RETAINED COUNT={PracticalRoots} SPARSE_G3_ONE_CHANGED FULL_SHA={restoredSha}");
     }
 
@@ -1896,10 +1960,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
-    private static (string Name, int Length, int Seed, int Generation) SmallFile(int n)
-        => ($"mixed-practical-{n:D2}.bin", 4096 + n, 103 + n, 1);
+    private (string Name, int Length, int Seed, int Generation) SmallFile(int n)
+        => ($"mixed-practical-{n:D2}.bin", 4096 + n, n == 0 && capacityRaceWinnerSeed is int seed ? seed : 103 + n, 1);
 
-    private static IEnumerable<(string Name, int Length, int Seed, int Generation)> PracticalFiles()
+    private IEnumerable<(string Name, int Length, int Seed, int Generation)> PracticalFiles()
     {
         yield return (LargeName, LargeLength, 73, 3);
         for (int n = 0; n < PracticalRoots - 2; n++) yield return SmallFile(n);
@@ -1968,6 +2032,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
+        internal Func<CancellationToken, Task>? BeforeBegin;
         internal Func<Task>? AfterFirstStage;
         internal string? LastReadLease;
         private V8FileDekContext? replayFile;
@@ -1996,6 +2061,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 Writes++;
                 if (request.RequestUri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal)) Stages++;
+            }
+            if (BeforeBegin is { } gate && request.Method == HttpMethod.Post
+                && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal))
+            {
+                BeforeBegin = null;
+                await gate(ct);
             }
             if (replayFile is { } f && request.Method == HttpMethod.Post && request.RequestUri is { } uri
                 && uri.IsLoopback && uri.Scheme == "https" && uri.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(f), StringComparison.Ordinal))
