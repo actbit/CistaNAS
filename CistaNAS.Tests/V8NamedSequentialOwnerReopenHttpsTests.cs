@@ -99,7 +99,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     [V8SameMountLinuxFact] public Task NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
-            resolvedStreams: true, normalResolvedWire: true);
+            resolvedStreams: true, normalResolvedWire: true,
+            sqliteReplayRisk: Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_REPLAY") == "1");
 
     [V8SameMountLinuxFact] public Task OwnersResolveLiveInitialAndContinuationScopesThroughG3()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true, resolvedStreams: true);
@@ -223,7 +224,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         string ReceiverName, V8SlotSignerPin ReceiverPin, Guid SlotId, byte[] SlotPassword, V8ContactIdentityCard OwnerCard,
         int Phase, CancellationToken Stop);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null, bool sqliteReplayRisk = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -1513,6 +1514,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             const long streamLength = 9L * 1024 * 1024 + 37;
             const string streamPath = "stream-parent/large-initial.bin";
             byte[]? overlayOracle = initialOverlay ? new byte[streamLength] : null;
+            byte[]? replayG1 = null, replayG2 = null;
+            Guid replayG2Save = Guid.Empty;
             const string secondOverlayPath = "stream-parent/second-overlay.bin";
             const int secondOverlayLength = 2 * 1024 * 1024 + 13;
             byte[]? secondOverlayOracle = initialMultiOverlay ? new byte[secondOverlayLength] : null;
@@ -1535,7 +1538,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var wire = new ObserveInitialStream(TrustLoopback(), InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open) : null;
+                if (sqliteReplayRisk)
+                    Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
+                var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
                 Uri clientOrigin = normalResolvedWire ? new UriBuilder(Origin(writing)) { Host = "localhost" }.Uri : Origin(writing);
                 async Task<string> LoginClientOriginAsync(string account)
                 {
@@ -1752,6 +1758,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(generation + 2, listing.CatalogRevision);
                             Assert.Equal(new V8PinnedReadScope(target.File, generation),
                                 Assert.Single(listing.Entries.Where(e => e.RelativePath == streamPath)).FileScope);
+                            if (sqliteReplayRisk && generation == 1)
+                            {
+                                replayG1 = overlayOracle!.ToArray();
+                                replayG2 = replayG1.ToArray();
+                                nextG2.CopyTo(replayG2, checked((int)nextOffset));
+                                replayObserver!.Arm(target.File);
+                            }
+                            if (sqliteReplayRisk && generation == 2)
+                                replayG2Save = replayObserver!.Finish();
                             if (generation == 2 && resolvedStreams)
                             {
                                 var g3Cap = await client.ReadPrivateDifferentialWriteCapabilityAsync(session, volume, login.Token, target.File, resolvedScope: true);
@@ -2277,7 +2292,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var cuts = new[] { new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, finalCut), ownerPin),
                     new V8QuiescedLocalPair.VolumeCut(new(deployment, otherResolvedVolume, 1, 0), otherPin!) };
                 var reports = await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(root.FullName, "src.sqlite"),
-                    Path.Combine(root.FullName, "objects"), pair, cuts, login.Token);
+                    Path.Combine(root.FullName, "objects"), pair, cuts, login.Token, includeRetainedDeltaHistory: sqliteReplayRisk);
                 Assert.Equal(reports, await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, cuts, login.Token));
             }
@@ -2323,6 +2338,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 var ownerList = Assert.IsType<V8VerifiedNamespace>(await owned.ListVerifiedOwnerNamespaceAsync(ownerSession,
                     ownerEnrollment.Card, volume, 1, ownerGroup, login.Token));
+                if (sqliteReplayRisk)
+                {
+                    Assert.NotEqual(Guid.Empty, replayG2Save);
+                    var replayCuts = new[] { new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, finalCut), ownerPin),
+                        new V8QuiescedLocalPair.VolumeCut(new(deployment, otherResolvedVolume, 1, 0), otherPin!) };
+                    await using var replayDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                        $"Data Source={Path.Combine(work, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                    var currentObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory));
+                    var historyObjects = new LocalStorageProvider(Path.Combine(pair, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
+                    var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(replayDb, currentObjects, historyObjects,
+                        replayCuts, V8PairVerificationBudget.Default, login.Token);
+                    await VerifySqliteReplayHistoryAsync(replayDb, currentObjects, historyObjects, history.Keys, storage, finalTarget,
+                        replayG2Save, ownerPin, ownerEnrollment.Card, ownerGroup, replayG1!, replayG2!, login.Token);
+                }
                 using var recipient = new CistaNasV8SigningIdentityClient(Origin(restored), await LoginAsync(restored, receiver), TrustLoopback());
                 var recipientSession = recipient.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await recipient.GetOwnAsync()), deployment, recipientPin);
                 var registered = Assert.IsType<V8ReceiverSlotRegistration>(await recipient.ReadReceiverSlotAsync(recipientSession, slot));
@@ -5538,6 +5567,227 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
             }
             return response;
+        }
+    }
+
+    private static async Task VerifySqliteReplayHistoryAsync(AppDbContext db, IStorageProvider currentObjects,
+        IStorageProvider historyObjects, IReadOnlySet<string> historyKeys, IStorageProvider live, V8PinnedReadScope scope,
+        Guid save, V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] group, byte[] expectedG1, byte[] expectedG2, CancellationToken ct)
+    {
+        Assert.Equal(3L, scope.ContentGeneration);
+        var f = scope.File;
+        var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+            .SingleAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct);
+        Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
+        var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(db, f, initial!, pin, card, ct));
+        var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(db, scope, pin.UserId, ct));
+        var anchor = Assert.Single(await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.Committed).ToArrayAsync(ct));
+        Assert.Equal(save, anchor.BaselineSaveId);
+        var prior = Assert.Single(await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == save).ToArrayAsync(ct));
+        Assert.Equal(1L, prior.ExpectedGeneration);
+        var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == save)
+            .OrderBy(r => r.Ordinal).ToArrayAsync(ct);
+        Assert.Equal(E2eeCrypto.ComputeChunkCount(expectedG2.LongLength, 1048576), rows.Length);
+        var receipt = Assert.Single(await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+            r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == save).ToArrayAsync(ct));
+        Assert.Equal(2L, receipt.CompletedGeneration);
+        var g2 = new V8SequentialReservation(new(f, 2), prior.SaveId, prior.ExpectedPlaintextLength, 1048576);
+        await Verify(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, expectedG1, 1);
+        await Verify(g2, anchor.BaselineEncryptedMetadata, delta.Intent.Dek,
+            rows.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), expectedG2, 2);
+        string prefix = FormattableString.Invariant($"v8/sequential-objects/{f.DeploymentId:N}/{f.VolumeId:N}/{f.FileId:N}/{f.KeyEpoch}/{save:N}/");
+        Assert.Equal(rows.Select(r => V8SequentialStagingService.ObjectKey(g2, r.Ordinal)).Order(StringComparer.Ordinal).ToArray(),
+            (await live.ListAsync(null, ct)).Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray());
+        Console.WriteLine($"V8_RISK_SQLITE_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS={rows.Length} RETAINED_G1_G2");
+        async Task Verify(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
+            IReadOnlyList<V8SequentialObject> objects, byte[] expected, int generation)
+        {
+            var layout = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, group,
+                objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+            using var reader = V8PinnedFileReader.Open(reservation.Target, layout, group, async (request, destination, token) =>
+            {
+                string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                var provider = historyKeys.Contains(key) ? historyObjects : currentObjects;
+                byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(key, token));
+                body.AsSpan().CopyTo(destination.Span); return new(request, body.Length);
+            }, ct);
+            Assert.Equal(expected.LongLength, reader.Length);
+            byte[] actual = new byte[expected.Length];
+            for (int offset = 0; offset < actual.Length;)
+            {
+                int read = await reader.ReadAsync(offset, actual.AsMemory(offset), ct);
+                Assert.InRange(read, 1, actual.Length - offset); offset += read;
+            }
+            Assert.Equal(expected, actual);
+            Console.WriteLine($"V8_RISK_SQLITE_REPLAY_RESTORED_G{generation} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+        }
+    }
+
+    // Reuse the same real-request fault sequence as the hosted PG/Seaweed
+    // qualification, with an independently opened SQLite context.
+    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open) : DelegatingHandler(inner)
+    {
+        private V8FileDekContext? replayFile;
+        private Guid replaySave;
+        private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        private int stageAttempts, finalAttempts;
+        internal void Arm(V8FileDekContext file)
+        {
+            Assert.Null(replayFile);
+            replayFile = file;
+        }
+        internal Guid Finish()
+        {
+            Assert.Equal(2, stageAttempts); Assert.Equal(2, finalAttempts);
+            Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
+            replayFile = null;
+            Console.WriteLine("V8_RISK_SQLITE_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
+            return replaySave;
+        }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (replayFile is { } f && request.Method == HttpMethod.Post && request.RequestUri is { } uri
+                && uri.IsLoopback && uri.Scheme == "https"
+                && uri.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(f), StringComparison.Ordinal))
+            {
+                if (uri.AbsolutePath.Contains("/stage/", StringComparison.Ordinal) && uri.AbsolutePath.EndsWith("/0", StringComparison.Ordinal))
+                {
+                    Assert.True(Guid.TryParse(uri.AbsolutePath.Split('/')[^2], out Guid save));
+                    Assert.NotEqual(Guid.Empty, save);
+                    if (replaySave == Guid.Empty) replaySave = save;
+                    Assert.Equal(replaySave, save);
+                    return await ReplayStageAsync(request, f, ct);
+                }
+                if (uri.AbsolutePath.EndsWith("/final-compact", StringComparison.Ordinal))
+                    return await ReplayFinalAsync(request, f, ct);
+            }
+            return await base.SendAsync(request, ct);
+        }
+
+        private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
+        {
+            byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
+            try
+            {
+                byte[] digest = SHA256.HashData(bytes);
+                if (++stageAttempts == 1)
+                {
+                    stageSha = digest;
+                    using var acknowledged = await base.SendAsync(request, ct);
+                    Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
+                    stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                    await AssertGenerationAsync(file, 1, ct);
+                    byte[] changed = bytes.ToArray(); changed[changed.Length / 2] ^= 1;
+                    try
+                    {
+                        // Correct digest but different body at the bound ordinal.
+                        using var different = Copy(request, changed, sha: Convert.ToHexString(SHA256.HashData(changed)));
+                        using var conflict = await base.SendAsync(different, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.Conflict, conflict.StatusCode);
+                        Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-093 HTTP=409 DIFFERENT_IMMUTABLE_ORDINAL_REJECTED");
+                        // Body and original digest disagree.
+                        using var wrongHash = Copy(request, changed, sha: Convert.ToHexString(digest));
+                        using var mismatch = await base.SendAsync(wrongHash, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.Conflict, mismatch.StatusCode);
+                        Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-312 HTTP=409 WRONG_CIPHER_SHA_REJECTED");
+                        // Exact body sent to an unreserved save ID cannot stage.
+                        var wrongId = new Uri(request.RequestUri!.AbsoluteUri.Replace(replaySave.ToString("N"), Guid.NewGuid().ToString("N"), StringComparison.Ordinal));
+                        Assert.NotEqual(request.RequestUri, wrongId);
+                        using var wrongSave = Copy(request, bytes, wrongId, Convert.ToHexString(digest));
+                        using var missing = await base.SendAsync(wrongSave, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+                        Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-094 HTTP=404 WRONG_SAVE_ID_REJECTED");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(changed); }
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertOrdinalAsync(file, digest, ct);
+                    // Transport lost the acknowledgement after the real server wrote.
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost stage acknowledgement");
+                }
+                Assert.Equal(2, stageAttempts); Assert.Equal(stageSha, digest);
+                var response = await base.SendAsync(request, ct);
+                Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(stageReceipt, await response.Content.ReadAsByteArrayAsync(ct));
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-092 SAME_CIPHER_SAME_RECEIPT ONE_ORDINAL");
+                return response;
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+
+        private async Task<HttpResponseMessage> ReplayFinalAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
+        {
+            byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
+            var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var intent = Assert.IsType<V8SequentialCompactFinal>(JsonSerializer.Deserialize<V8SequentialCompactFinal>(bytes, options));
+            Assert.Equal(replaySave, intent.Reservation.SaveId);
+            Assert.Equal(2, intent.Reservation.Target.ContentGeneration);
+            byte[] changed = intent.IntentSha256.ToArray(); changed[0] ^= 1;
+            byte[] bad = JsonSerializer.SerializeToUtf8Bytes(intent with { IntentSha256 = changed }, options);
+            if (++finalAttempts == 1)
+            {
+                finalWire = SHA256.HashData(bytes);
+                using (var mismatch = Copy(request, bad))
+                using (var denied = await base.SendAsync(mismatch, ct))
+                    Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
+                await AssertGenerationAsync(file, 1, ct);
+                using var acknowledged = await base.SendAsync(request, ct);
+                Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
+                finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                await AssertGenerationAsync(file, 2, ct);
+                // Exact real commit has happened; only caller's acknowledgement is lost.
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
+            }
+            Assert.Equal(2, finalAttempts); Assert.Equal(finalWire, SHA256.HashData(bytes));
+            var response = await base.SendAsync(request, ct);
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(finalReceipt, await response.Content.ReadAsByteArrayAsync(ct));
+            using (var mismatch = Copy(request, bad))
+            using (var denied = await base.SendAsync(mismatch, ct))
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
+            await AssertGenerationAsync(file, 2, ct);
+            Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-090 RESPONSE_LOST_G2_ONCE SAME_EXACT_RECEIPT");
+            Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-096 DUPLICATE_FINAL_SAME_RECEIPT");
+            Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-097 MISMATCH_BEFORE_AND_AFTER_HTTP409 EXACT_RECEIPT_RETAINED");
+            return response;
+        }
+
+        private static HttpRequestMessage Copy(HttpRequestMessage original, byte[] bytes, Uri? uri = null, string? sha = null)
+        {
+            var copy = new HttpRequestMessage(original.Method, uri ?? original.RequestUri)
+            { Version = original.Version, VersionPolicy = original.VersionPolicy, Content = new ByteArrayContent(bytes) };
+            foreach (var header in original.Headers) copy.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            foreach (var header in original.Content!.Headers)
+                if (!header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                    copy.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            if (sha is not null)
+            {
+                copy.Headers.Remove("X-Sequential-Cipher-Sha256");
+                copy.Headers.Add("X-Sequential-Cipher-Sha256", sha);
+            }
+            return copy;
+        }
+        private async Task AssertGenerationAsync(V8FileDekContext f, long expected, CancellationToken ct)
+        {
+            await using var db = open();
+            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+                .SingleAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct);
+            Assert.Equal(expected, row.Generation);
+            var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking()
+                .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave).ToArrayAsync(ct);
+            if (expected == 1) Assert.Empty(receipts);
+            else Assert.Equal(2L, Assert.Single(receipts).CompletedGeneration);
+        }
+        private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
+        {
+            await using var db = open();
+            var ordinal = Assert.Single(await db.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave && r.Ordinal == 0).ToArrayAsync(ct));
+            Assert.Equal(digest, ordinal.CiphertextSha256);
         }
     }
 
