@@ -1538,7 +1538,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects")) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
@@ -5736,7 +5736,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     // Reuse the same real-request fault sequence as the hosted PG/Seaweed
     // qualification, with an independently opened SQLite context.
-    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects) : DelegatingHandler(inner)
+    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -5745,6 +5745,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         private HttpRequestMessage? heldOrdinal;
         private V8SequentialObject? heldObject;
         private bool sawOutOfOrder, rejectedMissing;
+        private static bool LocalFaultRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_LOCAL_FAULTS") == "1";
         private static bool OrdinalRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_ORDINALS") == "1";
         protected override void Dispose(bool disposing)
         {
@@ -5869,6 +5870,81 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             return (dbSha, objectsSha);
         }
 
+        private async Task RejectActualLocalWritesAsync(HttpRequestMessage request, V8FileDekContext file,
+            byte[] bytes, byte[] digest, CancellationToken ct)
+        {
+            Assert.True(OperatingSystem.IsLinux()
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var reservation = new V8SequentialReservation(new(file, 2), replaySave, 9L * 1024 * 1024 + 37, 1048576);
+            string key = V8SequentialStagingService.ObjectKey(reservation, 0);
+            string root = Path.GetFullPath(objectsRoot) + Path.DirectorySeparatorChar;
+            string path = Path.GetFullPath(Path.Combine(root, key));
+            Assert.StartsWith(root, path);
+            string parent = Path.GetDirectoryName(path)!;
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Directory.CreateDirectory(parent);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+            UnixFileMode originalMode = File.GetUnixFileMode(parent);
+            string originalObjects = (await CaptureOrdinalCutAsync(ct)).Objects;
+
+            async Task RejectStage(string risk, string fault)
+            {
+                int status = 0;
+                try
+                {
+                    using var faulted = Copy(request, bytes);
+                    using var response = await base.SendAsync(faulted, ct);
+                    Assert.False(response.IsSuccessStatusCode);
+                    status = (int)response.StatusCode;
+                }
+                catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertStagedCountAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                await using var db = open();
+                var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                Assert.Null(admission.ReadyCommitSha256);
+                Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                Console.WriteLine($"V8_RISK_SQLITE_LOCAL ID={risk} FAULT={fault} CLIENT_STATUS={status} G1_CURRENT ORDINAL_BOUND NO_READY_NO_RECEIPT");
+            }
+
+            // Restrict a new empty, exact per-save fixture directory only.
+            // The non-root hosted server then encounters the actual OS denial.
+            try
+            {
+                File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                Assert.Throws<UnauthorizedAccessException>(() =>
+                {
+                    using var unexpected = new FileStream(Path.Combine(parent, "permission-probe"), FileMode.CreateNew, FileAccess.Write);
+                });
+                await RejectStage("R-104 R-119", "LOCAL_PERMISSION_DENIED");
+            }
+            finally { File.SetUnixFileMode(parent, originalMode); }
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+
+            // A temporary path obstruction is a real local I/O failure, not
+            // an artificial successful stage or a destructive disk-fill test.
+            Directory.Delete(parent, recursive: false);
+            try
+            {
+                await File.WriteAllTextAsync(parent, "isolated synthetic obstruction", ct);
+                Assert.ThrowsAny<IOException>(() => Directory.CreateDirectory(parent));
+                await RejectStage("R-105", "LOCAL_TEMPORARY_IO_FAILURE");
+            }
+            finally
+            {
+                if (File.Exists(parent)) File.Delete(parent);
+                Directory.CreateDirectory(parent);
+                File.SetUnixFileMode(parent, originalMode);
+            }
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+            Console.WriteLine($"V8_RISK_SQLITE_LOCAL EXACT_OBJECTS_SHA={originalObjects} SAME_CIPHERTEXT_RETRY");
+        }
+
         private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
         {
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
@@ -5901,6 +5977,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         await AssertStagedCountAsync(file, 0, ct);
                         Console.WriteLine($"V8_RISK_SQLITE_INTERRUPTION ID=R-087 DECLARED={bytes.Length} WRITTEN={shortBody.WrittenBytes} NO_ORDINAL G1_CURRENT");
                     }
+                    if (LocalFaultRisk)
+                        await RejectActualLocalWritesAsync(request, file, bytes, digest, ct);
                     using var acknowledged = await base.SendAsync(request, ct);
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
