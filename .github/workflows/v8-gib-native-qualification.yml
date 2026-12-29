@@ -494,6 +494,13 @@ jobs:
             grep -E 'V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE=[0-9a-f]{32} G2' artifacts/test-results/pg-mixed-linux-native-gui.trx
             grep -E 'V8_RISK_NATIVE_PINNED_READ G1=[0-9A-F]{64} NEW_G2=[0-9A-F]{64} BYTES=17825829' artifacts/test-results/pg-mixed-linux-native-gui.trx
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-mixed-backup-half-missing ]]; then
+            CISTANAS_QA_SQLITE_MIXED_GUARD=1 dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
+              --filter "FullyQualifiedName=CistaNAS.StorageTests.V8UnsupportedMixedSqliteGuardTests.StockSqliteMixedProfileRefusesBeforeChangesAndOrdinaryV7CopyRestores" \
+              --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-mixed-unsupported.trx" --results-directory artifacts/test-results
+            for missing in NEITHER V7_LOCATION V8_LOCATION; do
+              grep -F "V8_RISK_SQLITE_MIXED_UNSUPPORTED CONFIG=$missing STOCK_STARTUP_REFUSED NO_LISTENER DB_AND_ALL_FILES_BYTES_EXACT" artifacts/test-results/sqlite-mixed-unsupported.trx
+            done
+            grep -E 'V8_RISK_SQLITE_MIXED_UNSUPPORTED INDEPENDENT_ORDINARY_V7 FULL_SHA=[0-9A-F]{64} SOURCE_DB_AND_ALL_FILES_EXACT' artifacts/test-results/sqlite-mixed-unsupported.trx
             for risk in R-127 R-128; do
               grep -F "V8_RISK_MIXED_BACKUP_HALF ID=${risk} INCOMPLETE_INDEPENDENT_PAIR_CLOSE_REFUSED ACTIVE_CLAIM_AND_DB_AND_BOTH_OBJECT_SETS_EXACT" artifacts/test-results/pg-stock-gib-native.trx
             done
