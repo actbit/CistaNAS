@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-native-pinned-read, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-s3-errors, test/v8-risk-recipient-revoke-pg, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,8 @@ jobs:
       matrix:
         profile: ${{ fromJSON(github.ref == 'refs/heads/test/v8-risk-db-faults-combined' && '["sqlite-faults-combined","pg-readonly","pg-postcommit","s3-capacity"]' || '["original"]') }}
     env:
-      QA_REF: ${{ matrix.profile == 'original' && github.ref || format('refs/heads/test/v8-risk-{0}', matrix.profile) }}
+      QA_REF: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && 'refs/heads/test/v8-risk-s3-capacity' || (matrix.profile == 'original' && github.ref || format('refs/heads/test/v8-risk-{0}', matrix.profile)) }}
+      CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && '1' || '0' }}
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
     runs-on: ubuntu-24.04
     timeout-minutes: 200
@@ -376,19 +377,25 @@ jobs:
           export CISTANAS_QA_PG_LINUX_DENSE=1
           export CISTANAS_QA_PG_LINUX_GIB=1
           pages=1024 bytes=1073741824 candidates=2048
-          if [[ "$QA_REF" == refs/heads/test/v8-risk-two-gib ]]; then
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-writer-page-profile ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB
+            pages=96 bytes=100663296 candidates=128
+            export CISTANAS_QA_PG_DENSE_HTTP_PROFILE=1
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB
             export CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES=1
             pages=96 bytes=100663296 candidates=128
-          elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-random || "$QA_REF" == refs/heads/test/v8-risk-native-truncate || "$QA_REF" == refs/heads/test/v8-risk-native-handles || "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical || "$QA_REF" == refs/heads/test/v8-risk-native-open-move ]]; then
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-random || "$QA_REF" == refs/heads/test/v8-risk-native-truncate || "$QA_REF" == refs/heads/test/v8-risk-native-handles || "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical || "$QA_REF" == refs/heads/test/v8-risk-native-open-move || "$QA_REF" == refs/heads/test/v8-risk-native-conflict ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             if [[ "$QA_REF" == refs/heads/test/v8-risk-native-truncate ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_TRUNCATE=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-handles ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_HANDLES=1
+            elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-conflict ]]; then
+              export CISTANAS_QA_PG_LINUX_RISK_CONFLICT=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-open-move ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_OPEN_MOVE=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical ]]; then
@@ -501,8 +508,12 @@ jobs:
             grep -E 'V8_RISK_RECIPIENT_REVOKE_PG INDEPENDENT_RESTORE REVOKED_SLOT_DENIED ORIGINAL_SLOT_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-capacity ]]; then
             grep -E 'V8_RISK_S3_CAPACITY ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP=[0-9]+/[0-9]+ OLD_G1 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA=[0-9A-F]{64} OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+            if [[ "$CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL" == 1 ]]; then
+              grep -E 'V8_RISK_S3_CAPACITY_INITIAL ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP=[0-9]+/[0-9]+ NO_DESCRIPTOR_NO_NAME_HTTP404 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA=[0-9A-F]{64} OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+              grep -F 'V8_RISK_S3_CAPACITY_INITIAL EXACT_CIPHERTEXT_RETRY G1_ONE_DESCRIPTOR_ONE_NAME_ONE_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
+            fi
             grep -E 'V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2_AND_CURRENT_G3' artifacts/test-results/pg-stock-gib-native.trx
-          elif [[ "$QA_REF" != refs/heads/test/v8-risk-native-random && "$QA_REF" != refs/heads/test/v8-risk-native-truncate && "$QA_REF" != refs/heads/test/v8-risk-native-handles && "$QA_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$QA_REF" != refs/heads/test/v8-risk-native-identical && "$QA_REF" != refs/heads/test/v8-risk-native-open-move && "$QA_REF" != refs/heads/test/v7-risk-native-boundaries && "$QA_REF" != refs/heads/test/v8-risk-malformed-http && "$QA_REF" != refs/heads/test/v8-risk-replay-http && "$QA_REF" != refs/heads/test/v8-risk-interruption-http && "$QA_REF" != refs/heads/test/v8-risk-communication-combined && "$QA_REF" != refs/heads/test/v8-risk-concurrent-read && "$QA_REF" != refs/heads/test/v8-risk-owner-read-lease && "$QA_REF" != refs/heads/test/v8-risk-root-boundary && "$QA_REF" != refs/heads/test/v8-risk-ordinal-order && "$QA_REF" != refs/heads/test/v8-risk-ordinal-digest-pg && "$QA_REF" != refs/heads/test/v8-risk-capacity-race && "$QA_REF" != refs/heads/test/v8-risk-stock-s3 ]]; then
+          elif [[ "$QA_REF" != refs/heads/test/v8-risk-native-random && "$QA_REF" != refs/heads/test/v8-risk-native-truncate && "$QA_REF" != refs/heads/test/v8-risk-native-handles && "$QA_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$QA_REF" != refs/heads/test/v8-risk-native-identical && "$QA_REF" != refs/heads/test/v8-risk-native-open-move && "$QA_REF" != refs/heads/test/v8-risk-native-conflict && "$QA_REF" != refs/heads/test/v7-risk-native-boundaries && "$QA_REF" != refs/heads/test/v8-risk-malformed-http && "$QA_REF" != refs/heads/test/v8-risk-replay-http && "$QA_REF" != refs/heads/test/v8-risk-interruption-http && "$QA_REF" != refs/heads/test/v8-risk-communication-combined && "$QA_REF" != refs/heads/test/v8-risk-concurrent-read && "$QA_REF" != refs/heads/test/v8-risk-owner-read-lease && "$QA_REF" != refs/heads/test/v8-risk-root-boundary && "$QA_REF" != refs/heads/test/v8-risk-ordinal-order && "$QA_REF" != refs/heads/test/v8-risk-ordinal-digest-pg && "$QA_REF" != refs/heads/test/v8-risk-capacity-race && "$QA_REF" != refs/heads/test/v8-risk-stock-s3 ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
             grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
@@ -605,6 +616,27 @@ jobs:
             done
             for marker in V8_RISK_OPEN_WRITER_RENAME_DIRTY_FLUSH_NEW_NAME_ONLY V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED; do
               grep -F "$marker" artifacts/test-results/pg-mixed-linux-native-gui.trx
+            done
+          fi
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-writer-page-profile ]]; then
+            grep -F 'V8_RISK_DENSE_HTTP_PROFILE PAGE_ALIGNED_BASELINE_FETCH_COUNT=95' artifacts/test-results/pg-stock-gib-native.trx
+          fi
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-native-conflict ]]; then
+            for risk in 068 069; do
+              for iteration in 0 1 2; do
+                grep -E "V8_RISK_RANDOM_NATIVE ID=R-${risk} ITERATION=${iteration} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-mixed-linux-native-gui.trx
+              done
+              for generation in 1 2 3; do
+                grep -E "V8_RISK_RANDOM_RESTORED ID=R-${risk} GENERATION=${generation} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+              done
+              grep -E "V8_RISK_RANDOM_HTTPS ID=R-${risk} GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+            done
+            for pair in 068:1 069:1; do
+              grep -E "V8_RISK_RANDOM_CHANGED ID=R-${pair%:*} ORDINALS=${pair#*:}$" artifacts/test-results/pg-stock-gib-native.trx
+            done
+            for risk in 068 069; do
+              grep -E "V8_RISK_NATIVE_CONCURRENT ID=R-${risk} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA=[0-9A-F]{64} FRESH_PEER_REMOUNT" artifacts/test-results/pg-mixed-linux-native-gui.trx
+              grep -F "V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-${risk} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION" artifacts/test-results/pg-stock-gib-native.trx
             done
           fi
           if [[ "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical ]]; then

@@ -46,6 +46,92 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     }
 
     // Only invoked from the explicit disposable native GUI risk profile.
+    private static bool NativeConcurrentRiskRequested =>
+        Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_CONFLICT") == "1";
+
+    private static byte[] NativeConcurrentOracle(int id, int generation)
+    {
+        const int page = 1048576;
+        byte[] bytes = new byte[2 * page + 1];
+        for (int n = 0; n < bytes.Length; n++)
+            bytes[n] = unchecked((byte)(n * 37 + (n >> 11) * 19 + id * 13 + 7));
+        if (generation >= 2) bytes[12345] ^= 0xff;
+        if (generation >= 3) bytes[page + 77] ^= 0xff;
+        return bytes;
+    }
+
+    // Primary path is the real GUI's mount; peer is a different native mount
+    // with a separate ordinary authenticated login, not another handle
+    // sharing the primary projection. Both bind the same G1 before either flush.
+    private static async Task ExerciseNativeConcurrentRisksAsync(string primary, int iteration,
+        Func<Func<string, Task>, bool, Task> withPeer)
+    {
+        int[] ids = [68, 69];
+        if (iteration == 1)
+        {
+            foreach (int id in ids)
+            {
+                string name = $"risk-random-{id:D3}.bin";
+                string a = Path.Combine(primary, name);
+                await withPeer(peer =>
+                {
+                    string b = Path.Combine(peer, name);
+                    byte[] initial = NativeConcurrentOracle(id, 1), winning = NativeConcurrentOracle(id, 2);
+                    Assert.Equal(initial, File.ReadAllBytes(a));
+                    Assert.Equal(initial, File.ReadAllBytes(b));
+                    using var winner = File.OpenHandle(a, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    using var loser = File.OpenHandle(b, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    int loserOffset = id == 68 ? 12345 : 1048576 + 77;
+                    // Reverse the order of the dirty writes across both cases.
+                    if (id == 69) RandomAccess.Write(loser, new[] { (byte)(initial[loserOffset] ^ 0x55) }, loserOffset);
+                    RandomAccess.Write(winner, new[] { winning[12345] }, 12345);
+                    if (id == 68) RandomAccess.Write(loser, new[] { (byte)(initial[loserOffset] ^ 0x55) }, loserOffset);
+                    RandomAccess.FlushToDisk(winner);
+                    Assert.ThrowsAny<IOException>(() => RandomAccess.FlushToDisk(loser));
+                    // Reverse close order as well. Failed close must not
+                    // silently overwrite the winner or merge the losing dirty page.
+                    if (id == 68) { loser.Dispose(); winner.Dispose(); }
+                    else { winner.Dispose(); loser.Dispose(); }
+                    Assert.Equal(winning, File.ReadAllBytes(a));
+                    // FUSE permits a fresh read after the explicit failed flush.
+                    // Windows intentionally latches a close-failure and refuses
+                    // all future opens until detached; the helper verifies that
+                    // status instead of expecting reads through the failed mount.
+                    if (!OperatingSystem.IsWindows()) Assert.Equal(winning, File.ReadAllBytes(b));
+                    return Task.CompletedTask;
+                }, true);
+                // A genuinely new login/mount must be able to read the winner
+                // after the loser has been detached. Do not reopen the failed
+                // Windows instance or bypass its close-failure latch.
+                byte[] confirmed = NativeConcurrentOracle(id, 2);
+                await withPeer(peer =>
+                {
+                    Assert.Equal(confirmed, File.ReadAllBytes(Path.Combine(peer, name)));
+                    return Task.CompletedTask;
+                }, false);
+                Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT ID=R-{id:D3} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA={Convert.ToHexString(SHA256.HashData(confirmed))} FRESH_PEER_REMOUNT");
+            }
+        }
+        foreach (int id in ids)
+        {
+            string path = Path.Combine(primary, $"risk-random-{id:D3}.bin");
+            byte[] expected = NativeConcurrentOracle(id, iteration + 1);
+            if (iteration == 0)
+            {
+                using var file = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(file, expected, 0);
+                RandomAccess.FlushToDisk(file);
+            }
+            else if (iteration == 2)
+            {
+                using var file = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(file, new[] { expected[1048576 + 77] }, 1048576 + 77);
+                RandomAccess.FlushToDisk(file);
+            }
+            VerifyHandleRisk(path, id, iteration, expected);
+        }
+    }
+
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE") == "1")

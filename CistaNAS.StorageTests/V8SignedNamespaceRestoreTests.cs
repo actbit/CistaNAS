@@ -1407,6 +1407,19 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 Assert.Equal(V8SequentialStagingService.ObjectKey(g2, retained.Ordinal), retained.Key);
                                             Console.WriteLine($"V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES={rewritten.Length} PRIOR_BODY_RETAINED");
                                         }
+                                        if (risk is 68 or 69)
+                                        {
+                                            var admitted = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                                .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
+                                                .OrderBy(r => r.ExpectedGeneration).ToArrayAsync(liveRead.Token);
+                                            Assert.Equal(new long[] { 0, 1 }, admitted.Select(r => r.ExpectedGeneration).ToArray());
+                                            Assert.All(admitted, r => Assert.NotNull(r.ReadyCommitSha256));
+                                            var receipts = await independent.Set<V8SaveOperationReceipt>().AsNoTracking()
+                                                .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
+                                                .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(liveRead.Token);
+                                            Assert.Equal(new long?[] { 1, 2, 3 }, receipts);
+                                            Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-{risk:D3} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION");
+                                        }
                                         Console.WriteLine($"V8_RISK_RANDOM_CHANGED ID=R-{risk:D3} ORDINALS={string.Join(",", changed)}");
                                     }
                                     async Task VerifyRandomSequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
