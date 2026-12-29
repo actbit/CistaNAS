@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-sqlite-local-faults, test/v8-risk-sqlite-db-disconnect]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-sqlite-local-faults, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-postcommit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -134,6 +134,22 @@ jobs:
             grep -E "V8_RISK_SQLITE_REPLAY_RESTORED_G${g} BYTES=9437221 SHA=[0-9A-F]{64}" artifacts/test-results/sqlite-pinned-native.trx
           done
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-pinned-native.trx
+      - name: Verify actual SQLite connection closure after publication commit
+        if: github.ref == 'refs/heads/test/v8-risk-sqlite-postcommit'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/test-results
+          CISTANAS_QA_SQLITE_REPLAY=1 CISTANAS_QA_SQLITE_DB_POSTCOMMIT=1 CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_V8_FUSE_DIAGNOSTICS=1 \
+            dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsResolvedClientEditsG1G2G3WithoutPrivateFallback" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sqlite-postcommit.trx" --results-directory artifacts/test-results
+          grep -E 'V8_RISK_SQLITE_POSTCOMMIT ID=R-113 ACTUAL_CONNECTION_CLOSED_AFTER_COMMIT CLIENT_STATUS=[0-9]+ G2_CURRENT ONE_RECEIPT STAGED=10 OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/sqlite-postcommit.trx
+          grep -F 'V8_RISK_SQLITE_POSTCOMMIT EXACT_FINAL_RETRY HTTP200 SAME_RECEIPT' artifacts/test-results/sqlite-postcommit.trx
+          for g in 1 2; do
+            grep -E "V8_RISK_SQLITE_REPLAY_RESTORED_G${g} BYTES=9437221 SHA=[0-9A-F]{64}" artifacts/test-results/sqlite-postcommit.trx
+          done
+          grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-postcommit.trx
       - name: Verify actual SQLite connection closure at publication commit
         if: github.ref == 'refs/heads/test/v8-risk-sqlite-db-disconnect'
         shell: bash
@@ -193,7 +209,7 @@ jobs:
           grep -F 'V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3' artifacts/test-results/sqlite-interruption-native.trx
           grep -F 'V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA' artifacts/test-results/sqlite-interruption-native.trx
       - name: Verify Chromium signed create and offline share against stock PostgreSQL and SeaweedFS
-        if: github.ref != 'refs/heads/test/v8-risk-replay-sqlite' && github.ref != 'refs/heads/test/v8-risk-ordinal-sqlite' && github.ref != 'refs/heads/test/v8-risk-ordinal-digest-sqlite' && github.ref != 'refs/heads/test/v8-risk-pinned-sqlite' && github.ref != 'refs/heads/test/v8-risk-sqlite-local-faults' && github.ref != 'refs/heads/test/v8-risk-sqlite-db-disconnect'
+        if: github.ref != 'refs/heads/test/v8-risk-replay-sqlite' && github.ref != 'refs/heads/test/v8-risk-ordinal-sqlite' && github.ref != 'refs/heads/test/v8-risk-ordinal-digest-sqlite' && github.ref != 'refs/heads/test/v8-risk-pinned-sqlite' && github.ref != 'refs/heads/test/v8-risk-sqlite-local-faults' && github.ref != 'refs/heads/test/v8-risk-sqlite-db-disconnect' && github.ref != 'refs/heads/test/v8-risk-sqlite-postcommit'
         shell: bash
         run: |
           set -euo pipefail

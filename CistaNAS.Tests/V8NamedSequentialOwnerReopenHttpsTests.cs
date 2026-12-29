@@ -251,8 +251,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
-        var sqliteCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1"
-            ? new SqliteCommitConnectionDisconnect() : null;
+        bool sqlitePostCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1";
+        var sqliteCommitDisconnect = sqliteReplayRisk && (sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
+            ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect) : null;
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
         using var cert = normalGui is not null
             ? X509CertificateLoader.LoadPkcs12FromFile(Environment.GetEnvironmentVariable("CISTANAS_QA_V8_GUI_WRITER_TLS_PFX")
@@ -5753,7 +5754,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // qualification, with an independently opened SQLite context.
     // Actual isolated SQLite connection closure at the exact receipt-bearing
     // transaction's commit boundary. It is not a fake response or a commit skip.
-    private sealed class SqliteCommitConnectionDisconnect : DbTransactionInterceptor
+    private sealed class SqliteCommitConnectionDisconnect(bool afterCommit) : DbTransactionInterceptor
     {
         private readonly object gate = new();
         private Guid target;
@@ -5763,18 +5764,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             lock (gate) { Assert.Equal(Guid.Empty, target); Assert.False(fired); Assert.NotEqual(Guid.Empty, save); target = save; }
         }
         internal bool Fired { get { lock (gate) return fired; } }
+        internal bool AfterCommit => afterCommit;
+        private bool Take(DbContext? context)
+        {
+            lock (gate)
+            {
+                if (target == Guid.Empty || fired || context is not AppDbContext db
+                    || !db.ChangeTracker.Entries<V8SaveOperationReceipt>().Any(r =>
+                        r.Entity.SaveId == target && r.Entity.ExpectedGeneration == 1 && r.Entity.CompletedGeneration == 2)) return false;
+                fired = true;
+                return true;
+            }
+        }
         public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
             TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
         {
-            bool disconnect = false;
-            lock (gate)
-            {
-                if (target != Guid.Empty && !fired && eventData.Context is AppDbContext context
-                    && context.ChangeTracker.Entries<V8SaveOperationReceipt>().Any(r =>
-                        r.Entity.SaveId == target && r.Entity.ExpectedGeneration == 1 && r.Entity.CompletedGeneration == 2))
-                { fired = true; disconnect = true; }
-            }
-            if (disconnect)
+            if (!afterCommit && Take(eventData.Context))
             {
                 var connection = Assert.IsType<SqliteConnection>(transaction.Connection);
                 Assert.Equal(ConnectionState.Open, connection.State);
@@ -5783,6 +5788,21 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // The real transaction cannot now commit. Do not replace the result with success.
             }
             return result;
+        }
+
+        public override async Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (!afterCommit || !Take(eventData.Context)) return;
+            // This callback occurs only after the SQLite provider actually
+            // committed. Close the original connection before the application
+            // can return the receipt, then signal transport failure.
+            var db = Assert.IsType<AppDbContext>(eventData.Context);
+            var connection = Assert.IsType<SqliteConnection>(db.Database.GetDbConnection());
+            Assert.Equal(ConnectionState.Open, connection.State);
+            await connection.CloseAsync();
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            throw new IOException("Isolated fixture lost the DB connection after successful commit.");
         }
     }
 
@@ -6152,15 +6172,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
                     Assert.True(disconnect.Fired);
-                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertGenerationAsync(file, disconnect.AfterCommit ? 2 : 1, ct);
                     await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
                     Assert.Equal(beforeDisconnect.Objects, (await CaptureOrdinalCutAsync(ct)).Objects);
-                    Console.WriteLine($"V8_RISK_SQLITE_DB_DISCONNECT ID=R-112 ACTUAL_CONNECTION_CLOSED_BEFORE_COMMIT CLIENT_STATUS={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
+                    if (disconnect.AfterCommit)
+                        Console.WriteLine($"V8_RISK_SQLITE_POSTCOMMIT ID=R-113 ACTUAL_CONNECTION_CLOSED_AFTER_COMMIT CLIENT_STATUS={status} G2_CURRENT ONE_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
+                    else
+                        Console.WriteLine($"V8_RISK_SQLITE_DB_DISCONNECT ID=R-112 ACTUAL_CONNECTION_CLOSED_BEFORE_COMMIT CLIENT_STATUS={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
                 }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
-                if (disconnect is not null) Console.WriteLine("V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");
+                if (disconnect is not null) Console.WriteLine(disconnect.AfterCommit
+                    ? "V8_RISK_SQLITE_POSTCOMMIT EXACT_FINAL_RETRY HTTP200 SAME_RECEIPT"
+                    : "V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
