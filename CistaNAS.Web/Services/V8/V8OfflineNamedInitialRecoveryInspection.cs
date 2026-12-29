@@ -138,7 +138,7 @@ internal static class V8OfflineNamedInitialRecoveryInspection
         var otherRows = await live.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId
                 && (r.FileId != f.FileId || r.SaveId != request.SaveId))
-            .Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
+            .Take(V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions + 1).ToArrayAsync(ct);
         if (!await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(live, f, pin.UserId, otherRows, ct))
             return Certification.Refused;
         byte[] reference = Convert.FromHexString(evidence.VerifiedReferenceSetSha256);

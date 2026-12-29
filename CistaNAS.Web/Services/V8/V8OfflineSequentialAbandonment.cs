@@ -432,8 +432,8 @@ internal static class V8OfflineSequentialAbandonment
         // named lineage. These allowances cannot be combined.
         var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
-            .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToListAsync(ct);
-        if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots) return false;
+            .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions + 1).ToListAsync(ct);
+        if (rows.Count > V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions) return false;
         if (prospectiveNamedInitial is not null)
         {
             var request = prospectiveNamedInitial.Request;

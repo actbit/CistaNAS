@@ -17,8 +17,13 @@ internal sealed record V8SequentialWriteLimits
     internal long MaxRetainedCiphertextBytes { get; }
     internal int MaxInitialNamedRoots { get; }
     internal int MaxStreamedInitialRoots { get; }
-    internal const int MaxSupportedStreamedInitialRoots = MaxSupportedInitialNamedRoots / 2;
+    // Namespace entries and retained sequential admissions are different
+    // quantities. A streamed file can keep its G1 and G2 admissions, so the
+    // explicit root ceiling must not be halved by counting both histories.
+    // The earlier inline-root ceiling remains unchanged.
     internal const int MaxSupportedInitialNamedRoots = V8NamespaceProjection.MaxEntries;
+    internal const int MaxSupportedStreamedInitialRoots = V8NamespaceProjection.MaxEntries;
+    internal const int MaxSupportedRetainedSequentialAdmissions = 2 * MaxSupportedStreamedInitialRoots;
     internal const long MaxSupportedRetainedCiphertextBytes = 4 * V8SequentialSavePreparation.MaxSupportedReservedBytes;
     internal static V8SequentialWriteLimits Default { get; } = new(V8SequentialSavePreparation.MaxPlainLength,
         V8SequentialStagingService.MaxReservedBytesPerVolume);
@@ -95,8 +100,8 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             throw new InvalidDataException("The scoped sequential admission limit does not admit this reservation.");
         var byVolume = db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId);
-        var chargedRows = await byVolume.Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
-        if (chargedRows.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
+        var chargedRows = await byVolume.Take(V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions + 1).ToArrayAsync(ct);
+        if (chargedRows.Length > V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions
             || chargedRows.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
                 || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit)))
             throw new InvalidDataException("The retained sequential charge is inconsistent with durable geometry.");
