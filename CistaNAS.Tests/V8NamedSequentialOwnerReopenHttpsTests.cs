@@ -250,10 +250,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             expandedChanged ? 24 : V8DeltaSavePreparation.DefaultChangedChunks);
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
-        var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
-        bool sqlitePostCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1";
-        var sqliteCommitDisconnect = sqliteReplayRisk && (sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
-            ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect) : null;
+        string? walPhase = sqliteReplayRisk ? Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_WAL_PHASE") : null;
+        if (walPhase is not null) Assert.True(walPhase is "before" or "after");
+        var root = walPhase is null ? Directory.CreateTempSubdirectory("qa-named-sequential-receiver-") : RequireWalFixtureRoot(empty: true);
+        bool sqlitePostCommitDisconnect = sqliteReplayRisk && (walPhase == "after" || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1");
+        var sqliteCommitDisconnect = sqliteReplayRisk && (walPhase is not null || sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
+            ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect, walPhase is null ? null : root.FullName) : null;
         var sqliteReadOnlyFault = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_READ_ONLY") == "1"
             ? new SqliteReadOnlyFixture() : null;
         var sqliteLockFault = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_LOCK") == "1"
@@ -1773,6 +1775,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 replayG1 = overlayOracle!.ToArray();
                                 replayG2 = replayG1.ToArray();
                                 nextG2.CopyTo(replayG2, checked((int)nextOffset));
+                                if (walPhase is not null)
+                                {
+                                    var expectedWal = new WalExpected(target.File, ownerPin, replayG1.LongLength,
+                                        Convert.ToHexString(SHA256.HashData(replayG1)), Convert.ToHexString(SHA256.HashData(replayG2)));
+                                    WriteWalFixtureFile(Path.Combine(root.FullName, "expected.json"), JsonSerializer.SerializeToUtf8Bytes(expectedWal, WalJson));
+                                }
                                 replayObserver!.Arm(target.File);
                             }
                             if (sqliteReplayRisk && generation == 2)
@@ -5764,9 +5772,54 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // qualification, with an independently opened SQLite context.
     // Actual isolated SQLite connection closure at the exact receipt-bearing
     // transaction's commit boundary. It is not a fake response or a commit skip.
-    private sealed class SqliteCommitConnectionDisconnect(bool afterCommit) : DbTransactionInterceptor
+    private sealed class SqliteCommitConnectionDisconnect(bool afterCommit, string? crashRoot = null) : DbTransactionInterceptor
     {
         private readonly object gate = new();
+        private SqliteConnection? walAnchor;
+        private string? finalSha, objectsSha;
+        internal async Task PrepareCrashAsync(byte[] exactFinal, string objectDigest, CancellationToken ct)
+        {
+            if (crashRoot is null) return;
+            Assert.Null(walAnchor);
+            var root = RequireWalFixtureRoot(empty: false);
+            Assert.Equal(root.FullName, crashRoot);
+            finalSha = Convert.ToHexString(SHA256.HashData(exactFinal));
+            objectsSha = objectDigest;
+            WriteWalFixtureFile(Path.Combine(crashRoot, "exact-final.json"), exactFinal);
+            // Keep a real connection open across publication so SQLite cannot
+            // cleanly checkpoint/delete the WAL when the last request closes.
+            walAnchor = new SqliteConnection($"Data Source={Path.Combine(crashRoot, "src.sqlite")};Mode=ReadWrite;Pooling=False");
+            await walAnchor.OpenAsync(ct);
+            using var start = walAnchor.CreateCommand();
+            start.CommandText = "PRAGMA journal_mode=WAL;";
+            Assert.Equal("wal", Assert.IsType<string>(await start.ExecuteScalarAsync(ct)), ignoreCase: true);
+            start.CommandText = "PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;";
+            await start.ExecuteNonQueryAsync(ct);
+        }
+        private void KillAtReceiptBoundary(SqliteConnection connection, DbTransaction? transaction)
+        {
+            if (crashRoot is null) return;
+            Assert.NotNull(walAnchor);
+            Assert.NotNull(finalSha); Assert.NotNull(objectsSha);
+            using var check = connection.CreateCommand();
+            if (transaction is not null) check.Transaction = Assert.IsType<SqliteTransaction>(transaction);
+            check.CommandText = "PRAGMA journal_mode;";
+            Assert.Equal("wal", Assert.IsType<string>(check.ExecuteScalar()), ignoreCase: true);
+            check.CommandText = "PRAGMA synchronous;";
+            long sync = Convert.ToInt64(check.ExecuteScalar());
+            Assert.InRange(sync, 1L, 2L); // process-crash proof, never claim power-loss durability
+            long walBytes = new FileInfo(Path.Combine(crashRoot, "src.sqlite-wal")).Length;
+            Assert.True(walBytes > 32);
+            string phase = afterCommit ? "after" : "before";
+            var marker = new WalKilled(phase, target, walBytes, Environment.ProcessId, finalSha!, objectsSha!, sync);
+            WriteWalFixtureFile(Path.Combine(crashRoot, "killed.json"), JsonSerializer.SerializeToUtf8Bytes(marker, WalJson));
+            Console.WriteLine($"V8_RISK_SQLITE_WAL ID=R-117 KILL_BOUNDARY={phase} WAL_BYTES={walBytes}");
+            Console.Out.Flush();
+            // Kill only this explicitly opted-in GitHub-hosted disposable
+            // testhost, not the user's machine, runner, or unrelated process.
+            System.Diagnostics.Process.GetCurrentProcess().Kill();
+            throw new InvalidOperationException("The testhost SIGKILL unexpectedly returned.");
+        }
         private Guid target;
         private bool fired;
         internal void Arm(Guid save)
@@ -5793,6 +5846,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 var connection = Assert.IsType<SqliteConnection>(transaction.Connection);
                 Assert.Equal(ConnectionState.Open, connection.State);
+                KillAtReceiptBoundary(connection, transaction);
                 await connection.CloseAsync();
                 Assert.Equal(ConnectionState.Closed, connection.State);
                 // The real transaction cannot now commit. Do not replace the result with success.
@@ -5810,6 +5864,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             var db = Assert.IsType<AppDbContext>(eventData.Context);
             var connection = Assert.IsType<SqliteConnection>(db.Database.GetDbConnection());
             Assert.Equal(ConnectionState.Open, connection.State);
+            KillAtReceiptBoundary(connection, transaction: null);
             await connection.CloseAsync();
             Assert.Equal(ConnectionState.Closed, connection.State);
             throw new IOException("Isolated fixture lost the DB connection after successful commit.");
@@ -6229,6 +6284,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
                     await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
                     var beforeDisconnect = await CaptureOrdinalCutAsync(ct);
+                    await disconnect.PrepareCrashAsync(bytes, beforeDisconnect.Objects, ct);
                     disconnect.Arm(replaySave);
                     int status = 0;
                     try

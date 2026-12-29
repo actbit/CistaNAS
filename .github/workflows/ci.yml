@@ -533,6 +533,7 @@ jobs:
               <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
               <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.WalRecovery.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
@@ -669,6 +670,7 @@ jobs:
               <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
               <ProjectReference Include="../CistaNAS.Mobile.Core/CistaNAS.Mobile.Core.csproj" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.WalRecovery.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.MobileStream.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
@@ -1009,6 +1011,7 @@ jobs:
               <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
               <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.WalRecovery.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.PlaywrightTests/StockFixture/V8NormalBrowserStockFixture.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
@@ -1069,6 +1072,7 @@ jobs:
               <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
               <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.WalRecovery.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
