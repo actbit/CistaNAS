@@ -47,6 +47,100 @@ internal static class NativeV8ReceivedSharesFixture
         finally { if (dialog.IsVisible) dialog.Close(); }
     }
 
+    // Exercise the real native window with a second, disposable received slot.
+    // The original slot remains available to the existing Viewer and later read tests.
+    public static async Task RunRevokeAsync(Window owner, DesktopV8ReceiverSession session,
+        Guid slotId, Guid volume, V8ContactIdentityCard ownerCard, Guid fileId, string password,
+        string exactText, Func<int[]> deleteStatuses)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
+        var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
+        var checkedDialog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+                T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
+                void Click(string label)
+                {
+                    var button = Assert.Single(dialog.GetVisualDescendants().OfType<Button>()
+                        .Where(x => x.Content is string s && s == label));
+                    Assert.True(button.IsEffectivelyEnabled && button.IsEffectivelyVisible, label);
+                    button.BringIntoView();
+                    new ButtonAutomationPeer(button).Invoke();
+                }
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(28));
+                async Task IdleAsync()
+                {
+                    while (!Find<StackPanel>("ReceivedPanel").IsEnabled) await Task.Delay(25, deadline.Token);
+                }
+                var self = session.State.Enrollment!.Card;
+                Find<TextBox>("Deployment").Text = self.DeploymentId.ToString("D");
+                Find<TextBox>("SelfId").Text = self.UserId;
+                Find<TextBox>("SelfFingerprint").Text = self.Fingerprint;
+                Find<TextBox>("SlotId").Text = slotId.ToString("D");
+                Click("受信候補を更新");
+                await IdleAsync();
+                var rows = Find<ListBox>("VolumeRows");
+                Assert.Contains(volume.ToString("D"), Assert.Single(rows.Items)!.ToString()!);
+                rows.SelectedIndex = 0;
+                Find<TextBox>("OwnerId").Text = ownerCard.UserId;
+                Find<TextBox>("OwnerFingerprint").Text = ownerCard.Fingerprint;
+                Find<TextBox>("OwnerCard").Text = JsonSerializer.Serialize(ownerCard, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                Click("選んだ候補の署名を照合");
+                await IdleAsync();
+                Assert.Contains("署名を照合しました", Find<TextBlock>("Status").Text!);
+                Click("共有ファイル候補を表示");
+                await IdleAsync();
+                var files = Find<ListBox>("FileRows");
+                files.SelectedItem = Assert.Single(files.Items, r => r!.ToString()!.Contains(fileId.ToString("D"), StringComparison.Ordinal));
+                Find<TextBox>("PreviewPassword").Text = password;
+                Click("署名を照合してテキストを開く");
+                await IdleAsync();
+                Assert.Equal(exactText, Find<TextBlock>("PreviewText").Text);
+                Assert.True(Find<TextBlock>("PreviewText").IsEffectivelyVisible);
+
+                Assert.Empty(deleteStatuses());
+                Click("この受領共有を解除…");
+                Assert.True(Find<StackPanel>("RevokeConfirmPanel").IsEffectivelyVisible);
+                Assert.Contains(volume.ToString("D"), Find<TextBlock>("RevokeConfirmText").Text!);
+                Click("キャンセル");
+                Assert.False(Find<StackPanel>("RevokeConfirmPanel").IsVisible);
+                Assert.Equal(exactText, Find<TextBlock>("PreviewText").Text);
+                Assert.Empty(deleteStatuses());
+                Click("この受領共有を解除…");
+                Click("受領共有の解除を確定");
+                await IdleAsync();
+                Assert.Equal(new[] { 204 }, deleteStatuses());
+                Assert.Contains("受領共有を解除しました", Find<TextBlock>("Status").Text!);
+                Assert.Empty(rows.Items);
+                Assert.Empty(files.Items);
+                Assert.Empty(Find<SelectableTextBlock>("VerifiedSummary").Text ?? "");
+                Assert.Empty(Find<TextBlock>("PreviewText").Text ?? "");
+                Assert.Empty(Find<TextBox>("PreviewPassword").Text ?? "");
+                Assert.Null(Find<Image>("PreviewImage").Source);
+                Assert.Null(Find<VideoPreview>("PreviewVideo").Input);
+                Assert.False(Find<StackPanel>("RevokeConfirmPanel").IsVisible);
+                Console.WriteLine("V8_RISK_RECIPIENT_REVOKE_WIN32 CONFIRM_CANCEL_NO_DELETE CONFIRM_HTTP204 EXACT_ONE_DELETE PREVIEW_AND_NAMESPACE_CLEARED");
+                lifetime.Cancel();
+                checkedDialog.TrySetResult();
+            }
+            catch (Exception error)
+            {
+                checkedDialog.TrySetException(error);
+                dialog.Close();
+            }
+        };
+        var closed = dialog.ShowDialog(owner);
+        try
+        {
+            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(35));
+            await closed.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally { if (dialog.IsVisible) dialog.Close(); }
+    }
+
     private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
         Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId)
     {
