@@ -1,0 +1,70 @@
+name: V8 cryptographic boundary qualification
+on:
+  push:
+    branches: [test/v8-risk-crypto-boundaries]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v8-risk-crypto-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  crypto:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Run exact product crypto and SQLite registry qualifications
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p QaV8RiskCrypto artifacts/test-results
+          cat > QaV8RiskCrypto/QaV8RiskCrypto.csproj <<'PROJECT'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName><IsTestProject>true</IsTestProject></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Shared/CistaNAS.Shared.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8SlotGroupKeyEnvelopeTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8SlotIdentityTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8SlotSignatureTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8ContactIdentityTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8CommunicationIdentityTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8OwnerVolumeCreationProofTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8FileKeyEnvelopeTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8VolumeSlotRegistryTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8SignedAttachmentServiceTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8SignedSessionEnvelopeBoundaryTests.cs" />
+              <Using Include="Xunit" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          PROJECT
+          dotnet test QaV8RiskCrypto/QaV8RiskCrypto.csproj -c Release -m:1 -p:BuildInParallel=false \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=crypto-boundaries.trx" \
+            --results-directory artifacts/test-results
+          report=artifacts/test-results/crypto-boundaries.trx
+          for risk in R-336 R-337 R-339 R-199 R-322; do
+            grep -F "V8_RISK_ENVELOPE ID=$risk " "$report"
+          done
+          for risk in R-204 R-205 R-206 R-207 R-208; do
+            grep -F "V8_RISK_SLOT ID=$risk " "$report"
+          done
+          grep -F 'V8_RISK_ENVELOPE ORIGINAL_EXACT_GROUP_KEY_RECOVERED_BEFORE_AFTER' "$report"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: v8-crypto-boundaries-${{ matrix.os }}
+          path: artifacts/test-results/
+          if-no-files-found: warn

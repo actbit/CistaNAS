@@ -147,6 +147,72 @@ public sealed class V8SlotGroupKeyEnvelopeTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ExactShapeAndIndependentlyAuthenticatedKemAndAeadMutationsFailClosed()
+    {
+        var test = new Fixture();
+        byte[] expected = RandomNumberGenerator.GetBytes(32), baseKey = test.DeriveArgonBase();
+        try
+        {
+            var original = test.Wrap(expected);
+            byte[] signature = test.Sign(original);
+            void ConfirmOriginal()
+            {
+                byte[] opened = test.OpenFromBase(baseKey, test.Scope, original, signature);
+                try { Assert.Equal(expected, opened); }
+                finally { CryptographicOperations.ZeroMemory(opened); }
+            }
+            ConfirmOriginal();
+            Assert.Equal(22767, original.EncryptedKeyEnvelope.Length);
+            Assert.True(V8SlotGroupKeyEnvelope.HasSupportedShape(original.EncryptedKeyEnvelope));
+            foreach (var (risk, malformed) in new[] {
+                ("R-336", original.EncryptedKeyEnvelope[..^1]),
+                ("R-337", original.EncryptedKeyEnvelope.Concat(new byte[] { 0 }).ToArray()) })
+            {
+                var changed = original with { EncryptedKeyEnvelope = malformed };
+                byte[] validOwnerSignature = test.Sign(changed);
+                // The actual owner signature remains valid for the altered
+                // bytes; only the strict wire-shape guard must reject them.
+                Assert.True(test.VerifyAttachment(changed, validOwnerSignature));
+                Assert.False(V8SlotGroupKeyEnvelope.HasSupportedShape(malformed));
+                Assert.Throws<CryptographicException>(() => test.Open(MalformedPassphrase, test.Scope, changed, validOwnerSignature));
+                Console.WriteLine($"V8_RISK_ENVELOPE ID={risk} BINARY_LENGTH={malformed.Length} VALID_OUTER_SIGNATURE STRICT_SHAPE_REFUSED");
+            }
+            // Wire bias: 4-byte C8S header, 1039-byte sntrup761,
+            // 21632-byte FrodoKEM-1344-SHAKE, salt32, nonce12, key32, tag16.
+            foreach (var (risk, field, offset) in new[] {
+                ("R-339", "SNTRUP", 4 + 517),
+                ("R-339", "FRODO", 4 + 1039 + 10816),
+                ("R-199", "SALT", 4 + 1039 + 21632),
+                ("R-199", "NONCE", 4 + 1039 + 21632 + 32),
+                ("R-199", "CIPHERTEXT", 4 + 1039 + 21632 + 32 + 12),
+                ("R-199", "TAG", 22766) })
+            {
+                byte[] damaged = original.EncryptedKeyEnvelope.ToArray();
+                damaged[offset] ^= 1;
+                var changed = original with { EncryptedKeyEnvelope = damaged };
+                byte[] validOwnerSignature = test.Sign(changed);
+                Assert.True(V8SlotGroupKeyEnvelope.HasSupportedShape(damaged));
+                Assert.True(test.VerifyAttachment(changed, validOwnerSignature));
+                Assert.ThrowsAny<CryptographicException>(() => test.OpenFromBase(baseKey, test.Scope, changed, validOwnerSignature));
+                Console.WriteLine($"V8_RISK_ENVELOPE ID={risk} FIELD={field} VALID_OUTER_SIGNATURE SAME_SCOPE ARGON_KEY_CORRECT NO_GROUP_KEY_RETURNED");
+            }
+            foreach (byte[] invalid in new[] { signature[..^1], signature.Concat(new byte[] { 0 }).ToArray() })
+            {
+                Assert.False(test.VerifyAttachment(original, invalid));
+                Assert.Throws<CryptographicException>(() => test.Open(MalformedPassphrase, test.Scope, original, invalid));
+                Console.WriteLine($"V8_RISK_ENVELOPE ID=R-322 SIGNATURE_LENGTH={invalid.Length} REFUSED");
+            }
+            ConfirmOriginal();
+            Console.WriteLine("V8_RISK_ENVELOPE ORIGINAL_EXACT_GROUP_KEY_RECOVERED_BEFORE_AFTER");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(expected);
+            CryptographicOperations.ZeroMemory(baseKey);
+        }
+    }
+
+    [Fact]
     public void ExistingStringSlotDerivationMatchesNewCallerWipeableUtf8Input()
     {
         var salt = V8SlotIdentity.CreateSalt();
@@ -189,6 +255,11 @@ public sealed class V8SlotGroupKeyEnvelopeTests(ITestOutputHelper output)
                 recipientPin ?? RecipientPin, _recipientSigningPublicKey, slotKey ?? SlotPublicKey);
 
         public byte[] Sign(V8SlotAttachment attachment) => V8SlotSignatures.SignAttachment(attachment, _owner);
+
+        public bool VerifyAttachment(V8SlotAttachment attachment, byte[] signature)
+            => V8SlotSignatures.VerifyAttachment(_policy, _policySignature, RecipientPin, _recipientSigningPublicKey,
+                attachment, signature, _owner.GetPublicKeyEncoded(), SlotPublicKey,
+                Scope.DeploymentId, Scope.SlotId, Scope.VolumeId, Scope.KeyEpoch, Scope.PolicyGeneration);
 
         public byte[] Open(ReadOnlySpan<byte> passphrase, V8SlotGroupKeyScope scope, V8SlotAttachment attachment,
             byte[] signature, byte[]? slotKey = null)

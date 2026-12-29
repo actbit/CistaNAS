@@ -237,6 +237,69 @@ public sealed class V8VolumeSlotRegistryTests
     }
 
     [Fact]
+    public async Task ExplicitSlotCapacityAndAllowlistBoundariesRetainExistingRegistrations()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        byte[] signer = RecipientSigner.GetPublicKey().GetEncoded();
+        Assert.True(await Define(registry, 1));
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+        Assert.True(await Bootstrap(db, first)); Assert.True(await Bootstrap(db, second));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, first));
+        Assert.Equal(V8AttachResult.LimitReached, await Attach(registry, second));
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, first, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, second, 1));
+        Assert.Equal(1, await db.V8VolumeSlots.Where(x => x.SlotId == Slot).Select(x => x.VolumeCount).SingleAsync());
+        Console.WriteLine("V8_RISK_SLOT ID=R-206 LIMIT=1 FIRST_ATTACHMENT_RETAINED SECOND_REFUSED EXACT_COUNT");
+
+        Guid maxSlot = Guid.NewGuid();
+        Assert.True(await Define(registry, 1024, maxSlot));
+        var readMax = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadOwnAsync(Recipient, Deployment, maxSlot, default));
+        Assert.Equal(1024, readMax.Policy.MaxVolumes);
+        Assert.True(V8SlotSignatures.VerifyPolicy(readMax.Policy, readMax.PolicySignature, RecipientPin, signer, Deployment, maxSlot, 1));
+        Console.WriteLine("V8_RISK_SLOT ID=R-207 LIMIT=1024 SIGNED_REGISTRATION_EXACT_READBACK");
+
+        foreach (int invalidMax in new[] { 0, 1025 })
+        {
+            var valid = Policy(1, Guid.NewGuid());
+            var malformed = valid with { MaxVolumes = invalidMax };
+            byte[] validSignature = V8SlotSignatures.SignPolicy(valid, RecipientSigner);
+            Assert.Throws<ArgumentException>(() => V8SlotSignatures.SignPolicy(malformed, RecipientSigner));
+            Assert.False(await registry.DefineAsync(Recipient, Deployment, malformed, validSignature, RecipientPin, signer, Key.Value,
+                [V8SlotSignatures.SignUserSetEntry(valid, OwnerPin, RecipientSigner)]));
+            Assert.Null(await registry.ReadOwnAsync(Recipient, Deployment, malformed.SlotId, default));
+            Console.WriteLine($"V8_RISK_SLOT ID={(invalidMax == 0 ? "R-205" : "R-208")} LIMIT={invalidMax} INVALID_SIGNING_AND_REGISTRY_REFUSED");
+        }
+
+        V8SlotSignerPin[] members = Enumerable.Range(0, 65).Select(i => new V8SlotSignerPin(
+            $"synthetic-member-{i:D2}", Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"fixture-member-{i:D2}"))))).ToArray();
+        foreach (int count in new[] { 0, 1, 64 })
+        {
+            var policy = Policy(1, Guid.NewGuid()) with { Owners = members.Take(count).ToArray() };
+            byte[] signed = V8SlotSignatures.SignPolicy(policy, RecipientSigner);
+            var entries = policy.Owners.Select(m => V8SlotSignatures.SignUserSetEntry(policy, m, RecipientSigner)).ToArray();
+            Assert.True(await registry.DefineAsync(Recipient, Deployment, policy, signed, RecipientPin, signer, Key.Value, entries));
+            var actual = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadOwnAsync(Recipient, Deployment, policy.SlotId, default));
+            Assert.Equal(count, actual.UserSet.Count);
+            Assert.True(V8SlotSignatures.VerifyPolicy(actual.Policy, actual.PolicySignature, RecipientPin, signer, Deployment, policy.SlotId, 1));
+            Assert.All(actual.UserSet, e => Assert.True(V8SlotSignatures.VerifyUserSetEntry(actual.Policy, e, RecipientPin, signer)));
+            Console.WriteLine($"V8_RISK_SLOT ID=R-204 OWNERS={count} SIGNED_POLICY_AND_EACH_ENTRY_EXACT");
+        }
+        var valid64 = Policy(1, Guid.NewGuid()) with { Owners = members.Take(64).ToArray() };
+        var invalid65 = valid64 with { Owners = members };
+        Assert.Throws<ArgumentException>(() => V8SlotSignatures.SignPolicy(invalid65, RecipientSigner));
+        Assert.False(await registry.DefineAsync(Recipient, Deployment, invalid65, V8SlotSignatures.SignPolicy(valid64, RecipientSigner),
+            RecipientPin, signer, Key.Value, valid64.Owners.Select(m => V8SlotSignatures.SignUserSetEntry(valid64, m, RecipientSigner)).ToArray()));
+        Assert.Null(await registry.ReadOwnAsync(Recipient, Deployment, invalid65.SlotId, default));
+        Assert.Equal(5, await db.V8VolumeSlots.CountAsync());
+        Assert.Equal(67, await db.Set<V8SlotAllowedOwner>().CountAsync());
+        Assert.Single(await db.Set<V8SlotVolume>().AsNoTracking().ToArrayAsync());
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, first, 1));
+        Console.WriteLine("V8_RISK_SLOT ID=R-204 OWNERS=65 INVALID_SIGNING_AND_REGISTRY_REFUSED PRIOR_OWNERS_AND_ATTACHMENT_EXACT");
+    }
+
+    [Fact]
     public async Task SparseLegacyAuthorityIsNeverEligibleForAttachmentOrReadback()
     {
         await using var fx = await ScratchDb.CreateAsync();
