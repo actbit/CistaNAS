@@ -247,6 +247,56 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     RandomAccess.FlushToDisk(file);
                 }
+                else if (mixed && !dense && iteration == 1
+                    && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") == "1")
+                {
+                    // Real native read handle A on the mounted volume; client B
+                    // uses a separate ordinary login and commits through HTTPS.
+                    // Prime only part of the old file, never a full RAM copy.
+                    await using var held = new FileStream(local, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                    byte[] first = new byte[65536];
+                    await held.ReadExactlyAsync(first, fixture.Stop);
+                    byte[] expectedG1 = new byte[checked((int)fixture.Size)];
+                    fixture.Patch.CopyTo(expectedG1, 0);
+                    fixture.Patch.CopyTo(expectedG1, checked((int)fixture.Offset));
+                    Assert.Equal(expectedG1.AsSpan(0, first.Length).ToArray(), first);
+                    using var peerHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = fixture.Origin };
+                    string token = await new CistaNasApiClient(peerHttp).LoginAsync(fixture.UserName, fixture.LoginPassword, fixture.Stop);
+                    using var peer = new CistaNasV8SigningIdentityClient(fixture.Origin, token, new HttpClientHandler { AllowAutoRedirect = false });
+                    var identity = Assert.IsType<V8OwnSigningIdentity>(await peer.GetOwnAsync(fixture.Stop));
+                    var card = Assert.IsType<V8IdentityEnrollment>(identity.Enrollment).Card;
+                    var session = peer.BindOwnerVolumes(identity, fixture.DeploymentId, fixture.Pin);
+                    var volume = Assert.IsType<V8OwnOwnerVolume>(await peer.ReadOwnOwnerVolumeAsync(session, fixture.VolumeId, fixture.Stop));
+                    using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, fixture.VolumePassword);
+                    byte[] group = unlock.Borrow().ToArray();
+                    try
+                    {
+                        var names = Assert.IsType<V8VerifiedNamespace>(await peer.ListVerifiedOwnerNamespaceAsync(
+                            session, card, fixture.VolumeId, 1, group, fixture.Stop, 0, fixture.Stop));
+                        var entry = Assert.Single(names.Entries, e => e.RelativePath == fixture.RelativePath);
+                        var old = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                        Assert.Equal(1, old.ContentGeneration);
+                        byte[] expectedG2 = expectedG1.ToArray();
+                        expectedG2[12345] = 0x55;
+                        using var draft = await peer.PrepareNormalOwnerStreamAsync(session, volume, card, fixture.RelativePath,
+                            fixture.Size, fixture.RelativePath, old, names.CatalogRevision,
+                            fixture.VolumePassword, fixture.CommunicationPassword, fixture.Stop, fixture.Stop);
+                        using var input = new MemoryStream(expectedG2, writable: false);
+                        var current = await draft.SaveAsync(input, fixture.Stop);
+                        Assert.Equal(2, current.ContentGeneration);
+                        Assert.Equal(old.File, current.File);
+                        Console.WriteLine($"V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE={draft.Operation:N} G2");
+                        held.Position = 0;
+                        string oldSha = Convert.ToHexString(await SHA256.HashDataAsync(held, fixture.Stop));
+                        Assert.Equal(Convert.ToHexString(SHA256.HashData(expectedG1)), oldSha);
+                        await using var reopened = File.OpenRead(local);
+                        string latestSha = Convert.ToHexString(await SHA256.HashDataAsync(reopened, fixture.Stop));
+                        Assert.Equal(Convert.ToHexString(SHA256.HashData(expectedG2)), latestSha);
+                        Console.WriteLine($"V8_RISK_NATIVE_PINNED_READ G1={oldSha} NEW_G2={latestSha} BYTES={fixture.Size}");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(group); }
+                }
                 else if (mixed)
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
