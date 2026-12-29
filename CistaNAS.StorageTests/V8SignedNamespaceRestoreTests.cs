@@ -1635,6 +1635,49 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             finally { CryptographicOperations.ZeroMemory(denseGroup); }
                         }
 #endif
+                        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MIXED_BACKUP_HALF_MISSING") == "1")
+                        {
+                            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                            // Use the real restored database and actual verified
+                            // retained pair; supply a separate freshly empty
+                            // directory for one missing half, never remove or
+                            // modify the retained pair or live source.
+                            var emptyV7 = new LocalStorageProvider(Path.Combine(root.FullName, "qa-missing-retained-v7"));
+                            var emptyV8 = new LocalStorageProvider(Path.Combine(root.FullName, "qa-missing-retained-v8"));
+                            Assert.Empty(await emptyV7.ListAsync(null, liveRead.Token));
+                            Assert.Empty(await emptyV8.ListAsync(null, liveRead.Token));
+                            string liveDbSha = await V8PostgreSqlLogicalCut.ComputeAsync(candidate), retainedDbSha = await V8PostgreSqlLogicalCut.ComputeAsync(independent);
+                            string liveLegacyDbSha = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate), retainedLegacyDbSha = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(independent);
+                            var sourceV8 = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes);
+                            var sourceV7 = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes);
+                            var retainedV8 = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(actualV8, budget.MaxCiphertextBytes);
+                            var retainedV7 = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(actualLegacy, legacyBudget.MaxCiphertextBytes);
+                            foreach (var (risk, v7, v8) in new[] { ("R-127", emptyV7, actualV8), ("R-128", actualLegacy, emptyV8) })
+                            {
+                                bool closed = false;
+                                var error = await Record.ExceptionAsync(async () =>
+                                {
+                                    closed = await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(candidate, liveV8,
+                                        independent, v8, actualCuts, actualActive.State.WriterId!.Value, actualActive.State.Revision, true, budget,
+                                        explicitlyQualifyCompatibleS3: true, priorPinnedCuts: mixedStartCuts, requireSignedVolumeCreationProofs: true,
+                                        mixed: mixed with { Retained = v7 });
+                                });
+                                Assert.False(closed);
+                                Assert.True(error is null or InvalidDataException, "Expected incomplete pair rejection, not an unrelated exception.");
+                                Assert.Equal(actualActive, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value);
+                                Assert.Equal(liveDbSha, await V8PostgreSqlLogicalCut.ComputeAsync(candidate));
+                                Assert.Equal(retainedDbSha, await V8PostgreSqlLogicalCut.ComputeAsync(independent));
+                                Assert.Equal(liveLegacyDbSha, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate));
+                                Assert.Equal(retainedLegacyDbSha, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(independent));
+                                Assert.Equal(sourceV8, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes));
+                                Assert.Equal(sourceV7, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes));
+                                Assert.Equal(retainedV8, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(actualV8, budget.MaxCiphertextBytes));
+                                Assert.Equal(retainedV7, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(actualLegacy, legacyBudget.MaxCiphertextBytes));
+                                Assert.Empty(await emptyV7.ListAsync(null, liveRead.Token)); Assert.Empty(await emptyV8.ListAsync(null, liveRead.Token));
+                                Console.WriteLine($"V8_RISK_MIXED_BACKUP_HALF ID={risk} INCOMPLETE_INDEPENDENT_PAIR_CLOSE_REFUSED ACTIVE_CLAIM_AND_DB_AND_BOTH_OBJECT_SETS_EXACT");
+                            }
+                        }
                         if (nativeConnection is not null)
                         {
                             await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_operator_close_empty"));
