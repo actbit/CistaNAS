@@ -10,6 +10,30 @@ public sealed partial class CistaNasV8SigningIdentityClient
     public sealed record V8ReceivedVolumeHint(Guid VolumeId, string OwnerId, int KeyEpoch);
     public sealed record V8ReceivedVolumeHintPage(V8ReceivedVolumeHint[] Items, int? NextOffset);
 
+    /// <summary>Remove only this verified received attachment from its own recipient slot.
+    /// This does not delete a source file or promise erasure of previously received plaintext.</summary>
+    public async Task<bool> RevokeReceivedVolumeAsync(V8ReceiverSlotsSession login, V8ReceivedKey received,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireReceiverScope(login);
+        ArgumentNullException.ThrowIfNull(received);
+        if (!ReferenceEquals(received.Login, login) || !loginLifetime.CanBeCanceled)
+            throw new ArgumentException("A verified attachment and its active recipient login are required.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        var scope = received.Expected;
+        string path = FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{scope.SlotId:D}/volumes/{scope.VolumeId:D}?epoch={scope.KeyEpoch}");
+        using var request = CreateRequest(HttpMethod.Delete, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        deadline.Token.ThrowIfCancellationRequested();
+        if (response.StatusCode == HttpStatusCode.NotFound) return false;
+        if (response.StatusCode != HttpStatusCode.NoContent) throw UnexpectedReceiverStatus(response.StatusCode);
+        return true;
+    }
+
     public async Task<V8ReceivedVolumeHintPage?> ListReceivedVolumeHintsAsync(
         V8ReceiverSlotsSession scope, V8ReceiverSlotRegistration currentSlot, int offset = 0, int limit = 32,
         CancellationToken ct = default)

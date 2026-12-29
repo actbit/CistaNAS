@@ -68,6 +68,80 @@ public sealed class V8PinnedFileReaderTests
             reader.MatchesVerifiedChunkAsync(0, f.Plain.AsMemory(0, f.ChunkSize), login.Token).AsTask());
     }
 
+    [Fact]
+    public async Task WriterBaselineReadsEachAlignedChunkOnceWithoutWideningPublicReadOrCaching()
+    {
+        using var f = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        List<V8PinnedChunkRequest> requests = [];
+        using var reader = f.Open((r, m, _) => { requests.Add(r); return f.Fetch(r, m); }, login.Token);
+        byte[] output = new byte[f.Plain.Length];
+        Assert.Equal(f.ChunkSize, await reader.ReadWriterBaselineAsync(0, output, login.Token));
+        Assert.Equal(0, Assert.Single(requests).Ordinal);
+        Assert.Equal(117, await reader.ReadWriterBaselineAsync(f.ChunkSize, output.AsMemory(f.ChunkSize), login.Token));
+        Assert.Equal(new[] { 0, 1 }, requests.Select(r => r.Ordinal).ToArray());
+        Assert.Equal(f.Plain, output);
+        byte[] boundary = Enumerable.Repeat((byte)0xA5, 100).ToArray();
+        Assert.Equal(17, await reader.ReadWriterBaselineAsync(f.ChunkSize - 17, boundary, login.Token));
+        Assert.Equal(f.Plain.AsSpan(f.ChunkSize - 17, 17).ToArray(), boundary[..17]);
+        Assert.All(boundary[17..], b => Assert.Equal(0xA5, b));
+        Assert.Equal(0, requests[^1].Ordinal);
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+        Assert.Equal(V8PinnedFileReader.MaxReadBytes, await reader.ReadAsync(0, output, login.Token));
+        Assert.Equal(0, await reader.ReadWriterBaselineAsync(long.MaxValue, output, login.Token));
+        Assert.All(requests, r => Assert.Equal(f.Scope, r.Scope));
+    }
+
+    [Theory]
+    [InlineData("generation")]
+    [InlineData("revision")]
+    [InlineData("length")]
+    [InlineData("ciphertext")]
+    public async Task WriterBaselineRejectsUntrustedPageWithoutChangingDestination(string wrong)
+    {
+        using var f = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        using var reader = f.Open((r, target, _) =>
+        {
+            f.Bodies[r.Ordinal].AsMemory().CopyTo(target);
+            if (wrong == "ciphertext") target.Span[^1] ^= 1;
+            var received = wrong switch
+            {
+                "generation" => r with { Scope = r.Scope with { ContentGeneration = r.Scope.ContentGeneration - 1 } },
+                "revision" => r with { Revision = r.Revision + 1 },
+                _ => r,
+            };
+            return ValueTask.FromResult(new V8PinnedChunkReceipt(received, wrong == "length" ? target.Length - 1 : target.Length));
+        }, login.Token);
+        byte[] destination = Enumerable.Repeat((byte)0xA5, f.ChunkSize).ToArray();
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ReadWriterBaselineAsync(0, destination, login.Token).AsTask());
+        Assert.All(destination, b => Assert.Equal(0xA5, b));
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+    }
+
+    [Fact]
+    public async Task WriterBaselineLogoutDuringFetchLeavesWholePageUntouched()
+    {
+        using var f = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reader = f.Open(async (r, target, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return await f.Fetch(r, target);
+        }, login.Token);
+        byte[] destination = Enumerable.Repeat((byte)0xA5, f.ChunkSize).ToArray();
+        var reading = reader.ReadWriterBaselineAsync(0, destination, login.Token).AsTask();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        login.Cancel();
+        release.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading);
+        Assert.All(destination, b => Assert.Equal(0xA5, b));
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+    }
+
     [Theory]
     [InlineData("generation")]
     [InlineData("file")]

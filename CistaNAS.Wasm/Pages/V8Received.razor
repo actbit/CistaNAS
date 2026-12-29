@@ -61,6 +61,7 @@ else
                 <button class="btn btn-outline-secondary" @onclick="() => LoadSlotPageAsync(offset)" disabled="@_busy">次のスロット</button>
             }
         }
+        @if (_revokeStatus is not null) { <p id="v8-received-revoke-status" role="status">@_revokeStatus</p> }
         @if (_hints is { } hints)
         {
             <h2>受領候補（未確認）</h2>
@@ -88,6 +89,16 @@ else
             <label for="v8-received-slot-password">スロット解除パスワード</label>
             <input id="v8-received-slot-password" type="password" class="form-control" @bind="_slotPassword" @bind:event="oninput" autocomplete="off" disabled="@_busy" />
             <button id="v8-received-unlock" class="btn btn-primary" @onclick="UnlockAsync" disabled="@_busy">所有者を照合して受領一覧を解除</button>
+            @if (_certified is { } certified && _model.CanRevokeReceivedVolume)
+            {
+                <button id="v8-received-revoke-prepare" class="btn btn-outline-danger" @onclick="PrepareRevoke" disabled="@_busy">この受領共有を解除…</button>
+                @if (_pendingRevoke == certified)
+                {
+                    <p id="v8-received-revoke-warning">受領ボリューム @certified.VolumeId.ToString("D")（所有者: @certified.OwnerId）をこのスロットから解除します。所有者のファイルや他の共有先は削除されません。再取得には新しい共有が必要です。</p>
+                    <button id="v8-received-revoke-confirm" class="btn btn-danger" @onclick="ConfirmRevokeAsync" disabled="@_busy">受領共有の解除を確定</button>
+                    <button class="btn btn-outline-secondary" @onclick="CancelRevoke" disabled="@_busy">キャンセル</button>
+                }
+            }
             @if (_names is { } names)
             {
                 <p id="v8-received-revision">確認済みリビジョン: @names.CatalogRevision</p>
@@ -136,6 +147,8 @@ else
     private CistaNasV8SigningIdentityClient.V8ReceivedVolumeHint? _selectedHint;
     private V8VerifiedSlotOwner? _verifiedOwner;
     private V8CertifiedRecipientVolume? _certified;
+    private V8CertifiedRecipientVolume? _pendingRevoke;
+    private string? _revokeStatus;
     private V8VerifiedNamespace? _names;
     private V8VerifiedNamespaceEntry? _file;
     private BufferedPreviewBudget.Lease? _previewLease, _imageLease;
@@ -237,7 +250,7 @@ else
             || _ownerPin.Length != 64 || !_ownerPin.All(Uri.IsHexDigit)
             || string.IsNullOrWhiteSpace(_ownerId) || _slotPassword.Length is < 1 or > 1024) return;
         _busy = true; _error = null;
-        ClearFile(); _names = null; _certified = null; _verifiedOwner = null;
+        ClearFile(); _names = null; _certified = null; _verifiedOwner = null; _pendingRevoke = null;
         var stop = _connection.Token;
         long version = _authVersion;
         byte[] password = Encoding.UTF8.GetBytes(_slotPassword);
@@ -261,6 +274,44 @@ else
         }
         catch (Exception) { if (Current(stop, version)) _error = "所有者署名・受領スロット・解除パスワードを確認できませんでした。"; }
         finally { CryptographicOperations.ZeroMemory(password); if (Current(stop, version)) _busy = false; }
+    }
+
+    private void PrepareRevoke()
+    {
+        if (!_busy && _model?.CanRevokeReceivedVolume == true && _certified is { } volume) _pendingRevoke = volume;
+    }
+
+    private void CancelRevoke() => _pendingRevoke = null;
+
+    private async Task ConfirmRevokeAsync()
+    {
+        if (_busy || _model is not { } model || !model.CanRevokeReceivedVolume || _certified is not { } volume
+            || _verifiedOwner is not { } owner || _pendingRevoke != volume) return;
+        _busy = true; _pendingRevoke = null; _error = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        try
+        {
+            if (_file is not null) await E2ee.ClearV8StillImageAsync(_imageCanvas);
+            ClearFile(); _names = null; _certified = null; _verifiedOwner = null; _slotPassword = "";
+            bool removed = await model.RevokeCertifiedVolumeAsync(volume, owner, stop);
+            if (!Current(stop, version)) return;
+            _selectedHint = null; _hints = null;
+            var page = await model.RefreshAsync(volume.SlotId, 0, ct: stop);
+            if (!Current(stop, version)) return;
+            _hints = page;
+            _revokeStatus = removed ? "受領共有を解除しました。所有者のファイルは削除されていません。"
+                : "解除を確認できませんでした。受信候補を更新して確認してください。";
+        }
+        catch (Exception)
+        {
+            if (Current(stop, version))
+            {
+                ClearHint(); _hints = null;
+                _revokeStatus = "解除結果を確認できません。受信候補を更新して確認してください。";
+            }
+        }
+        finally { if (Current(stop, version)) _busy = false; }
     }
 
     private async Task SelectFile(V8VerifiedNamespaceEntry file)
@@ -439,6 +490,7 @@ else
     private void ClearHint()
     {
         ClearFile(); _names = null; _verifiedOwner = null; _certified = null; _selectedHint = null;
+        _pendingRevoke = null; _revokeStatus = null;
         _ownerCardJson = _ownerId = _ownerPin = _slotPassword = "";
         _error = null;
     }

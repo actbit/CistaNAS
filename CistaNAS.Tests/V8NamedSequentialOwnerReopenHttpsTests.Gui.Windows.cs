@@ -71,6 +71,47 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    private static async Task WithSeparateWindowsMountAsync(GuiMountFixture fixture, Func<HttpMessageHandler> createHandler,
+        Func<string, Task> exercise, bool expectCloseFailure)
+    {
+        var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string letter = Enumerable.Range('T', 'Z' - 'T' + 1).Reverse()
+            .Select(c => ((char)c).ToString()).First(c => !occupied.Contains(c));
+        string mount = letter + @":\";
+        Assert.False(Directory.Exists(mount));
+        using var login = CancellationTokenSource.CreateLinkedTokenSource(fixture.Stop);
+        using var http = new HttpClient(createHandler()) { BaseAddress = fixture.Origin };
+        string token = await new CistaNasApiClient(http).LoginAsync(fixture.UserName, fixture.LoginPassword, fixture.Stop);
+        using var client = new CistaNasV8SigningIdentityClient(fixture.Origin, token, createHandler());
+        var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(fixture.Stop));
+        var owner = client.BindOwnerVolumes(identity, fixture.DeploymentId, fixture.Pin);
+        await client.ConfirmNormalResolvedWriterModeAsync(owner, fixture.Stop);
+        var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(owner, fixture.VolumeId, fixture.Stop));
+        var service = new MountService();
+        string mountKey = "qa-concurrent-native-peer";
+        try
+        {
+            var observation = await service.MountV8OwnerWritableAsync(mountKey, letter + ":", client, identity, owner, volume,
+                identity.Enrollment!.Card, fixture.VolumePassword, fixture.CommunicationPassword, login.Token);
+            Assert.Equal("CistaNAS V8", new DriveInfo(letter).VolumeLabel);
+            await exercise(mount);
+            if (expectCloseFailure)
+            {
+                await observation.CloseFailure.WaitAsync(TimeSpan.FromSeconds(10), fixture.Stop);
+                Assert.True(observation.CloseFailure.IsCompletedSuccessfully);
+                // The failed mount must actually surface its fail-closed state.
+                Console.WriteLine("V8_RISK_NATIVE_CONCURRENT_WINDOWS_CLOSE_FAILURE_SIGNAL");
+            }
+            else Assert.False(observation.CloseFailure.IsCompleted);
+        }
+        finally
+        {
+            if (service.IsMounted(mountKey)) await service.UnmountAllAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (Directory.Exists(mount)) await Task.Delay(50, deadline.Token);
+        }
+    }
+
     private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries, bool riskRandom)
     {
         // Refuse every already-assigned drive, including not-ready and protected
@@ -203,7 +244,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         ? $"V8_MIXED_WINDOWS_NATIVE_G{iteration + 1}_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}"
                         : $"V8_PG_NORMAL_GUI_NATIVE_G1_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
-                if (riskRandom) ExerciseNativeRandomRisks(mount, iteration);
+                if (riskRandom && NativeConcurrentRiskRequested)
+                    await ExerciseNativeConcurrentRisksAsync(mount, iteration, (exercise, failed) => WithSeparateWindowsMountAsync(fixture, CreateHandler, exercise, failed));
+                else if (riskRandom) ExerciseNativeRandomRisks(mount, iteration);
                 if (riskBoundaries)
                 {
                     int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];

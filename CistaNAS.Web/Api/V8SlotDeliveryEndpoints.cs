@@ -58,6 +58,17 @@ internal static class V8SlotDeliveryEndpoints
             return Results.Ok(await registry.ListReceivedHintsAsync(deploymentId, recipient.Id, slotId,
                 start, size, ctx.RequestAborted));
         }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
+        if (!readOnly) routes.MapDelete("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}", async (
+            Guid slotId, Guid volumeId, int epoch, HttpContext ctx, UserManager<ApplicationUser> accounts,
+            V8VolumeSlotRegistry registry) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var recipient = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (recipient is null) return Results.Unauthorized();
+            return await registry.RevokeOwnAttachmentAsync(deploymentId, recipient.Id, slotId, volumeId, epoch, ctx.RequestAborted)
+                ? Results.NoContent() : Results.NotFound();
+        });
         routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/key-envelope", async (Guid slotId, Guid volumeId,
             int epoch, HttpContext ctx, UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {

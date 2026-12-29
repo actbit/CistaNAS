@@ -228,6 +228,18 @@ public sealed partial class CistaNasV8SigningIdentityClient
             verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
+    // Internal bridge for the authenticated mounted owner writer only.
+    // The reader remains bound to the exact verified predecessor and its
+    // original authenticated fetch delegate; never widen recipient/public reads.
+    internal ValueTask<int> ReadVerifiedOwnerWriterBaselineAsync(V8OwnerVolumesSession login,
+        V8PinnedReadScope expected, V8PinnedFileReader reader, long offset, Memory<byte> destination, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        if (reader.Scope != expected || expected.File.DeploymentId != login.DeploymentId)
+            throw new InvalidDataException("The writer baseline differs from the verified owner predecessor.");
+        return reader.ReadWriterBaselineAsync(offset, destination, ct);
+    }
+
     private async Task<V8PinnedFileReader> OpenPinnedPathAsync(string path, Action requireLogin,
         V8PinnedReadScope expected, byte[] metadata, byte[] groupKey, CancellationToken loginLifetime,
         CancellationToken ct, bool allowAuthenticatedRamCache = false)

@@ -119,9 +119,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 name = signer is null ? V8NamespaceRecords.Seal(sourceName, group, mutation,
                     login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion)
                     : V8NamespaceRecords.SealWithSigner(sourceName, group, mutation, login.Pin, signer);
-                RequireFreeInitialName(names, name);
+                // Preserve the explicit capacity failure at the shared namespace ceiling.
+                // No body or mutation is attempted when the admission limit is exhausted.
                 var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
                 RequireInitialCapacity(capacity, length);
+                RequireFreeInitialName(names, name);
             }
             else
             {
@@ -241,6 +243,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     {
                         if (destinationDirectory is not null && RequireInitialDirectory(names, destinationDirectory, SourceName) != initialName.Mutation.ParentNodeId)
                             throw new InvalidDataException("The signed destination folder changed.");
+                        var capacity = await client.ReadNormalWriterInitialCapacityAsync(login, Target.File.VolumeId, stop).ConfigureAwait(false);
+                        RequireInitialCapacity(capacity, Length);
                         RequireFreeInitialName(names, initialName);
                     }
                     if (Target.ContentGeneration <= 2)
@@ -248,8 +252,6 @@ public sealed partial class CistaNasV8SigningIdentityClient
                         long max;
                         if (initialName is not null)
                         {
-                            var capacity = await client.ReadNormalWriterInitialCapacityAsync(login, Target.File.VolumeId, stop).ConfigureAwait(false);
-                            RequireInitialCapacity(capacity, Length);
                             max = await client.ReadNormalInitialStreamLengthAsync(login, Target, stop).ConfigureAwait(false);
                         }
                         else

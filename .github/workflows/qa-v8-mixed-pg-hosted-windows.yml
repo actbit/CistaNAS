@@ -1,7 +1,7 @@
 name: QA mixed and strict V8 Windows native mount
 on:
   push:
-    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-windows-pinned-read]
+    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v8-risk-native-conflict, test/v7-risk-native-boundaries, test/v8-risk-windows-pinned-read, test/v8-risk-recipient-revoke]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,11 +24,24 @@ jobs:
         run: |
           dotnet build CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false -p:V8PgNativeQualification=true
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF -ne 'refs/heads/test/v8-risk-recipient-revoke') {
+            dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false -p:V8PgNativeQualification=true
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Fetch verified dependencies and qualify real signed HTTPS Dokan drive
+        if: github.ref != 'refs/heads/test/v8-risk-recipient-revoke'
         shell: pwsh
         run: ./.github/qa/v8-mixed-pg-hosted-windows.ps1
+      - name: Verify actual HTTPS recipient revocation and open handle denial
+        if: github.ref == 'refs/heads/test/v8-risk-recipient-revoke'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/native-pg-windows | Out-Null
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build -c Release --filter "FullyQualifiedName=CistaNAS.Tests.V8OwnerVolumeEndpointTests.RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey" --logger "console;verbosity=normal" --logger "trx;LogFileName=recipient-revoke.trx" --results-directory artifacts/native-pg-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = 'artifacts/native-pg-windows/recipient-revoke.trx'
+          if (-not (Select-String -LiteralPath $report -SimpleMatch 'V8_RISK_RECIPIENT_REVOKE ID=R-177 ACTUAL_HTTPS_DELETE REPLAY_IDEMPOTENT OWNER_WRONG_EPOCH_DENIED OLD_HANDLE_404_UNCHANGED QUOTA_ONCE OBJECT_KEYS_EXACT')) { throw 'Missing actual revoke evidence' }
+          if (-not (Select-String -LiteralPath $report -Pattern 'V8_RISK_RECIPIENT_REVOKE OWNER_FULL_SHA=[0-9A-F]{64}')) { throw 'Missing owner full SHA evidence' }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:

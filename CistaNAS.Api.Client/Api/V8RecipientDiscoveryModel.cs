@@ -91,6 +91,30 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         CancellationToken ct = default)
         => (await ReadVerifiedAttachmentAsync(volumeId, trustedOwner, ct).ConfigureAwait(false))?.Volume;
 
+    /// <summary>True only in serving modes that explicitly permit existing-volume controls.</summary>
+    public bool CanRevokeReceivedVolume => _client.CanWriteExistingVolumeControlPlane && !_login.IsCancellationRequested;
+
+    /// <summary>Explicit user-confirmed removal of the current verified attachment; this
+    /// does not delete the owner's file, erase received plaintext, or revoke other slots.
+    /// Re-read the signed grant before sending; invalidate the discovery page even on an
+    /// uncertain response so the UI must refresh rather than reusing stale access.</summary>
+    public async Task<bool> RevokeCertifiedVolumeAsync(V8CertifiedRecipientVolume selected,
+        V8VerifiedSlotOwner owner, CancellationToken ct = default)
+    {
+        using var op = BeginOperation(ct);
+        if (!CanRevokeReceivedVolume) return false;
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return false;
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            if (_disposed || attachment.Revision != _revision) return false;
+            ++_revision;
+            _page = null;
+        }
+        return await _client.RevokeReceivedVolumeAsync(_scope, attachment.Key, _login, op.Token).ConfigureAwait(false);
+    }
+
     /// <summary>Return untrusted file coordinates only. A fresh attachment verification must
     /// match the already certified recipient selection before making the list request.</summary>
     internal async Task<V8ReceivedFileHintPage?> ListCertifiedVolumeFilesAsync(
