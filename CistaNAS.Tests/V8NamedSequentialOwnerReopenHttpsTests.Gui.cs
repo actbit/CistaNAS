@@ -7,6 +7,8 @@ using Avalonia.Automation.Peers;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Api;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.Views;
 using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Shared.Crypto.V8;
@@ -72,9 +74,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             initialSha = SHA256.HashData(oracle);
         }
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries || riskRandom ? 15 : mixed ? 5 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(twoGibBoundary ? 90 : gib ? 40 : dense || riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 5 : 3));
         try
         {
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is { } legacy)
+                await ExerciseLegacyLinuxAsync(origin, user, Required("LOGIN_PASSWORD"), legacy, stop.Token);
             await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
                 Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
                 new V8SlotSignerPin(user, Required("FINGERPRINT")), dense ? "pg-mixed-linux-dense.bin" : mixed ? "pg-mixed-linux-sparse.bin" : "pg-native-gui-sparse.bin",
@@ -85,6 +89,49 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             CryptographicOperations.ZeroMemory(volumePassword);
             CryptographicOperations.ZeroMemory(communicationPassword);
+        }
+    }
+
+    private static async Task ExerciseLegacyLinuxAsync(Uri origin, string user, string login, string password, CancellationToken ct)
+    {
+        static async Task<int> Exec(string command, params string[] args)
+        {
+            var spec = new ProcessStartInfo(command) { UseShellExecute = false };
+            foreach (string arg in args) spec.ArgumentList.Add(arg);
+            using var process = Process.Start(spec)!;
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            return process.ExitCode;
+        }
+        for (int iteration = 0; iteration < 2; iteration++)
+        {
+            using var http = new HttpClient { BaseAddress = origin, Timeout = TimeSpan.FromMinutes(2) };
+            var api = new CistaNasApiClient(http);
+            api.SetToken(await api.LoginAsync(user, login, ct));
+            await using var fileSystem = await MountService.OpenE2eeFileSystemAsync(LegacyNativeVolume, api, user, password, password);
+            var mount = Directory.CreateTempSubdirectory("qa-v7-risk-native-");
+            await using var adapter = new E2eeFuseAdapter(fileSystem, new() { MountPoint = mount.FullName, CommitOnRelease = false });
+            Task loop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunWritableForeground(adapter), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            try
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromSeconds(20));
+                while (await Exec("mountpoint", "-q", mount.FullName) != 0)
+                {
+                    if (loop.IsCompleted) { await loop; throw new IOException("V7 FUSE exited before mount."); }
+                    await Task.Delay(50, limit.Token);
+                }
+                ExerciseLegacyNativeBoundaryFiles(mount.FullName, iteration);
+            }
+            finally
+            {
+                if (!loop.IsCompleted)
+                {
+                    Assert.Equal(0, await Exec("fusermount3", "-u", mount.FullName));
+                    await loop.WaitAsync(TimeSpan.FromSeconds(20));
+                }
+                Assert.Equal(32, await Exec("mountpoint", "-q", mount.FullName));
+                mount.Delete();
+            }
         }
     }
 

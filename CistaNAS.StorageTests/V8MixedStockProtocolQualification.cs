@@ -40,6 +40,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private readonly byte[] _second = Enumerable.Range(0, 65537).Select(i => (byte)(i * 23 + 9)).ToArray();
     private const string GroupName = "qa-old-v7-mixed", VolumeName = "group__" + GroupName;
     private string? _firstId, _secondId;
+    private readonly Dictionary<string, (byte[] Expected, string Name)> _legacyNativeFiles = [];
     internal Guid NewVolume { get; } = Guid.NewGuid();
     internal Guid? BrowserVolume { get; private set; }
     internal Guid? AndroidVolume { get; private set; }
@@ -289,7 +290,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
                 ?? throw new InvalidOperationException("Missing isolated Linux GUI fixture project.");
             await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
-                _deployment, linuxVolume, pin, _login, phrase, volumePassword, ct, mixedLinux: true);
+                _deployment, linuxVolume, pin, _login, phrase, volumePassword, ct, mixedLinux: true, legacyPassword: _legacyPassword);
             if (V8StockPgNativeGuiQualification.DenseLinuxRequested)
             {
                 Assert.False(BoundaryQualificationRequested);
@@ -335,10 +336,29 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
                 ?? throw new InvalidOperationException("Missing isolated Windows GUI fixture project.");
             await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath,
-                _deployment, windowsVolume, pin, _login, phrase, volumePassword, ct, mixedWindows: true);
+                _deployment, windowsVolume, pin, _login, phrase, volumePassword, ct, mixedWindows: true, legacyPassword: _legacyPassword);
         }
 #endif
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+        if (V8StockPgNativeGuiQualification.LegacyNativeRequested)
+        {
+            using var legacyHttp = new HttpClient(trust()) { BaseAddress = origin };
+            var legacy = new CistaNasApiClient(legacyHttp);
+            legacy.SetToken(await legacy.LoginAsync(_owner, _login, ct));
+            await legacy.MountV7GroupAsync(GroupName, ct);
+            var listing = await legacy.ListEntriesAsync(VolumeName, ct);
+            for (int i = 0; i < V8StockPgNativeGuiQualification.NativeBoundaryLengths.Length; i++)
+            {
+                string name = V8StockPgNativeGuiQualification.LegacyNativeName(i);
+                var item = Assert.Single(listing.Files, e => E2eeCrypto.DecryptFilename(e.EncryptedName, _legacyMaster) == name);
+                byte[] expected = V8StockPgNativeGuiQualification.NativeBoundaryOracle(i);
+                Assert.True(_legacyNativeFiles.TryAdd(item.FileId, (expected, name)));
+                Assert.Equal(E2eeCrypto.ComputeChunkCount(expected.Length, 1048576), item.ChunkCount);
+                Assert.Equal(E2eeCrypto.ComputeEncryptedLength(expected.Length, 1048576), item.EncryptedLength);
+                await VerifyLegacyAsync(legacy, item.FileId, name, expected, ct);
+                Console.WriteLine($"V7_RISK_NATIVE_SIZE_HTTPS ID=R-{i + 1:D3} BYTES={expected.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
+            }
+        }
         if (V8StockPgNativeGuiQualification.NativeRandomRequested)
         {
             Guid id = LinuxVolume ?? WindowsVolume ?? throw new InvalidDataException("Native random volume absent.");
@@ -1569,7 +1589,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         byte[] data = Assert.IsType<byte[]>(await copy.ReadAsync(VolumeName + "/catalog-e2ee.json"));
         var catalog = Assert.IsType<CistaNAS.Web.Models.E2eeCatalog>(JsonSerializer.Deserialize<CistaNAS.Web.Models.E2eeCatalog>(data,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }));
-        foreach (var (id, expected, name) in new[] { (_firstId!, _firstUpdated!, "old-before-v8.bin"), (_secondId!, _second, "old-after-v8.bin") })
+        foreach (var (id, expected, name) in new[] { (_firstId!, _firstUpdated!, "old-before-v8.bin"), (_secondId!, _second, "old-after-v8.bin") }.Concat(_legacyNativeFiles.Select(x => (x.Key, x.Value.Expected, x.Value.Name))))
         {
             var entry = catalog.Files[id]; Assert.False(entry.UploadPending);
             Assert.Equal(name, E2eeCrypto.DecryptFilename(entry.EncryptedName, _legacyMaster));
@@ -1587,6 +1607,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     output.Write(plain); CryptographicOperations.ZeroMemory(plain);
                 }
                 Assert.Equal(expected, output.ToArray());
+                if (_legacyNativeFiles.ContainsKey(id))
+                    Console.WriteLine($"V7_RISK_NATIVE_SIZE_RESTORED ID=R-{name.Substring(15, 3)} BYTES={expected.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
             }
             finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
         }
@@ -1598,10 +1620,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.NativeBoundaryRequested ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif

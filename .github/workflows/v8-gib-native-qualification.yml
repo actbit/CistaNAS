@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v7-risk-native-boundaries]
   workflow_dispatch:
 permissions:
   contents: read
@@ -134,6 +134,9 @@ jobs:
             else
               export CISTANAS_QA_PG_LINUX_RISK_RANDOM=1
             fi
+          elif [[ "$GITHUB_REF" == refs/heads/test/v7-risk-native-boundaries ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_NATIVE_V7_BOUNDARIES=1
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-token-expiry ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_TOKEN_EXPIRY=1
@@ -151,7 +154,7 @@ jobs:
             grep -E 'V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
-          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow ]]; then
+          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$GITHUB_REF" != refs/heads/test/v7-risk-native-boundaries ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
             grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
@@ -224,6 +227,15 @@ jobs:
             grep -F 'V8_RISK_RANDOM_NOOP ID=R-040 GENERATION=2 NO_DELTA_ADMISSION' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES=[1-9][0-9]* PRIOR_BODY_RETAINED' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED' artifacts/test-results/pg-mixed-linux-native-gui.trx
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/test/v7-risk-native-boundaries ]]; then
+            for risk in 001 002 003 004 005 006 007 008; do
+              for iteration in 0 1; do
+                grep -E "V7_RISK_NATIVE_SIZE ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64} ITERATION=${iteration} EOF" artifacts/test-results/pg-mixed-linux-native-gui.trx
+              done
+              grep -E "V7_RISK_NATIVE_SIZE_HTTPS ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+              grep -E "V7_RISK_NATIVE_SIZE_RESTORED ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+            done
           fi
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
             for risk in $(seq -w 001 008); do
