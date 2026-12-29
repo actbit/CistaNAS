@@ -2095,7 +2095,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         using var sdk = new Amazon.S3.AmazonS3Client(access, secret, new Amazon.S3.AmazonS3Config
         { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true });
         await using var objects = new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix,
-            sdk, new S3ConditionalRequestOptions(), enableImmutableCreate: true);
+            sdk, new CistaNAS.Web.Configuration.S3ConditionalRequestOptions(), enableImmutableCreate: true);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (string key in (await objects.ListAsync(null, ct)).Order(StringComparer.Ordinal))
         {
