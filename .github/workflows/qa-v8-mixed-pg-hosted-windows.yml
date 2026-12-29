@@ -1,7 +1,7 @@
 name: QA mixed and strict V8 Windows native mount
 on:
   push:
-    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v7-risk-native-boundaries, test/v8-risk-windows-pinned-read, test/v8-risk-recipient-revoke]
+    branches: [qa/v8-mixed-pg-hosted-windows, qa/v8-namespace-unrelated-read, test/v8-risk-native-boundaries, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v8-risk-native-folder-create, test/v7-risk-native-boundaries, test/v8-risk-windows-pinned-read, test/v8-risk-recipient-revoke, test/v8-risk-cross-volume, test/v8-risk-native-verified]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,6 +10,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   native-pg-dokan:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(github.ref == 'refs/heads/test/v8-risk-native-verified' && '["native-folder-create","cross-volume"]' || '["original"]') }}
+    env:
+      CISTANAS_QA_WINDOWS_PROFILE: ${{ matrix.profile }}
     runs-on: windows-2025
     timeout-minutes: 55
     steps:
@@ -45,6 +51,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: v8-mixed-and-strict-pg-windows-native-results
+          name: ${{ matrix.profile == 'original' && 'v8-mixed-and-strict-pg-windows-native-results' || format('v8-mixed-and-strict-pg-windows-native-results-{0}', matrix.profile) }}
           path: artifacts/native-pg-windows/*.trx
           retention-days: 14

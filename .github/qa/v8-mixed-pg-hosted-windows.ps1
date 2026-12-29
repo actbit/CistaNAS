@@ -1,8 +1,15 @@
 # Ephemeral GitHub-hosted runner only. Do not run this driver-install step on a personal PC.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+$qaRef = $env:GITHUB_REF
+if ($qaRef -eq 'refs/heads/test/v8-risk-native-verified') {
+    if ($env:CISTANAS_QA_WINDOWS_PROFILE -notin @('native-folder-create','cross-volume')) {
+        throw 'Explicit integrated Windows qualification profile required.'
+    }
+    $qaRef = "refs/heads/test/v8-risk-$($env:CISTANAS_QA_WINDOWS_PROFILE)"
+}
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($qaRef -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $qaRef -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $qaRef -eq 'refs/heads/test/v8-risk-native-boundaries' -or $qaRef -eq 'refs/heads/test/v8-risk-native-random' -or $qaRef -eq 'refs/heads/test/v8-risk-native-truncate' -or $qaRef -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $qaRef -eq 'refs/heads/test/v8-risk-native-handles' -or $qaRef -eq 'refs/heads/test/v8-risk-native-identical' -or $qaRef -eq 'refs/heads/test/v8-risk-native-open-move' -or $qaRef -eq 'refs/heads/test/v8-risk-native-conflict' -or $qaRef -eq 'refs/heads/test/v8-risk-native-move-save' -or $qaRef -eq 'refs/heads/test/v8-risk-native-delete-save' -or $qaRef -eq 'refs/heads/test/v8-risk-native-folder-create' -or $qaRef -eq 'refs/heads/test/v7-risk-native-boundaries' -or $qaRef -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or $qaRef -eq 'refs/heads/test/v8-risk-cross-volume' -or ($qaRef -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -105,37 +112,44 @@ try {
     $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
     $env:CISTANAS_QA_PG_GUI_RESULTS = $results
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-cross-volume') {
+        $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME = '1'
+        $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE = '1'
+    }
+    if ($qaRef -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_PINNED_READ = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-boundaries') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_BOUNDARIES = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-random') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_RANDOM = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-truncate') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_TRUNCATE = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-handles') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_HANDLES = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-open-move') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_OPEN_MOVE = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-conflict') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_CONFLICT = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-move-save') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_MOVE_SAVE = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-delete-save') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_DELETE_SAVE = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-folder-create') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_FOLDER_CREATE = '1'
+    }
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $qaRef -eq 'refs/heads/test/v8-risk-native-identical') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW = '1'
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries') {
+    if ($qaRef -eq 'refs/heads/test/v7-risk-native-boundaries') {
         $env:CISTANAS_QA_PG_NATIVE_V7_BOUNDARIES = '1'
         $env:CISTANAS_QA_PG_RISK_MALFORMED = '1'
     }
@@ -147,7 +161,19 @@ try {
     Get-Content -LiteralPath (Join-Path $root 'test-out.log')
     Get-Content -LiteralPath (Join-Path $root 'test-error.log')
     if ($test.ExitCode -ne 0) { throw "Native PG qualification exited $($test.ExitCode)." }
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-folder-create') {
+        dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build -c Release --filter "FullyQualifiedName=CistaNAS.Tests.V8DokanManagedReadOnlyTests.NormalResolvedOwnerSessionManagedRandomCreateMoveDeleteAndReopen" --logger "trx;LogFileName=namespace-managed-dokan.trx" --results-directory $results
+        if ($LASTEXITCODE -ne 0) { throw 'Managed directory access regression failed.' }
+        $managed = Get-Content (Join-Path $results 'namespace-managed-dokan.trx') -Raw
+        if (-not $managed.Contains('V8_DOKAN_DIRECTORY_ADD_SUBDIRECTORY_OPEN_NOT_FILE_APPEND')) { throw 'Missing managed directory metadata access proof.' }
+    }
     $report = Get-Content (Join-Path $results 'pg-stock-windows.trx') -Raw
+    if ($qaRef -eq 'refs/heads/test/v8-risk-cross-volume') {
+        foreach ($g in 1,2) {
+            if (-not $report.Contains("V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM=WINDOWS PARALLEL_GENERATION=$g TWO_MOUNTS_DETACHED")) { throw 'Missing two distinct native mounts' }
+        }
+        if (-not $report.Contains('V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS')) { throw 'Missing independent pair restoration' }
+    }
     $gui = Get-Content (Join-Path $results 'pg-stock-native-gui.trx') -Raw
     foreach ($marker in @('V8_PG_NATIVE_DISPOSABLE_CLUSTER_CONFIRMED','V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT','V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE')) {
         if (-not $report.Contains($marker)) { throw "Missing $marker" }
@@ -157,7 +183,7 @@ try {
     foreach ($marker in @('V8_MIXED_WINDOWS_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT','V8_MIXED_WINDOWS_DOKAN_G1_G2_G3')) {
         if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-windows-pinned-read') {
         if ($mixedGui -notmatch 'V8_RISK_NATIVE_PINNED_EXTERNAL_COMMIT SAVE=[0-9a-f]{32} G2') { throw 'Missing independent login G2 commit' }
         if ($mixedGui -notmatch 'V8_RISK_NATIVE_PINNED_READ G1=[0-9A-F]{64} NEW_G2=[0-9A-F]{64} BYTES=17825829') { throw 'Missing pinned native old and reopened new full SHA' }
     }
@@ -170,7 +196,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native unrelated-handle namespace qualification failed.' }
     $namespaceNative = Get-Content (Join-Path $results 'namespace-native-dokan.trx') -Raw
     if (-not $namespaceNative.Contains('V8_NAMESPACE_RISK_DOKAN_NATIVE_MOVE_REPLACE_UNLINK_UNRELATED_PINNED_READ')) { throw 'No native unrelated-handle namespace proof.' }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-boundaries') {
         $boundaryGui = Get-Content -Raw -LiteralPath (Join-Path $results 'pg-mixed-windows-native-gui.trx')
         foreach ($i in 1..8) {
             $risk = 'R-{0:D3}' -f $i
@@ -181,7 +207,7 @@ try {
             if ($report -notmatch "V8_RISK_NATIVE_SIZE_HTTPS ID=$risk BYTES=[0-9]+ SHA=[0-9A-F]{64} EOF") { throw "Missing direct HTTPS boundary $risk" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-random') {
         foreach ($risk in @('021','022','023','024','025','026','027','029')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing random native $risk $iteration" }
@@ -198,7 +224,7 @@ try {
             if (-not $report.Contains("V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals")) { throw "Missing changed ordinal proof $risk" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-truncate') {
         foreach ($risk in @('030','031','032','033','034')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing truncate native $risk $iteration" }
@@ -213,7 +239,7 @@ try {
             if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing truncate changed ordinal $risk" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-handles') {
         foreach ($risk in @('028','035','036','037')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing handle native $risk $iteration" }
@@ -231,7 +257,7 @@ try {
             if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-open-move') {
         foreach ($risk in @('041','042')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing handle native $risk $iteration" }
@@ -249,7 +275,19 @@ try {
             if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-folder-create') {
+        foreach ($iteration in 0..2) {
+            if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-076 ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing folder-create native iteration $iteration" }
+        }
+        foreach ($generation in 1..3) {
+            if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-076 GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing folder-create restore $generation" }
+        }
+        if (-not $mixedGui.Contains('V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 DIRTY_CHILD_FIRST PARENT_MOVE_EXPLICIT_CONFLICT CHILD_G1_CONFIRMED')) { throw "Missing dirty-first folder race" }
+        if (-not $mixedGui.Contains('V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 PARENT_MOVE_FIRST STALE_CHILD_CREATE_EXPLICIT_ERROR')) { throw "Missing move-first folder race" }
+        if (-not $report.Contains('V8_RISK_NATIVE_FOLDER_CREATE_RESTORED ID=R-076 STABLE_PARENT NEW_PATH_ONLY EXACT_G1_G2_G3_RECEIPTS NO_STALE_CHILD')) { throw "Missing folder race independent restore" }
+        if ($report -notmatch 'V8_RISK_RANDOM_HTTPS ID=R-076 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}') { throw "Missing folder-create fresh HTTPS" }
+    }
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-delete-save') {
         foreach ($iteration in 0..2) {
             if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-075 ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing delete-save native iteration $iteration" }
         }
@@ -262,7 +300,7 @@ try {
         if ($report -notmatch 'V8_RISK_NATIVE_DELETE_SAVE_OLD_RESTORED ID=R-075 GENERATION=1 BYTES=2097153 SHA=[0-9A-F]{64}') { throw "Missing old terminal full SHA restore" }
         if ($report -notmatch 'V8_RISK_RANDOM_HTTPS ID=R-075 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}') { throw "Missing delete-save fresh HTTPS" }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-move-save') {
         foreach ($iteration in 0..2) {
             if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-074 ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing move-save native iteration $iteration" }
         }
@@ -273,7 +311,7 @@ try {
         if (-not $report.Contains('V8_RISK_NATIVE_MOVE_SAVE_RESTORED ID=R-074 SAME_ID EXACT_G1_G2_G3_RECEIPTS NEW_NAME_ONLY')) { throw "Missing move-save independent restore" }
         if ($report -notmatch 'V8_RISK_RANDOM_HTTPS ID=R-074 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}') { throw "Missing move-save fresh HTTPS" }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-conflict') {
         foreach ($risk in @('068','069')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing handle native $risk $iteration" }
@@ -293,7 +331,7 @@ try {
             if (-not $report.Contains("V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-$risk EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION")) { throw "Missing restored conflict $risk" }
         }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical') {
+    if ($qaRef -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $qaRef -eq 'refs/heads/test/v8-risk-native-identical') {
         foreach ($risk in @('038','040')) {
             foreach ($iteration in 0..2) {
                 if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-$risk ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing native $risk $iteration" }
@@ -308,7 +346,7 @@ try {
         if ($report -notmatch 'V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=0 NEW_CIPHERTEXT_BYTES=0 NO_DELTA_ADMISSION LIVE_KEYS_EXACT') { throw 'Missing equal-page measured physical delta' }
         if (-not $mixedGui.Contains('V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED')) { throw 'Missing native overflow rejection' }
     }
-    if ($env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries') {
+    if ($qaRef -eq 'refs/heads/test/v7-risk-native-boundaries') {
         foreach ($pair in @('R-306:409','R-307:400','R-308:400','R-309:400','R-317:409','R-318:404','R-316-zero:404','R-172:401')) {
             $risk, $code = $pair.Split(':')
             if (-not $report.Contains("V8_RISK_MALFORMED ID=$risk HTTP=$code EXACT_DB_UNCHANGED")) { throw "Missing malformed $risk" }

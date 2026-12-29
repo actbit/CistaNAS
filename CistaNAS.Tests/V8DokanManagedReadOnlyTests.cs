@@ -985,6 +985,19 @@ public sealed class V8DokanManagedReadOnlyTests
                         FileMode.CreateNew, FileOptions.None, FileAttributes.Directory, d));
                     fs.Cleanup(folder, d);
                 }
+                // Native Windows MoveDirectory opens the destination parent
+                // using FILE_ADD_SUBDIRECTORY == AppendData. This is a
+                // metadata directory handle and must not enter file append.
+                var addSubdirectory = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(directory,
+                    DokanFileAccess.AppendData | DokanFileAccess.Synchronize, FileShare.ReadWrite | FileShare.Delete,
+                    FileMode.Open, FileOptions.None, FileAttributes.None, addSubdirectory));
+                Assert.True(addSubdirectory.IsDirectory);
+                fs.Cleanup(directory, addSubdirectory);
+                Assert.False(fs.HasCloseFailure);
+                Assert.Equal(DokanResult.AccessDenied, fs.CreateFile(directory, DokanFileAccess.AppendData,
+                    FileShare.ReadWrite, FileMode.Append, FileOptions.None, FileAttributes.Directory, new CallbackInfo()));
+                Console.WriteLine("V8_DOKAN_DIRECTORY_ADD_SUBDIRECTORY_OPEN_NOT_FILE_APPEND");
 
                 var h = new CallbackInfo();
                 Assert.Equal(DokanResult.Success, fs.CreateFile(path, access, FileShare.None,

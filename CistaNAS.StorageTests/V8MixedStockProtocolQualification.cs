@@ -49,6 +49,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool CrossVolumeRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME") == "1";
+    private readonly Guid[] crossVolumeIds = [Guid.NewGuid(), Guid.NewGuid()];
+    private readonly V8PinnedReadScope?[] crossVolumeG1 = new V8PinnedReadScope?[2];
+    private readonly V8PinnedReadScope?[] crossVolumeG2 = new V8PinnedReadScope?[2];
+    internal int CrossVolumeCount => CrossVolumeRequested ? crossVolumeIds.Length : 0;
+    private const string CrossVolumeName = "same-name-separate-volume.bin";
+    internal static byte[] CrossVolumeOracle(int index, int generation)
+    {
+        byte[] bytes = Enumerable.Range(0, 2 * 1048576 + 1)
+            .Select(i => unchecked((byte)(i * 37 + (i >> 11) * 19 + index * 43 + 7))).ToArray();
+        if (generation == 2) bytes[index == 0 ? 12345 : 1048576 + 77] ^= 0xff;
+        return bytes;
+    }
     internal static bool AuthRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_AUTHORIZATION") == "1";
     internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
     private V8FileDekContext? _malformedTarget;
@@ -60,11 +73,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool DbDiskFullRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISK_FULL") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
     internal static bool S3KeyCollisionRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_KEY_COLLISION") == "1";
+    internal static bool S3DelayRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_DELAY") == "1";
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL") == "1";
-    internal static bool ReplayRiskRequested => DbDiskFullRequested || S3KeyCollisionRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ReplayRiskRequested => DbDiskFullRequested || S3DelayRequested || S3KeyCollisionRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
@@ -87,6 +101,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (V8StockPgNativeGuiQualification.FourGibBoundaryRequested) return 4;
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeFolderCreateRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeDeleteSaveRequested) return 4;
             if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested) return 3;
@@ -297,6 +312,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Console.WriteLine("V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN");
         if (BoundaryQualificationRequested)
             await VerifyBoundaryQualificationAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
+        if (CrossVolumeRequested)
+            await VerifyCrossVolumeAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
         if (NamedInitialRecoveryRequested)
         {
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -309,6 +326,15 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             RecoveryVolume = recoveryVolume;
         }
 #if CISTANAS_PG_BROWSER_QA
+        if (CrossVolumeRequested && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE") == "1")
+        {
+            // The extra native qualification deliberately creates separate
+            // login sessions on the same loopback IP. Let the stock 60s
+            // auth limiter window expire before the ordinary browser
+            // login/logout/re-login checks; do not raise or bypass its limit.
+            await Task.Delay(TimeSpan.FromSeconds(61), ct);
+            Console.WriteLine("V8_RISK_CROSS_VOLUME NATIVE_LOGINS_DRAINED_BEFORE_BROWSER");
+        }
         BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
         if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
@@ -410,7 +436,13 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
                     freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
-                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1, listing.Entries.Count);
+                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 +
+                    (V8StockPgNativeGuiQualification.NativeFolderCreateRequested ? 1 : 0), listing.Entries.Count);
+                if (V8StockPgNativeGuiQualification.NativeFolderCreateRequested)
+                {
+                    Assert.Contains(listing.Entries, e => e.RelativePath == "risk-parent-076-moved" && e.FileScope is null);
+                    Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-parent-076" || e.RelativePath.EndsWith("/stale-child.bin", StringComparison.Ordinal));
+                }
                 if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
                     Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-random-041.bin");
                 if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested)
@@ -1009,6 +1041,177 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
         }
         finally { CryptographicOperations.ZeroMemory(basis); }
+    }
+
+    private async Task VerifyCrossVolumeAsync(CistaNasApiClient api, Uri origin, Func<HttpClientHandler> trust,
+        V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] password, byte[] phrase, CancellationToken ct)
+    {
+        Assert.True(origin.IsLoopback && origin.Scheme == "https"
+            && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        string tokenA = await api.LoginAsync(_owner, _login, ct), tokenB = await api.LoginAsync(_owner, _login, ct);
+        using var a = new CistaNasV8SigningIdentityClient(origin, tokenA, trust());
+        using var b = new CistaNasV8SigningIdentityClient(origin, tokenB, trust());
+        CistaNasV8SigningIdentityClient[] devices = [a, b];
+        V8OwnerVolumesSession[] sessions = [a.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await a.GetOwnAsync(ct)), _deployment, pin),
+            b.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await b.GetOwnAsync(ct)), _deployment, pin)];
+        var volumes = new V8OwnOwnerVolume[2];
+        byte[][] keys = [[], []];
+        try
+        {
+            for (int index = 0; index < 2; index++)
+            {
+                var creation = devices[index].PrepareSignedOwnerVolume(sessions[index], crossVolumeIds[index], password, phrase);
+                Assert.Equal(V8OwnerVolumeCreation.Created, await devices[index].CreateSignedOwnerVolumeAsync(sessions[index], creation, ct));
+                volumes[index] = await devices[index].ConfirmCreatedSignedOwnerVolumeAsync(sessions[index], creation, ct);
+                Assert.Equal(crossVolumeIds[index], volumes[index].Scope.VolumeId);
+                using var unlock = V8OwnerPasswordBootstrap.Open(volumes[index].Scope, volumes[index].PasswordWrap, password);
+                keys[index] = unlock.Borrow().ToArray();
+            }
+            Assert.False(CryptographicOperations.FixedTimeEquals(keys[0], keys[1]));
+            for (int generation = 1; generation <= 2; generation++)
+            {
+                int currentGeneration = generation;
+                bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE") == "1";
+                V8PinnedReadScope[] parallel;
+                if (native)
+                {
+#if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+                    using var rootCert = X509CertificateLoader.LoadCertificate(_nativeRoot);
+                    string caPath = Path.Combine(_runtime, "fixture-cross-volume-ca.pem");
+                    File.WriteAllText(caPath, rootCert.ExportCertificatePem());
+                    string project = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")
+                        ?? throw new InvalidOperationException("Missing isolated cross volume native fixture project.");
+                    await V8StockPgNativeGuiQualification.RunAsync(project, origin, caPath, _deployment, crossVolumeIds[0],
+                        pin, _login, phrase, password, ct, crossPeer: crossVolumeIds[1], crossGeneration: currentGeneration);
+                    parallel = new V8PinnedReadScope[2];
+                    for (int index = 0; index < 2; index++)
+                    {
+                        var names = Assert.IsType<V8VerifiedNamespace>(await devices[index].ListVerifiedOwnerNamespaceAsync(sessions[index],
+                            enrollment.Card, crossVolumeIds[index], 1, keys[index], ct, currentGeneration, ct));
+                        parallel[index] = Assert.IsType<V8PinnedReadScope>(Assert.Single(names.Entries).FileScope);
+                    }
+#else
+                    throw new InvalidOperationException("Requires native qualification build.");
+#endif
+                }
+                else
+                {
+                    using var preparedA = await devices[0].PrepareNormalOwnerStreamAsync(sessions[0], volumes[0], enrollment.Card,
+                        CrossVolumeName, CrossVolumeOracle(0, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                        generation == 2 ? crossVolumeG1[0] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                    using var preparedB = await devices[1].PrepareNormalOwnerStreamAsync(sessions[1], volumes[1], enrollment.Card,
+                        CrossVolumeName, CrossVolumeOracle(1, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                        generation == 2 ? crossVolumeG1[1] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                    using var inputA = new MemoryStream(CrossVolumeOracle(0, currentGeneration), writable: false);
+                    using var inputB = new MemoryStream(CrossVolumeOracle(1, currentGeneration), writable: false);
+                    parallel = await Task.WhenAll(preparedA.SaveAsync(inputA, ct), preparedB.SaveAsync(inputB, ct));
+                }
+                Assert.NotEqual(parallel[0].File.FileId, parallel[1].File.FileId);
+                for (int index = 0; index < 2; index++)
+                {
+                    Assert.Equal(crossVolumeIds[index], parallel[index].File.VolumeId);
+                    Assert.Equal(currentGeneration, parallel[index].ContentGeneration);
+                    if (currentGeneration == 1) crossVolumeG1[index] = parallel[index];
+                    else { Assert.Equal(crossVolumeG1[index]!.File, parallel[index].File); crossVolumeG2[index] = parallel[index]; }
+                    var names = Assert.IsType<V8VerifiedNamespace>(await devices[index].ListVerifiedOwnerNamespaceAsync(sessions[index],
+                        enrollment.Card, crossVolumeIds[index], 1, keys[index], ct, currentGeneration, ct));
+                    var liveEntry = Assert.Single(names.Entries);
+                    Assert.Equal(CrossVolumeName, liveEntry.RelativePath);
+                    Assert.Equal(parallel[index], liveEntry.FileScope);
+                    using var reader = await devices[index].OpenVerifiedOwnerPinnedFileAsync(sessions[index], parallel[index],
+                        liveEntry.VerifiedMetadata!, keys[index], ct, ct);
+                    await VerifyCrossVolumeBytes(reader, index, currentGeneration, native ? "NATIVE_PARALLEL" : "HTTPS_PARALLEL", ct);
+                }
+            }
+            // A fresh ordinary login on the same account sees both independent
+            // identities and their exact current content, not a cached alias.
+            using var reauth = new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), trust());
+            var session = reauth.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await reauth.GetOwnAsync(ct)), _deployment, pin);
+            for (int index = 0; index < 2; index++)
+            {
+                var volume = Assert.IsType<V8OwnOwnerVolume>(await reauth.ReadOwnOwnerVolumeAsync(session, crossVolumeIds[index], ct));
+                using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, password);
+                byte[] freshKey = unlock.Borrow().ToArray();
+                try
+                {
+                    Assert.Equal(keys[index], freshKey);
+                    var names = Assert.IsType<V8VerifiedNamespace>(await reauth.ListVerifiedOwnerNamespaceAsync(session, enrollment.Card,
+                        crossVolumeIds[index], 1, freshKey, ct, 2, ct));
+                    var entry = Assert.Single(names.Entries);
+                    Assert.Equal(crossVolumeG2[index], entry.FileScope);
+                    using var reader = await reauth.OpenVerifiedOwnerPinnedFileAsync(session, entry.FileScope!, entry.VerifiedMetadata!, freshKey, ct, ct);
+                    await VerifyCrossVolumeBytes(reader, index, 2, "HTTPS_RELOGIN", ct);
+                }
+                finally { CryptographicOperations.ZeroMemory(freshKey); }
+            }
+            Console.WriteLine("V8_RISK_CROSS_VOLUME ID=R-080 SAME_OWNER_TWO_LOGINS SAME_NAME DISTINCT_VOLUME_FILE_AND_GROUP_KEYS PARALLEL_G1_G2 RELOGIN");
+        }
+        finally { foreach (var key in keys) CryptographicOperations.ZeroMemory(key); }
+    }
+
+    internal async Task VerifyRetainedCrossVolumeAsync(AppDbContext restored, IStorageProvider objects,
+        V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] password, CancellationToken ct)
+    {
+        Assert.True(CrossVolumeRequested);
+        for (int index = 0; index < 2; index++)
+        {
+            Guid volumeId = crossVolumeIds[index];
+            var boot = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored)
+                .ReadVerifiedCreationAsync(_deployment, volumeId, pin, ct));
+            using var unlock = V8OwnerPasswordBootstrap.Open(boot.Proof.Scope, boot.PasswordWrap, password);
+            byte[] key = unlock.Borrow().ToArray();
+            try
+            {
+                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(restored, objects)
+                    .ListAsync(_deployment, volumeId, 1, _owner, null, ct));
+                var names = V8NamespaceProjection.Open(snapshot, _deployment, volumeId, 1, pin, card, key);
+                var entry = Assert.Single(names.Entries);
+                Assert.Equal(CrossVolumeName, entry.RelativePath);
+                var current = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(crossVolumeG2[index], current);
+                var descriptor = await restored.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                    r.DeploymentId == _deployment && r.VolumeId == volumeId && r.FileId == current.File.FileId, ct);
+                Assert.True(V8InitialNameLineage.TryRead(descriptor, out var initial));
+                var prior = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(restored, current.File,
+                    initial!, pin, card, ct));
+                Assert.Equal(crossVolumeG1[index], prior.Reservation.Target);
+                var next = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored)
+                    .DescribeNamedOwnForAccountAsync(current, _owner, ct));
+                foreach (var proof in new[] { prior, next })
+                {
+                    var layout = V8ReadManifestCommitment.OpenVerifiedLayout(proof.Reservation.Target, proof.EncryptedMetadata, proof.Dek, key,
+                        proof.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                    using var reader = V8PinnedFileReader.Open(proof.Reservation.Target, layout, key, async (request, destination, token) =>
+                    {
+                        byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(
+                            V8SequentialStagingService.ObjectKey(proof.Reservation, request.Ordinal), token));
+                        bytes.AsSpan().CopyTo(destination.Span); return new(request, bytes.Length);
+                    }, ct, allowAuthenticatedRamCache: true);
+                    await VerifyCrossVolumeBytes(reader, index, checked((int)proof.Reservation.Target.ContentGeneration), "INDEPENDENT", ct);
+                }
+                var receipts = await restored.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                    r.DeploymentId == _deployment && r.VolumeId == volumeId && r.FileId == current.File.FileId)
+                    .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(ct);
+                Assert.Equal(new long?[] { 1, 2 }, receipts);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+        Console.WriteLine("V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS");
+    }
+
+    private static async Task VerifyCrossVolumeBytes(V8PinnedFileReader reader, int index, int generation, string route, CancellationToken ct)
+    {
+        byte[] expected = CrossVolumeOracle(index, generation);
+        Assert.Equal(expected.LongLength, reader.Length);
+        byte[] actual = new byte[expected.Length];
+        for (int at = 0; at < actual.Length;)
+        {
+            int got = await reader.ReadAsync(at, actual.AsMemory(at), ct);
+            Assert.InRange(got, 1, actual.Length - at); at += got;
+        }
+        Assert.Equal(expected, actual);
+        Console.WriteLine($"V8_RISK_CROSS_VOLUME ID=R-080 ROUTE={route} VOLUME_INDEX={index} GENERATION={generation} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
     }
 
     internal async Task VerifyRetainedBoundariesAsync(AppDbContext restored, IStorageProvider objects,
@@ -1831,7 +2034,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
-            await using var faultInventory = (DbDiskFullRequested || S3KeyCollisionRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
+            await using var faultInventory = (DbDiskFullRequested || S3DelayRequested || S3KeyCollisionRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
             S3StorageProvider OpenFaultInventory()
             {
                 Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -1913,7 +2116,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         _replayG2Save = draft.Operation;
                         observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
                         observed.OrdinalInventory = faultInventory;
-                        if (StockS3FaultRequested || S3CapacityRequested)
+                        if (StockS3FaultRequested || S3CapacityRequested || S3DelayRequested)
                         {
                             observed.FaultInventory = faultInventory;
                             observed.FaultPathPrefix = "/" + _v8Bucket + "/" + _prefix.TrimEnd('/') + "/";
@@ -2040,6 +2243,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(last, exact.FileScope);
                     using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, last,
                         exact.VerifiedMetadata!, key, ct, ct);
+                    if (S3DelayRequested && generation == 1)
+                    {
+                        var reservation = new V8SequentialReservation(last, draft.Operation, LargeLength, 1048576);
+                        string path = "/" + _v8Bucket + "/" + _prefix.TrimEnd('/') + "/" + V8SequentialStagingService.ObjectKey(reservation, 0);
+                        byte[] destination = Enumerable.Repeat((byte)0xA6, 65536).ToArray(), sentinel = destination.ToArray();
+                        await RequireDelayedDeadlineAsync("GET", path, async stop =>
+                        {
+                            _ = await reader.ReadAsync(0, destination, stop);
+                        }, ct);
+                        Assert.Equal(sentinel, destination);
+                        Console.WriteLine("V8_RISK_S3_DELAY ID=R-111 ACTUAL_GET_DELAY CLIENT_DEADLINE DESTINATION_UNCHANGED");
+                    }
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     await VerifyPatternAsync(reader, LargeLength, 73, generation, hash, ct);
                     Console.WriteLine($"V8_MIXED_LARGE_FORWARD G{generation} BYTES={LargeLength} MAX_READ={body.MaxRead} SHA={Convert.ToHexString(hash.GetHashAndReset())}");
@@ -2420,6 +2635,61 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             hash.AppendData(SHA256.HashData(Assert.IsType<byte[]>(await objects.ReadAsync(key, ct))));
         }
         return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private static async Task RequireDelayedDeadlineAsync(string method, string path, Func<CancellationToken, Task> action, CancellationToken ct)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        Assert.Contains(method, new[] { "GET", "PUT" });
+        string runner = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!) + Path.DirectorySeparatorChar;
+        string control = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_S3_FAULT_CONTROL")!);
+        string trace = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_S3_FAULT_TRACE")!);
+        Assert.StartsWith(runner, control); Assert.StartsWith(runner, trace);
+        string pathSha = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path)));
+        Assert.False(File.Exists(control));
+        int traceBefore = File.Exists(trace) ? (await File.ReadAllLinesAsync(trace, ct)).Length : 0;
+        await File.WriteAllTextAsync(control + ".next", JsonSerializer.Serialize(new { path, method, delay=8 }), ct);
+        File.Move(control + ".next", control, overwrite: true);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task WaitFor(string marker)
+        {
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bound.CancelAfter(TimeSpan.FromSeconds(25));
+            while (true)
+            {
+                if (File.Exists(trace))
+                {
+                    foreach (string line in (await File.ReadAllLinesAsync(trace, bound.Token)).Skip(traceBefore))
+                    {
+                        try
+                        {
+                            using var record = JsonDocument.Parse(line);
+                            var root = record.RootElement;
+                            if (root.GetProperty("event").GetString() != marker) continue;
+                            Assert.Equal(pathSha, root.GetProperty("pathSha").GetString());
+                            Assert.Equal(method, root.GetProperty("method").GetString());
+                            Assert.InRange(root.GetProperty("status").GetInt32(), 200, 299);
+                            return;
+                        }
+                        catch (JsonException) { } // file append may still be in progress
+                    }
+                }
+                await Task.Delay(50, bound.Token);
+            }
+        }
+        try
+        {
+            Task pending = action(deadline.Token);
+            await WaitFor("upstream_complete");
+            Assert.False(pending.IsCompleted); // genuine object response is held by the relay
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(300));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            Assert.True(deadline.IsCancellationRequested && !ct.IsCancellationRequested);
+            await WaitFor("delay_elapsed");
+            Console.WriteLine($"V8_RISK_S3_DELAY ID=R-111 METHOD={method} UPSTREAM_SUCCESS BOUNDED_DELAY=8 CLIENT_DEADLINE");
+        }
+        finally { deadline.Cancel(); File.Delete(control); }
     }
 
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
@@ -3036,6 +3306,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         await AssertGenerationAsync(file, 1, ct);
                         await AssertStagedCountAsync(file, 0, ct);
                         Console.WriteLine($"V8_RISK_INTERRUPTION ID=R-087 DECLARED={bytes.Length} WRITTEN={shortBody.WrittenBytes} NO_ORDINAL G1_CURRENT");
+                    }
+                    if (S3DelayRequested)
+                    {
+                        var reservation = new V8SequentialReservation(new(file, 2), replaySave, LargeLength, 1048576);
+                        string objectKey = V8SequentialStagingService.ObjectKey(reservation, 0);
+                        var provider = Assert.IsAssignableFrom<IStorageProvider>(OrdinalInventory);
+                        Assert.False(await provider.ExistsAsync(objectKey, ct));
+                        string path = Assert.IsType<string>(FaultPathPrefix) + objectKey;
+                        await RequireDelayedDeadlineAsync("PUT", path, async stop =>
+                        {
+                            using var delayed = Copy(request, bytes);
+                            using var response = await base.SendAsync(delayed, stop);
+                        }, ct);
+                        // Real store accepted the exact body, but the client
+                        // never got its acknowledgement. No final receipt.
+                        Assert.Equal(bytes, await provider.ReadAsync(objectKey, ct));
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertOrdinalAsync(file, digest, ct);
+                        await using var verify = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                        Assert.False(await verify.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                        Assert.Null((await verify.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct)).ReadyCommitSha256);
+                        Console.WriteLine($"V8_RISK_S3_DELAY ID=R-111 ACTUAL_PUT_DELAY CLIENT_DEADLINE EXACT_STORED_CIPHER_SHA={Convert.ToHexString(digest)} G1_CURRENT NO_READY_NO_RECEIPT");
                     }
                     if (StockS3FaultRequested)
                         await RejectActualS3WritesAsync(request, file, bytes, digest, ct);

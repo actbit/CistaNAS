@@ -163,7 +163,13 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         var (path, entry) = Resolve(fileName);
         bool exists = entry is not null, directory = entry?.IsDirectory ?? (info.IsDirectory || attributes.HasFlag(FileAttributes.Directory));
         bool read = (access & ReadAccess) != 0, write = (access & WriteAccess) != 0, delete = (access & DeleteAccess) != 0;
-        bool append = mode == FileMode.Append || (access & DokanFileAccess.AppendData) != 0 && (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite | DokanFileAccess.GenericAll)) == 0;
+        // FILE_ADD_SUBDIRECTORY and FILE_APPEND_DATA share the same
+        // Windows access bit. A directory open with this right is the
+        // destination-parent preflight of a native directory move, not a
+        // request to append file data. Explicit FileMode.Append still fails
+        // for directories, and file append semantics are unchanged.
+        bool append = mode == FileMode.Append || !directory && (access & DokanFileAccess.AppendData) != 0
+            && (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite | DokanFileAccess.GenericAll)) == 0;
         bool truncate = mode is FileMode.Create or FileMode.Truncate;
         bool canCreate = mode is FileMode.Create or FileMode.CreateNew or FileMode.OpenOrCreate or FileMode.Append;
         if (exists && mode == FileMode.CreateNew) return DokanResult.FileExists;

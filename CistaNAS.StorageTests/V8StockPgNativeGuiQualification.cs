@@ -41,6 +41,9 @@ internal static class V8StockPgNativeGuiQualification
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_OPEN_MOVE") == "1")
         || (MixedWindowsRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_OPEN_MOVE") == "1");
+    internal static bool NativeFolderCreateRequested => (MixedLinuxRequested
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_FOLDER_CREATE") == "1")
+        || (MixedWindowsRequested && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_FOLDER_CREATE") == "1");
     internal static bool NativeDeleteSaveRequested => (MixedLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_DELETE_SAVE") == "1")
         || (MixedWindowsRequested && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_DELETE_SAVE") == "1");
@@ -51,12 +54,12 @@ internal static class V8StockPgNativeGuiQualification
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_CONFLICT") == "1")
         || (MixedWindowsRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_CONFLICT") == "1");
-    internal static bool NativeRandomRequested => NativeDeleteSaveRequested || NativeMoveSaveRequested || NativeConcurrentRequested || NativeOpenMoveRequested || NativeNoopOverflowRequested || NativeHandlesRequested || NativeTruncateRequested || (MixedLinuxRequested
+    internal static bool NativeRandomRequested => NativeFolderCreateRequested || NativeDeleteSaveRequested || NativeMoveSaveRequested || NativeConcurrentRequested || NativeOpenMoveRequested || NativeNoopOverflowRequested || NativeHandlesRequested || NativeTruncateRequested || (MixedLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_RANDOM") == "1")
         || (MixedWindowsRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_WINDOWS_RISK_RANDOM") == "1");
-    internal static int[] NativeRandomIds => NativeDeleteSaveRequested ? [75] : NativeMoveSaveRequested ? [74] : NativeConcurrentRequested ? [68, 69] : NativeOpenMoveRequested ? [41, 42] : NativeNoopOverflowRequested ? [38, 40] : NativeHandlesRequested ? [28, 35, 36, 37] : NativeTruncateRequested ? [30, 31, 32, 33, 34] : [21, 22, 23, 24, 25, 26, 27, 29];
-    internal static string NativeRandomName(int id) => id == 74 ? "risk-random-074-moved.bin" : id == 41 ? "risk-random-041-moved.bin" : $"risk-random-{id:D3}.bin";
+    internal static int[] NativeRandomIds => NativeFolderCreateRequested ? [76] : NativeDeleteSaveRequested ? [75] : NativeMoveSaveRequested ? [74] : NativeConcurrentRequested ? [68, 69] : NativeOpenMoveRequested ? [41, 42] : NativeNoopOverflowRequested ? [38, 40] : NativeHandlesRequested ? [28, 35, 36, 37] : NativeTruncateRequested ? [30, 31, 32, 33, 34] : [21, 22, 23, 24, 25, 26, 27, 29];
+    internal static string NativeRandomName(int id) => id == 76 ? "risk-parent-076-moved/risk-random-076.bin" : id == 74 ? "risk-random-074-moved.bin" : id == 41 ? "risk-random-041-moved.bin" : $"risk-random-{id:D3}.bin";
     internal static byte[] NativeRandomOracle(int id, int generation)
     {
         const int page = 1048576;
@@ -68,7 +71,7 @@ internal static class V8StockPgNativeGuiQualification
             if (generation == 3) result[^1] = 0x6b;
             return result;
         }
-        if (id is >= 35 and <= 37 or 41 or 42 or 68 or 69 or 74 or 75 or 175)
+        if (id is >= 35 and <= 37 or 41 or 42 or 68 or 69 or 74 or 75 or 76 or 175)
         {
             byte[] result = new byte[2 * page + 1];
             for (int i = 0; i < result.Length; i++)
@@ -123,7 +126,7 @@ internal static class V8StockPgNativeGuiQualification
     internal static int[] NativeRandomChangedOrdinals(int id) => id switch
     {
         21 => [1], 22 => [0, 1], 23 => [2], 24 => [0], 25 => [5],
-        26 => [], 27 => [2], 29 => [2, 3], 30 => [0, 1], 31 => [0], 32 => [], 33 => [0, 1, 2], 34 => [0], 28 or 35 or 36 or 37 or 41 or 42 or 68 or 69 or 74 or 75 => [1], 38 or 40 => [], _ => throw new InvalidOperationException()
+        26 => [], 27 => [2], 29 => [2, 3], 30 => [0, 1], 31 => [0], 32 => [], 33 => [0, 1, 2], 34 => [0], 28 or 35 or 36 or 37 or 41 or 42 or 68 or 69 or 74 or 75 or 76 => [1], 38 or 40 => [], _ => throw new InvalidOperationException()
     };
     internal static bool TwoGibBoundaryRequested => GigabyteLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY") == "1";
@@ -180,7 +183,7 @@ internal static class V8StockPgNativeGuiQualification
 
     internal static async Task RunAsync(string project, Uri origin, string caPath, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
-        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false, string? legacyPassword = null)
+        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false, string? legacyPassword = null, Guid? crossPeer = null, int crossGeneration = 0)
     {
         bool windows = OperatingSystem.IsWindows();
         Assert.True(!mixedWindows || MixedWindowsRequested);
@@ -188,13 +191,13 @@ internal static class V8StockPgNativeGuiQualification
         Assert.False(mixedLinux && mixedWindows);
         Assert.False(dense && (!mixedLinux || !DenseLinuxRequested));
         bool mixed = mixedWindows || mixedLinux;
-        string platform = mixedWindows ? "WINDOWS" : "LINUX";
+        string platform = windows ? "WINDOWS" : "LINUX";
         Assert.True((windows || OperatingSystem.IsLinux()) && origin.IsLoopback && origin.Scheme == "https");
         Assert.True(File.Exists(project) && File.Exists(caPath) && (windows || File.Exists("/dev/fuse")));
         string results = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")
             ?? throw new InvalidOperationException("Missing isolated GUI results directory."));
         Directory.CreateDirectory(results);
-        string reportName = dense ? "pg-mixed-linux-dense-native-gui.trx" : mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
+        string reportName = crossPeer.HasValue ? $"pg-cross-volume-g{crossGeneration}-native.trx" : dense ? "pg-mixed-linux-dense-native-gui.trx" : mixedWindows ? "pg-mixed-windows-native-gui.trx" : mixedLinux ? "pg-mixed-linux-native-gui.trx" : "pg-stock-native-gui.trx";
         string report = Path.Combine(results, reportName);
         Assert.False(File.Exists(report));
         var start = new ProcessStartInfo(windows ? "dotnet" : "xvfb-run")
@@ -239,6 +242,7 @@ internal static class V8StockPgNativeGuiQualification
         if (mixed && !dense && NativeConcurrentRequested) Set("RISK_CONFLICT", "1");
         if (mixed && !dense && NativeMoveSaveRequested) Set("RISK_MOVE_SAVE", "1");
         if (mixed && !dense && NativeDeleteSaveRequested) Set("RISK_DELETE_SAVE", "1");
+        if (mixed && !dense && NativeFolderCreateRequested) Set("RISK_FOLDER_CREATE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_CONFLICT");
         if (mixed && !dense && NativeOpenMoveRequested) Set("RISK_OPEN_MOVE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE");
@@ -253,6 +257,18 @@ internal static class V8StockPgNativeGuiQualification
         if (mixed && !dense && LegacyNativeRequested)
             Set("LEGACY_NATIVE_PASSWORD", legacyPassword ?? throw new InvalidOperationException("Missing isolated legacy volume password."));
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD");
+        if (crossPeer.HasValue)
+        {
+            Assert.NotEqual(volume, crossPeer.Value);
+            Assert.InRange(crossGeneration, 1, 2);
+            Set("CROSS_PEER", crossPeer.Value.ToString("D"));
+            Set("CROSS_GENERATION", crossGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_CROSS_PEER");
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_CROSS_GENERATION");
+        }
         Set("ORIGIN", origin.AbsoluteUri);
         Set("DEPLOYMENT", deployment.ToString("D"));
         Set("VOLUME", volume.ToString("D"));
@@ -275,6 +291,17 @@ internal static class V8StockPgNativeGuiQualification
             Assert.Equal("Passed", (string?)result.Attribute("outcome"));
             Assert.EndsWith("." + method, (string?)result.Attribute("testName"));
             string evidence = await File.ReadAllTextAsync(report, ct);
+            if (crossPeer.HasValue)
+            {
+                for (int index = 0; index < 2; index++)
+                {
+                    byte[] expected = V8MixedStockProtocolQualification.CrossVolumeOracle(index, crossGeneration);
+                    Assert.Contains($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 VOLUME_INDEX={index} GENERATION={crossGeneration} SHA={Convert.ToHexString(SHA256.HashData(expected))}", evidence, StringComparison.Ordinal);
+                }
+                Assert.Contains($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PARALLEL_GENERATION={crossGeneration} TWO_MOUNTS_DETACHED", evidence, StringComparison.Ordinal);
+                Console.WriteLine($"V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM={platform} PARALLEL_GENERATION={crossGeneration} TWO_MOUNTS_DETACHED");
+                return;
+            }
             string sha = dense ? DenseSha(3) : Convert.ToHexString(SHA256.HashData(mixed ? MixedWindowsOracle(3) : Oracle()));
             if (mixed && !dense) Assert.Equal(MixedWindowsFinalSha, sha);
             for (int i = 0; i < 3; i++)
