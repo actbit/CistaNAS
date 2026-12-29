@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-replay-http]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-replay-http, test/v8-risk-interruption-http]
   workflow_dispatch:
 permissions:
   contents: read
@@ -134,6 +134,9 @@ jobs:
             else
               export CISTANAS_QA_PG_LINUX_RISK_RANDOM=1
             fi
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_RISK_INTERRUPTION=1
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_REPLAY=1
@@ -154,7 +157,7 @@ jobs:
             grep -E 'V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
-          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$GITHUB_REF" != refs/heads/test/v8-risk-native-identical && "$GITHUB_REF" != refs/heads/test/v8-risk-replay-http ]]; then
+          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$GITHUB_REF" != refs/heads/test/v8-risk-native-identical && "$GITHUB_REF" != refs/heads/test/v8-risk-replay-http && "$GITHUB_REF" != refs/heads/test/v8-risk-interruption-http ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
             grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
@@ -228,7 +231,7 @@ jobs:
             grep -F 'V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=0 NEW_CIPHERTEXT_BYTES=0 NO_DELTA_ADMISSION LIVE_KEYS_EXACT' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED' artifacts/test-results/pg-mixed-linux-native-gui.trx
           fi
-          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http || "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http ]]; then
             for risk in R-090 R-092 R-093 R-094 R-096 R-097 R-312; do
               grep -F "V8_RISK_REPLAY ID=$risk " artifacts/test-results/pg-stock-gib-native.trx
             done
@@ -237,6 +240,12 @@ jobs:
             for g in 1 2; do
               grep -E "V8_RISK_REPLAY_RESTORED_G${g} BYTES=17825829 SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
             done
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http ]]; then
+            for risk in R-085 R-087 R-088 R-089; do
+              grep -F "V8_RISK_INTERRUPTION ID=$risk " artifacts/test-results/pg-stock-gib-native.trx
+            done
+            grep -F 'V8_RISK_INTERRUPTION_EXPLICIT_FINAL_REPLAY_NO_SOURCE' artifacts/test-results/pg-stock-gib-native.trx
           fi
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
             for risk in $(seq -w 001 008); do

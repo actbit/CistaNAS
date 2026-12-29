@@ -47,7 +47,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
-    internal static bool ReplayRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool InterruptionRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_INTERRUPTION") == "1";
+    internal static bool ReplayRiskRequested => InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
@@ -1256,7 +1257,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     _replayG2Save = draft.Operation;
                     observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
                 }
-                last = await draft.SaveAsync(body, ct);
+                if (InterruptionRiskRequested && generation == 2)
+                {
+                    // First final attempt never reaches server; its one automatic
+                    // retry commits but response is lost. Only the exact captured
+                    // final may now be replayed, without reading another source.
+                    await Assert.ThrowsAsync<V8SequentialUnknownResultException>(() => draft.SaveAsync(body, ct));
+                    Assert.True(draft.CanConfirmFinal);
+                    Assert.Equal(LargeLength, body.BytesRead);
+                    last = await draft.SaveAsync(null, ct);
+                    Console.WriteLine("V8_RISK_INTERRUPTION_EXPLICIT_FINAL_REPLAY_NO_SOURCE");
+                }
+                else last = await draft.SaveAsync(body, ct);
                 if (ReplayRiskRequested && generation == 2) observed.FinishReplayRisk();
                 Assert.Equal(generation, last.ContentGeneration);
                 Assert.Equal(LargeLength, body.BytesRead);
@@ -1520,7 +1532,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         private Guid replaySave;
         private string? replayConnection;
         private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
-        private int stageAttempts, finalAttempts;
+        private int stageAttempts, finalAttempts, beginAttempts, lastStageAttempts;
+        private static readonly int LastOrdinal = E2eeCrypto.ComputeChunkCount(LargeLength, 1048576) - 1;
         internal void ArmReplayRisk(V8FileDekContext file, Guid save, string connection)
         {
             Assert.Null(replayFile);
@@ -1528,7 +1541,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
         internal void FinishReplayRisk()
         {
-            Assert.Equal(2, stageAttempts); Assert.Equal(2, finalAttempts);
+            Assert.Equal(2, stageAttempts); Assert.Equal(InterruptionRiskRequested ? 3 : 2, finalAttempts);
+            if (InterruptionRiskRequested) { Assert.Equal(2, beginAttempts); Assert.Equal(2, lastStageAttempts); }
             Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
             replayFile = null; replayConnection = null;
             Console.WriteLine("V8_RISK_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
@@ -1544,8 +1558,24 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (replayFile is { } f && request.Method == HttpMethod.Post && request.RequestUri is { } uri
                 && uri.IsLoopback && uri.Scheme == "https" && uri.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(f), StringComparison.Ordinal))
             {
+                if (InterruptionRiskRequested && uri.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal) && ++beginAttempts == 1)
+                {
+                    await AssertGenerationAsync(f, 1, ct);
+                    await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                    Assert.False(await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(r =>
+                        r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave, ct));
+                    Console.WriteLine("V8_RISK_INTERRUPTION ID=R-085 BEGIN_NOT_SENT NO_ADMISSION G1_CURRENT");
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before begin request");
+                }
                 if (uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/0", StringComparison.Ordinal))
                     return await ReplayStageAsync(request, f, ct);
+                if (InterruptionRiskRequested && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/{LastOrdinal}", StringComparison.Ordinal) && ++lastStageAttempts == 1)
+                {
+                    await AssertGenerationAsync(f, 1, ct);
+                    await AssertStagedCountAsync(f, LastOrdinal, ct);
+                    Console.WriteLine("V8_RISK_INTERRUPTION ID=R-088 BEFORE_LAST_STAGE G1_CURRENT LAST_ORDINAL_ABSENT");
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before last stage");
+                }
                 if (uri.AbsolutePath.EndsWith("/final-compact", StringComparison.Ordinal))
                     return await ReplayFinalAsync(request, f, ct);
             }
@@ -1563,6 +1593,29 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 if (++stageAttempts == 1)
                 {
                     stageSha = digest;
+                    if (InterruptionRiskRequested)
+                    {
+                        // Real TLS upload with the original declared ciphertext
+                        // length, but abort after half its bytes were written.
+                        using var interrupted = Copy(request, bytes);
+                        interrupted.Content!.Dispose();
+                        using var shortBody = new InterruptedCipherContent(bytes);
+                        interrupted.Content = shortBody;
+                        bool failed = false;
+                        try
+                        {
+                            using var denied = await base.SendAsync(interrupted, ct);
+                            Assert.False(denied.IsSuccessStatusCode);
+                            failed = true;
+                        }
+                        catch (HttpRequestException) when (!ct.IsCancellationRequested) { failed = true; }
+                        catch (IOException) when (!ct.IsCancellationRequested) { failed = true; }
+                        Assert.True(failed);
+                        Assert.Equal(bytes.Length / 2, shortBody.WrittenBytes);
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertStagedCountAsync(file, 0, ct);
+                        Console.WriteLine($"V8_RISK_INTERRUPTION ID=R-087 DECLARED={bytes.Length} WRITTEN={shortBody.WrittenBytes} NO_ORDINAL G1_CURRENT");
+                    }
                     using var acknowledged = await base.SendAsync(request, ct);
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
@@ -1615,8 +1668,18 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(2, intent.Reservation.Target.ContentGeneration);
             byte[] changed = intent.IntentSha256.ToArray(); changed[0] ^= 1;
             byte[] bad = JsonSerializer.SerializeToUtf8Bytes(intent with { IntentSha256 = changed }, options);
-            if (++finalAttempts == 1)
+            int attempt = ++finalAttempts;
+            if (InterruptionRiskRequested && attempt == 1)
             {
+                finalWire = SHA256.HashData(bytes);
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                Console.WriteLine("V8_RISK_INTERRUPTION ID=R-089 LAST_STAGE_ACKNOWLEDGED FINAL_NOT_SENT G1_CURRENT");
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before final request");
+            }
+            if (attempt == (InterruptionRiskRequested ? 2 : 1))
+            {
+                if (InterruptionRiskRequested) Assert.Equal(finalWire, SHA256.HashData(bytes));
                 finalWire = SHA256.HashData(bytes);
                 using (var mismatch = Copy(request, bad))
                 using (var denied = await base.SendAsync(mismatch, ct))
@@ -1629,7 +1692,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
             }
-            Assert.Equal(2, finalAttempts); Assert.Equal(finalWire, SHA256.HashData(bytes));
+            Assert.Equal(InterruptionRiskRequested ? 3 : 2, finalAttempts); Assert.Equal(finalWire, SHA256.HashData(bytes));
             var response = await base.SendAsync(request, ct);
             Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(finalReceipt, await response.Content.ReadAsByteArrayAsync(ct));
@@ -1669,6 +1732,38 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (expected == 1) Assert.Empty(receipts);
             else Assert.Equal(2L, Assert.Single(receipts).CompletedGeneration);
         }
+        private sealed class InterruptedCipherContent : HttpContent
+        {
+            private readonly byte[] bytes;
+            internal int WrittenBytes;
+            internal InterruptedCipherContent(byte[] bytes)
+            {
+                this.bytes = bytes;
+                Headers.ContentType = new("application/octet-stream");
+            }
+            protected override bool TryComputeLength(out long length) { length = bytes.Length; return true; }
+            protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+                => WriteHalfAsync(stream, CancellationToken.None);
+            protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context, CancellationToken cancellationToken)
+                => WriteHalfAsync(stream, cancellationToken);
+            private async Task WriteHalfAsync(Stream stream, CancellationToken token)
+            {
+                int count = bytes.Length / 2;
+                await stream.WriteAsync(bytes.AsMemory(0, count), token);
+                await stream.FlushAsync(token);
+                WrittenBytes = count;
+                throw new IOException("Synthetic interruption halfway through encrypted request.");
+            }
+        }
+        private async Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+        {
+            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+            var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
+                r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave)
+                .OrderBy(r => r.Ordinal).Select(r => r.Ordinal).ToArrayAsync(ct);
+            Assert.Equal(Enumerable.Range(0, count).ToArray(), rows);
+        }
+
         private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
         {
             await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
