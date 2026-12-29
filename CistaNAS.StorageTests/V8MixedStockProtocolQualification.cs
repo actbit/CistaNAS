@@ -58,11 +58,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool S3KeyCollisionRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_KEY_COLLISION") == "1";
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL") == "1";
-    internal static bool ReplayRiskRequested => S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ReplayRiskRequested => S3KeyCollisionRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
@@ -1827,7 +1828,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
-            await using var faultInventory = (S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
+            await using var faultInventory = (S3KeyCollisionRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
             S3StorageProvider OpenFaultInventory()
             {
                 Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -1841,7 +1842,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         RegionEndpoint = Amazon.RegionEndpoint.USEast1,
                         ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true,
                     });
-                return new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk);
+                return S3KeyCollisionRequested
+                    ? new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk,
+                        new CistaNAS.Web.Configuration.S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true)
+                    : new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix, sdk);
             }
             using var peerWire = ConcurrentReadRiskRequested ? new MixedWriterObserver(trust()) : null;
             string? peerToken = peerWire is not null ? await api.LoginAsync(_owner, _login, ct) : null;
@@ -2848,6 +2852,55 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Console.WriteLine("V8_RISK_STOCK_S3 EXACT_CIPHERTEXT_RETRY_SAME_HTTPS_OPERATION");
         }
 
+        private async Task VerifyActualS3KeyCollisionAsync(V8FileDekContext file, byte[] body, byte[] digest, CancellationToken ct)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var provider = Assert.IsType<S3StorageProvider>(OrdinalInventory);
+            Assert.True(provider.SupportsImmutableCreate);
+            var reservation = new V8SequentialReservation(new(file, 2), replaySave, LargeLength, 1048576);
+            string key = V8SequentialStagingService.ObjectKey(reservation, 0);
+            var original = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+            Assert.Equal(body, original);
+            var before = await CaptureOrdinalCutAsync(ct);
+            byte[] differentA = original.ToArray(), differentB = original.ToArray();
+            differentA[0] ^= 0x01; differentB[^1] ^= 0x80;
+            async Task<int> TryCollision(byte[] different)
+            {
+                using var stream = new MemoryStream(different, writable: false);
+                try
+                {
+                    Assert.False(await provider.TryCreateImmutableAsync(key, stream, ct));
+                    return 412;
+                }
+                catch (Amazon.S3.AmazonS3Exception error) when (error.StatusCode == System.Net.HttpStatusCode.Conflict)
+                { return 409; }
+            }
+            try
+            {
+                // Actual immutable PUTs to the exact already staged ciphertext
+                // key, not synthetic digest mismatches at the application.
+                var status = await Task.WhenAll(TryCollision(differentA), TryCollision(differentB));
+                Assert.All(status, code => Assert.Contains(code, new[] { 409, 412 }));
+                Assert.Equal(original, await provider.ReadAsync(key, ct));
+                Assert.Equal(digest, SHA256.HashData(original));
+                Assert.Equal(before, await CaptureOrdinalCutAsync(ct));
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(replayConnection!).Options);
+                var row = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                Assert.Null(row.ReadyCommitSha256);
+                Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                Console.WriteLine($"V8_RISK_S3_KEY_COLLISION ID=R-110 REAL_CONDITIONAL_PUTS={status[0]},{status[1]} G1_CURRENT NO_READY_NO_RECEIPT CIPHER_SHA={Convert.ToHexString(digest)} DB_SHA={before.Db} OBJECTS_SHA={before.Objects}");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(original);
+                CryptographicOperations.ZeroMemory(differentA);
+                CryptographicOperations.ZeroMemory(differentB);
+            }
+        }
+
         private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
         {
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(ct);
@@ -2888,6 +2941,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                     await AssertGenerationAsync(file, 1, ct);
+                    if (S3KeyCollisionRequested)
+                        await VerifyActualS3KeyCollisionAsync(file, bytes, digest, ct);
                     if (AfterFirstStage is { } concurrent)
                     {
                         AfterFirstStage = null;
