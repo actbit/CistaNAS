@@ -1611,6 +1611,84 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
 
+                        if (V8MixedStockProtocolQualification.CommitCrashRequested)
+                        {
+                            Assert.Null(nativeConnection);
+                            Assert.False(includeRetainedDeltaHistory);
+                            var previous = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.True(previous.Matches); Assert.Null(previous.State.WriterId);
+                            var priorKeys = (await liveV8.ListAsync(null, liveRead.Token)).ToHashSet(StringComparer.Ordinal);
+                            var priorDb = await V8PostgreSqlLogicalCut.ComputeAsync(independent);
+                            var crash = await protocol.VerifyCommitCrashAsync(actualCuts, pin, enrollment.Card, stockVolumePassword, phrase);
+                            var crashWriter = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
+                            Assert.NotNull(crashWriter.State.WriterId); // never silently clear an abruptly killed writer
+                            var afterKeys = (await liveV8.ListAsync(null, liveRead.Token)).ToHashSet(StringComparer.Ordinal);
+                            Assert.Subset(afterKeys, priorKeys);
+                            // Dump the stopped candidate even when its admission
+                            // cannot yet qualify as a complete production backup.
+                            // This is only a targeted file atomicity proof.
+                            string crashDump = Path.Combine(root.FullName, "mixed-commit-crash.dump");
+                            await using (var output = File.Create(crashDump))
+                                await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
+                            await using var crashArchive = File.OpenRead(crashDump);
+                            await using var crashDb = await RestoreMulti(crashArchive, "mixed_crash_independent", default);
+                            var crashObjects = new LocalStorageProvider(Path.Combine(root.FullName, "mixed-crash-file-objects"));
+                            async Task<string> VerifyCrashFileAsync(AppDbContext restoredDb, IStorageProvider sourceObjects,
+                                IStorageProvider destinationObjects, long generation, byte[] expected)
+                            {
+                                var boot = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restoredDb)
+                                    .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, liveRead.Token));
+                                using var unlock = V8OwnerPasswordBootstrap.Open(boot.Proof.Scope, boot.PasswordWrap, stockVolumePassword);
+                                byte[] group = unlock.Borrow().ToArray();
+                                try
+                                {
+                                    var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(restoredDb, sourceObjects)
+                                        .ListAsync(deployment, protocol.NewVolume, 1, owner, null, liveRead.Token));
+                                    var names = V8NamespaceProjection.Open(snapshot, deployment, protocol.NewVolume, 1, pin, enrollment.Card, group);
+                                    var item = Assert.Single(names.Entries, e => e.RelativePath == V8MixedStockProtocolQualification.NewV8Name);
+                                    var scope = Assert.IsType<V8PinnedReadScope>(item.FileScope);
+                                    Assert.Equal(crash.Original.File, scope.File);
+                                    Assert.Equal(generation, scope.ContentGeneration);
+                                    var descriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restoredDb)
+                                        .DescribeNamedOwnForAccountAsync(scope, owner, liveRead.Token));
+                                    foreach (var chunk in descriptor.Objects)
+                                    {
+                                        string key = V8SequentialStagingService.ObjectKey(descriptor.Reservation, chunk.Ordinal);
+                                        byte[] bytes = Assert.IsType<byte[]>(await sourceObjects.ReadAsync(key, liveRead.Token));
+                                        Assert.Equal(chunk.CiphertextLength, bytes.Length);
+                                        Assert.Equal(chunk.CiphertextSha256, Convert.ToHexString(SHA256.HashData(bytes)), ignoreCase: true);
+                                        using var input = new MemoryStream(bytes, writable: false);
+                                        await destinationObjects.WriteAsync(key, input, liveRead.Token);
+                                    }
+                                    var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, item.VerifiedMetadata!, descriptor.Dek, group,
+                                        descriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                    using var reader = V8PinnedFileReader.Open(scope, layout, group, async (request, dst, ct) =>
+                                    {
+                                        byte[] bytes = Assert.IsType<byte[]>(await destinationObjects.ReadAsync(
+                                            V8SequentialStagingService.ObjectKey(descriptor.Reservation, request.Ordinal), ct));
+                                        bytes.AsSpan().CopyTo(dst.Span); return new(request, bytes.Length);
+                                    }, liveRead.Token);
+                                    Assert.Equal(expected.LongLength, reader.Length);
+                                    byte[] read = new byte[expected.Length];
+                                    for (int offset = 0; offset < read.Length;)
+                                    {
+                                        int n = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token);
+                                        Assert.InRange(n, 1, read.Length - offset); offset += n;
+                                    }
+                                    Assert.Equal(expected, read);
+                                    return Convert.ToHexString(SHA256.HashData(read));
+                                }
+                                finally { CryptographicOperations.ZeroMemory(group); }
+                            }
+                            string oldSha = await VerifyCrashFileAsync(independent, actualV8,
+                                new LocalStorageProvider(Path.Combine(root.FullName, "mixed-crash-prior-file")), 1, protocol.NewV8Bytes);
+                            string liveSha = await VerifyCrashFileAsync(crashDb, liveV8, crashObjects,
+                                crash.Published, crash.Published == 1 ? protocol.NewV8Bytes : protocol.CrashReplacementBytes);
+                            Assert.Equal(priorDb, await V8PostgreSqlLogicalCut.ComputeAsync(independent));
+                            await protocol.VerifyRetainedLegacyAsync(actualLegacy, independent);
+                            Console.WriteLine($"V8_RISK_COMMIT_CRASH_INDEPENDENT G1={oldSha} CURRENT_G{crash.Published}={liveSha} PRIOR_KEYS={priorKeys.Count} NEW_KEYS={afterKeys.Except(priorKeys).Count()} WRITER_RETAINED");
+                        }
+
                         if (V8MixedStockProtocolQualification.TokenExpiryRequested)
                         {
                             // Restart only the isolated disposable server with a
