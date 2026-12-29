@@ -30,7 +30,13 @@ internal static class V8RetainedInitialStreamProof
         V8FileDekContext volume, string owner, IReadOnlyList<V8SequentialAdmissionRecord> rows, CancellationToken ct)
     {
         if (rows.Count == 0) return true;
-        if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots) return false;
+        if (rows.Count > V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions
+            || rows.Select(r => r.FileId).Distinct().Count() > V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
+            || rows.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
+                || r.ReservedCiphertextBytes != CistaNAS.Shared.Crypto.E2eeCrypto.ComputeEncryptedLength(
+                    r.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit))
+            || rows.Sum(r => r.ReservedCiphertextBytes) > V8SequentialWriteLimits.MaxSupportedRetainedCiphertextBytes)
+            return false;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, volume.DeploymentId, owner, ct);
         if (card is null) return false;
         var pin = new V8SlotSignerPin(owner, card.Fingerprint);
