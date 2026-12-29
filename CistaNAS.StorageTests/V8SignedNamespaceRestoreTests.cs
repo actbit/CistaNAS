@@ -1334,6 +1334,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
                                     if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
                                         Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-random-041.bin");
+                                    if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested)
+                                        Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-random-074.bin");
                                     foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                                     {
                                         var item = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
@@ -1407,7 +1409,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 Assert.Equal(V8SequentialStagingService.ObjectKey(g2, retained.Ordinal), retained.Key);
                                             Console.WriteLine($"V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES={rewritten.Length} PRIOR_BODY_RETAINED");
                                         }
-                                        if (risk is 68 or 69)
+                                        if (risk is 68 or 69 or 74)
                                         {
                                             var admitted = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
@@ -1418,7 +1420,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
                                                 .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(liveRead.Token);
                                             Assert.Equal(new long?[] { 1, 2, 3 }, receipts);
-                                            Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-{risk:D3} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION");
+                                            if (risk == 74)
+                                                Console.WriteLine("V8_RISK_NATIVE_MOVE_SAVE_RESTORED ID=R-074 SAME_ID EXACT_G1_G2_G3_RECEIPTS NEW_NAME_ONLY");
+                                            else Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-{risk:D3} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION");
                                         }
                                         Console.WriteLine($"V8_RISK_RANDOM_CHANGED ID=R-{risk:D3} ORDINALS={string.Join(",", changed)}");
                                     }

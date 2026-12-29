@@ -132,6 +132,61 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    private static bool NativeMoveSaveRiskRequested =>
+        Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_MOVE_SAVE") == "1";
+
+    // R074: a peer opened by stable file ID before the rename may publish to
+    // that ID, but must never recreate the stale name or lose the edit.
+    private static async Task ExerciseNativeMoveSaveRiskAsync(string primary, int iteration,
+        Func<Func<string, Task>, bool, Task> withPeer)
+    {
+        const int id = 74;
+        const string oldName = "risk-random-074.bin", newName = "risk-random-074-moved.bin";
+        string oldPath = Path.Combine(primary, oldName), newPath = Path.Combine(primary, newName);
+        byte[] expected = NativeConcurrentOracle(id, iteration + 1);
+        if (iteration == 0)
+        {
+            using (var writer = File.OpenHandle(oldPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                RandomAccess.Write(writer, expected, 0);
+                RandomAccess.FlushToDisk(writer);
+            }
+            VerifyHandleRisk(oldPath, id, 0, expected);
+        }
+        else if (iteration == 1)
+        {
+            await withPeer(peer =>
+            {
+                string staleName = Path.Combine(peer, oldName);
+                Assert.Equal(NativeConcurrentOracle(id, 1), File.ReadAllBytes(staleName));
+                using var stale = File.OpenHandle(staleName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(stale, expected.AsSpan(12345, 1), 12345);
+                File.Move(oldPath, newPath);
+                Assert.False(File.Exists(oldPath));
+                Assert.True(File.Exists(newPath));
+                RandomAccess.FlushToDisk(stale);
+                return Task.CompletedTask;
+            }, false);
+            await withPeer(peer =>
+            {
+                Assert.False(File.Exists(Path.Combine(peer, oldName)));
+                VerifyHandleRisk(Path.Combine(peer, newName), id, 1, expected);
+                return Task.CompletedTask;
+            }, false);
+            Console.WriteLine("V8_RISK_NATIVE_MOVE_SAVE ID=R-074 PEER_DIRTY_BEFORE_RENAME SAME_ID_SAVE NEW_NAME_ONLY FRESH_PEER_REMOUNT");
+        }
+        else
+        {
+            Assert.False(File.Exists(oldPath));
+            using (var writer = File.OpenHandle(newPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                RandomAccess.Write(writer, expected.AsSpan(1048576 + 77, 1), 1048576 + 77);
+                RandomAccess.FlushToDisk(writer);
+            }
+            VerifyHandleRisk(newPath, id, 2, expected);
+        }
+    }
+
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE") == "1")
