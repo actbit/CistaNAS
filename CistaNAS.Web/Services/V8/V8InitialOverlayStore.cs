@@ -133,8 +133,8 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
             return 0;
         var admissions = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId)
-            .Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
-        if (admissions.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
+            .Take(V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions + 1).ToArrayAsync(ct);
+        if (admissions.Length > V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions
             || admissions.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength < 0
                 || r.ExpectedPlaintextLength > V8SequentialSavePreparation.MaxSupportedPlainLength
                 || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength,
@@ -158,8 +158,8 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
     {
         var admissions = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId)
-            .Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
-        if (admissions.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
+            .Take(V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions + 1).ToArrayAsync(ct);
+        if (admissions.Length > V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions
             || priorDrafts.Any(r => !ValidRow(r) || !r.Completed || r.FileId == file.FileId
                 || r.KeyEpoch != file.KeyEpoch || r.OwnerId != Owner || r.OwnerFingerprint != pin.Fingerprint.ToUpperInvariant())
             || admissions.Any(a => !priorDrafts.Any(r => r.FileId == a.FileId)

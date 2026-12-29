@@ -1205,7 +1205,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             while (offset < read.Length) { int count = await reader.ReadAsync(offset, read.AsMemory(offset), liveRead.Token); Assert.InRange(count, 1, read.Length - offset); offset += count; }
                             Assert.Equal(protocol.NewV8Bytes, read);
                             Console.WriteLine("V8_MIXED_RETAINED_V8_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(read)));
-                            if (V8MixedStockProtocolQualification.MalformedRiskRequested)
+                            if (V8MixedStockProtocolQualification.MalformedRiskRequested || V8MixedStockProtocolQualification.AuthRiskRequested)
                                 await protocol.VerifyRetainedMalformedHttpAsync(independent, liveV8, actualV8, liveRead.Token);
                             await protocol.VerifyRetainedPracticalAsync(independent, actualV8, projection, owner,
                                 restoredGroup, liveRead.Token);

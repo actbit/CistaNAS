@@ -1145,6 +1145,28 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
+                                var uiScope = new V8SlotGroupKeyScope(deployment, ownerUiSlot, volume, ownerId, 1, 1,
+                                    V8SlotSignatures.GetPolicyDigest(ownerUiPolicy));
+                                var uiSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                                    await receiverSession.ReadReceiverSlotAsync(receiverBinding, ownerUiSlot));
+                                var uiReceived = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                                    await receiverSession.ReadReceivedKeyAsync(receiverBinding, uiScope, uiSlot, ownerPin));
+                                byte[] uiKey = receiverSession.OpenReceivedKey(receiverBinding, uiReceived, slotPassword);
+                                try { Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), uiKey)); }
+                                finally { CryptographicOperations.ZeroMemory(uiKey); }
+                                using (var revokeObserved = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
+                                using (var revokeSession = new CistaNasV8SigningIdentityClient(origin, otherToken, revokeObserved))
+                                {
+                                    var revokeIdentity = Assert.IsType<V8OwnSigningIdentity>(await revokeSession.GetOwnAsync());
+                                    await NativeV8ReceivedSharesFixture.RunRevokeAsync(ownerWindow,
+                                        new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(revokeSession, revokeIdentity, loginLifetime.Token),
+                                        ownerUiSlot, volume, ownerEnrollment.Card, file.FileId,
+                                        System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
+                                        revokeObserved.DeleteStatuses.ToArray);
+                                }
+                                Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, uiScope, uiSlot, ownerPin));
+                                await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
+                                await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
                                 Guid newlyCreated = await NativeV8OwnerVolumesFixture.RunAsync(ownerWindow, origin, ownerToken,
                                     NewHandler, deployment, ownerId, ownerEnrollment.Card.Fingerprint,
                                     System.Text.Encoding.UTF8.GetString(password));
@@ -1189,15 +1211,6 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 finally { CryptographicOperations.ZeroMemory(openedKey); }
                                 Console.WriteLine("Native Windows owner save: source-selected, explicit confirmation, commit-only retry, and full byte readback.");
                             });
-                            var uiScope = new V8SlotGroupKeyScope(deployment, ownerUiSlot, volume, ownerId, 1, 1,
-                                V8SlotSignatures.GetPolicyDigest(ownerUiPolicy));
-                            var uiSlot = Assert.IsType<V8ReceiverSlotRegistration>(
-                                await receiverSession.ReadReceiverSlotAsync(receiverBinding, ownerUiSlot));
-                            var uiReceived = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
-                                await receiverSession.ReadReceivedKeyAsync(receiverBinding, uiScope, uiSlot, ownerPin));
-                            byte[] uiKey = receiverSession.OpenReceivedKey(receiverBinding, uiReceived, slotPassword);
-                            try { Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), uiKey)); }
-                            finally { CryptographicOperations.ZeroMemory(uiKey); }
                             Assert.Equal(new[] { 0, 1 }, observed.ChunkRequests.Skip(chunksBeforeViewer));
                             Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
                         }
@@ -1456,6 +1469,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         public int EnvelopeRequests => Volatile.Read(ref _envelopeRequests);
         public int FileListRequests => Volatile.Read(ref _fileListRequests);
         public System.Collections.Concurrent.ConcurrentQueue<int> ChunkRequests { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<int> DeleteStatuses { get; } = new();
         public bool HoldNextPage { get; set; }
         public TaskCompletionSource PageHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleasePage { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1472,6 +1486,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 && int.TryParse(path[(path.LastIndexOf('/') + 1)..], out int ordinal))
                 ChunkRequests.Enqueue(ordinal);
             var response = await base.SendAsync(request, ct);
+            if (request.Method == HttpMethod.Delete && path?.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal) == true)
+                DeleteStatuses.Enqueue((int)response.StatusCode);
             if (!HoldNextPage || path?.EndsWith("/received-volumes", StringComparison.Ordinal) != true)
                 return response;
             HoldNextPage = false;

@@ -1,4 +1,7 @@
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using System.Data.Common;
+using System.Data;
 using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -248,6 +251,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
+        bool sqlitePostCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1";
+        var sqliteCommitDisconnect = sqliteReplayRisk && (sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
+            ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect) : null;
+        var sqliteReadOnlyFault = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_READ_ONLY") == "1"
+            ? new SqliteReadOnlyFixture() : null;
+        var sqliteLockFault = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_LOCK") == "1"
+            ? new SqliteReadOnlyFixture() : null;
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
         using var cert = normalGui is not null
             ? X509CertificateLoader.LoadPkcs12FromFile(Environment.GetEnvironmentVariable("CISTANAS_QA_V8_GUI_WRITER_TLS_PFX")
@@ -1538,7 +1548,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
@@ -1846,15 +1856,123 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             file.Dispose();
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(1);
+                                            bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
+                                            Assert.False(pinnedRisk && !normalResolvedWire);
+                                            // Separate authenticated sessions, with the ordinary bounded
+                                            // one-chunk RAM cache. Each full pass starts at zero
+                                            // after the preceding pass ended on the last ordinal.
+                                            // Every ordinal therefore requires a fresh server fetch.
+                                            using var peerLife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                            using var peerOwner = pinnedRisk ? new CistaNasV8SigningIdentityClient(
+                                                clientOrigin, await LoginClientOriginAsync(owner), TrustLoopback()) : null;
+                                            using var peerReceiver = pinnedRisk ? new CistaNasV8SigningIdentityClient(
+                                                clientOrigin, await LoginClientOriginAsync(receiver), TrustLoopback()) : null;
+                                            V8OwnerVolumesSession? peerSession = null;
+                                            V8ReceiverSlotsSession? peerReceiverSession = null;
+                                            CistaNasV8SigningIdentityClient.V8ReceivedKey? peerKey = null;
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.True(native && normalResolvedWire && initialSameMount);
+                                                peerSession = peerOwner!.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(
+                                                    await peerOwner.GetOwnAsync()), deployment, ownerPin);
+                                                peerReceiverSession = peerReceiver!.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(
+                                                    await peerReceiver.GetOwnAsync()), deployment, recipientPin);
+                                                var registration = Assert.IsType<V8ReceiverSlotRegistration>(await peerReceiver.ReadReceiverSlotAsync(peerReceiverSession, slot));
+                                                peerKey = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await peerReceiver.ReadReceivedKeyAsync(peerReceiverSession, expectedKey, registration, ownerPin));
+                                            }
+                                            async Task<V8PinnedFileReader> OpenPeerOwner(long generation)
+                                            {
+                                                var catalog = Assert.IsType<V8VerifiedNamespace>(await peerOwner!.ListVerifiedOwnerNamespaceAsync(
+                                                    peerSession!, ownerEnrollment.Card, volume, 1, group, peerLife.Token));
+                                                var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
+                                                Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
+                                                return await peerOwner.OpenVerifiedOwnerPinnedFileAsync(peerSession!, entry.FileScope!,
+                                                    entry.VerifiedMetadata!, group, peerLife.Token, allowAuthenticatedRamCache: true);
+                                            }
+                                            async Task<V8PinnedFileReader> OpenPeerReceiver(long generation)
+                                            {
+                                                var catalog = Assert.IsType<V8VerifiedNamespace>(await peerReceiver!.ListVerifiedReceiverNamespaceAsync(
+                                                    peerReceiverSession!, peerKey!, slotPass, peerLife.Token));
+                                                var entry = Assert.Single(catalog.Entries, e => e.RelativePath == streamPath);
+                                                Assert.Equal(new V8PinnedReadScope(target.File, generation), entry.FileScope);
+                                                return await peerReceiver.OpenRecipientPinnedFileAsync(peerReceiverSession!, peerKey!, entry.FileScope!,
+                                                    entry.VerifiedMetadata!, slotPass, peerLife.Token, allowAuthenticatedRamCache: true);
+                                            }
+                                            async Task<string> FullPeerSha(V8PinnedFileReader reader)
+                                            {
+                                                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                                byte[] buffer = new byte[V8PinnedFileReader.MaxReadBytes];
+                                                try
+                                                {
+                                                    Assert.Equal(streamLength, reader.Length);
+                                                    for (long offset = 0; offset < reader.Length;)
+                                                    {
+                                                        int read = await reader.ReadAsync(offset, buffer, peerLife.Token);
+                                                        Assert.Equal((int)Math.Min(buffer.Length, reader.Length - offset), read);
+                                                        hash.AppendData(buffer.AsSpan(0, read)); offset += read;
+                                                    }
+                                                    return Convert.ToHexString(hash.GetHashAndReset());
+                                                }
+                                                finally { CryptographicOperations.ZeroMemory(buffer); }
+                                            }
+                                            async Task AssertRecipientOldDenied(V8PinnedFileReader reader)
+                                            {
+                                                byte[] sentinel = Enumerable.Repeat((byte)0xA6, 64).ToArray(), buffer = sentinel.ToArray();
+                                                var denied = await Assert.ThrowsAsync<HttpRequestException>(async () =>
+                                                {
+                                                    _ = await reader.ReadAsync(1024 * 1024, buffer, peerLife.Token);
+                                                });
+                                                Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                                                Assert.Equal(sentinel, buffer);
+                                            }
+                                            using var oldPeerG1 = pinnedRisk ? await OpenPeerOwner(1) : null;
+                                            using var oldReceiverG1 = pinnedRisk ? await OpenPeerReceiver(1) : null;
+                                            string? g1Sha = pinnedRisk ? Convert.ToHexString(SHA256.HashData(overlayOracle!)) : null;
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldReceiverG1!));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_BEFORE_G2 OWNER_RECIPIENT_G1={g1Sha}");
+                                            }
                                             using (var g2 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
                                                 RandomAccess.Write(g2, nextG2, nextOffset);
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(2);
+                                            using var newPeerG2 = pinnedRisk ? await OpenPeerOwner(2) : null;
+                                            using var newReceiverG2 = pinnedRisk ? await OpenPeerReceiver(2) : null;
+                                            string? g2Sha = null;
+                                            if (pinnedRisk)
+                                            {
+                                                byte[] expectedG2 = overlayOracle!.ToArray();
+                                                try
+                                                {
+                                                    nextG2.CopyTo(expectedG2, checked((int)nextOffset));
+                                                    g2Sha = Convert.ToHexString(SHA256.HashData(expectedG2));
+                                                }
+                                                finally { CryptographicOperations.ZeroMemory(expectedG2); }
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g2Sha, await FullPeerSha(newPeerG2!));
+                                                await AssertRecipientOldDenied(oldReceiverG1!);
+                                                Assert.Equal(g2Sha, await FullPeerSha(newReceiverG2!));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_AFTER_G2 HELD_OWNER_G1={g1Sha} NEW_OWNER_RECEIVER_G2={g2Sha} OLD_RECEIVER_HTTP404_UNCHANGED");
+                                            }
                                             using (var g3 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
                                                 RandomAccess.Write(g3, nextG3, nextOffset);
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(3);
                                             nextG3.CopyTo(overlayOracle!, checked((int)nextOffset));
+                                            if (pinnedRisk)
+                                            {
+                                                Assert.Equal(g1Sha, await FullPeerSha(oldPeerG1!));
+                                                Assert.Equal(g2Sha, await FullPeerSha(newPeerG2!));
+                                                await AssertRecipientOldDenied(newReceiverG2!);
+                                                using var newPeerG3 = await OpenPeerOwner(3);
+                                                using var newReceiverG3 = await OpenPeerReceiver(3);
+                                                string g3Sha = Convert.ToHexString(SHA256.HashData(overlayOracle!));
+                                                Assert.Equal(g3Sha, await FullPeerSha(newPeerG3));
+                                                Assert.Equal(g3Sha, await FullPeerSha(newReceiverG3));
+                                                Console.WriteLine($"V8_RISK_SQLITE_PINNED_AFTER_G3 HELD_OWNER_G1={g1Sha} HELD_OWNER_G2={g2Sha} NEW_OWNER_RECEIVER_G3={g3Sha} OLD_RECEIVER_HTTP404_UNCHANGED");
+                                            }
                                             Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3");
                                             if (initialMultiOverlay)
                                             {
@@ -5258,9 +5376,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             builder.Services.AddScoped<V8SigningIdentityRegistry>();
             builder.Services.AddScoped<V8VolumeSlotRegistry>();
             builder.Services.AddScoped<V8SignedAttachmentService>();
-            builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
-                new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
-                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+            builder.Services.ConfigureDbContext<AppDbContext>(o =>
+            {
+                o.UseSqlite(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                    sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                if (sqliteCommitDisconnect is not null && restoredDatabase is null)
+                    o.AddInterceptors(sqliteCommitDisconnect);
+            });
             builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
             {
@@ -5394,9 +5516,21 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             return Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>()).AccessToken;
         }
 
-        AppDbContext Open() => new(new DbContextOptionsBuilder<AppDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Pooling=False",
-                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options);
+        AppDbContext Open()
+        {
+            var sqliteConnection = new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(root.FullName, "src.sqlite"), Pooling = false,
+                Mode = sqliteReadOnlyFault?.Active == true ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
+                // Only the disposable lock-fault profile shortens the actual provider's busy timeout.
+                DefaultTimeout = sqliteLockFault?.Active == true ? 1 : 30
+            };
+            var options = new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite(sqliteConnection.ToString(), sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+            // Normal resolved writer endpoints use this explicit database factory, not DI.
+            if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
+            return new AppDbContext(options.Options);
+        }
 
     }
 
@@ -5628,11 +5762,89 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     // Reuse the same real-request fault sequence as the hosted PG/Seaweed
     // qualification, with an independently opened SQLite context.
-    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open) : DelegatingHandler(inner)
+    // Actual isolated SQLite connection closure at the exact receipt-bearing
+    // transaction's commit boundary. It is not a fake response or a commit skip.
+    private sealed class SqliteCommitConnectionDisconnect(bool afterCommit) : DbTransactionInterceptor
+    {
+        private readonly object gate = new();
+        private Guid target;
+        private bool fired;
+        internal void Arm(Guid save)
+        {
+            lock (gate) { Assert.Equal(Guid.Empty, target); Assert.False(fired); Assert.NotEqual(Guid.Empty, save); target = save; }
+        }
+        internal bool Fired { get { lock (gate) return fired; } }
+        internal bool AfterCommit => afterCommit;
+        private bool Take(DbContext? context)
+        {
+            lock (gate)
+            {
+                if (target == Guid.Empty || fired || context is not AppDbContext db
+                    || !db.ChangeTracker.Entries<V8SaveOperationReceipt>().Any(r =>
+                        r.Entity.SaveId == target && r.Entity.ExpectedGeneration == 1 && r.Entity.CompletedGeneration == 2)) return false;
+                fired = true;
+                return true;
+            }
+        }
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (!afterCommit && Take(eventData.Context))
+            {
+                var connection = Assert.IsType<SqliteConnection>(transaction.Connection);
+                Assert.Equal(ConnectionState.Open, connection.State);
+                await connection.CloseAsync();
+                Assert.Equal(ConnectionState.Closed, connection.State);
+                // The real transaction cannot now commit. Do not replace the result with success.
+            }
+            return result;
+        }
+
+        public override async Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (!afterCommit || !Take(eventData.Context)) return;
+            // This callback occurs only after the SQLite provider actually
+            // committed. Close the original connection before the application
+            // can return the receipt, then signal transport failure.
+            var db = Assert.IsType<AppDbContext>(eventData.Context);
+            var connection = Assert.IsType<SqliteConnection>(db.Database.GetDbConnection());
+            Assert.Equal(ConnectionState.Open, connection.State);
+            await connection.CloseAsync();
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            throw new IOException("Isolated fixture lost the DB connection after successful commit.");
+        }
+    }
+
+    private sealed class SqliteReadOnlyFixture
+    {
+        private int active;
+        internal bool Active { get => Volatile.Read(ref active) == 1; set => Volatile.Write(ref active, value ? 1 : 0); }
+    }
+
+    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot,
+        SqliteCommitConnectionDisconnect? disconnect, SqliteReadOnlyFixture? readOnly,
+        SqliteReadOnlyFixture? writeLock) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private byte[]? stageReceipt, finalReceipt, finalWire, stageSha;
+        private byte[]? heldOrdinalBytes;
+        private HttpRequestMessage? heldOrdinal;
+        private V8SequentialObject? heldObject;
+        private bool sawOutOfOrder, rejectedMissing;
+        private static bool DiskFullRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DISK_FULL") == "1";
+        private static bool LocalFaultRisk => DiskFullRisk || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_LOCAL_FAULTS") == "1";
+        private static bool OrdinalRisk => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_ORDINALS") == "1";
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                heldOrdinal?.Dispose();
+                if (heldOrdinalBytes is not null) CryptographicOperations.ZeroMemory(heldOrdinalBytes);
+            }
+            base.Dispose(disposing);
+        }
         private int stageAttempts, finalAttempts, beginAttempts, lastStageAttempts;
         private static bool Interrupt => Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_INTERRUPTION") == "1";
         private const int LastOrdinal = 9; // 9 MiB + 37 bytes at 1 MiB per ordinal.
@@ -5645,6 +5857,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             Assert.Equal(2, stageAttempts); Assert.Equal(2, finalAttempts);
             Assert.NotNull(stageReceipt); Assert.NotNull(finalReceipt);
+            if (OrdinalRisk)
+            {
+                Assert.True(sawOutOfOrder && rejectedMissing);
+                Assert.Null(heldOrdinal);
+                Assert.Null(heldOrdinalBytes);
+            }
             if (Interrupt) { Assert.Equal(2, beginAttempts); Assert.Equal(2, lastStageAttempts); }
             replayFile = null;
             Console.WriteLine("V8_RISK_SQLITE_REPLAY_NATIVE_CLIENT SAME_OPERATION_STAGE_AND_FINAL_RETRIES");
@@ -5665,6 +5883,35 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_RISK_SQLITE_INTERRUPTION ID=R-085 BEGIN_NOT_SENT NO_ADMISSION G1_CURRENT");
                     throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before begin");
                 }
+                if (OrdinalRisk && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/1", StringComparison.Ordinal))
+                {
+                    // Fault harness only: the genuine server has not seen
+                    // ordinal 1. Hold its encrypted bytes, acknowledge locally
+                    // so the stock writer produces the real exact signed final.
+                    Assert.Null(heldOrdinal);
+                    heldOrdinalBytes = await request.Content!.ReadAsByteArrayAsync(ct);
+                    string sha = Convert.ToHexString(SHA256.HashData(heldOrdinalBytes));
+                    Assert.Equal(sha, request.Headers.GetValues("X-Sequential-Cipher-Sha256").Single());
+                    heldObject = new(1, heldOrdinalBytes.Length, sha);
+                    heldOrdinal = Copy(request, heldOrdinalBytes);
+                    await AssertGenerationAsync(f, 1, ct);
+                    await AssertStagedCountAsync(f, 1, ct);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = System.Net.Http.Json.JsonContent.Create(new V8SequentialStageReceipt(replaySave, heldObject)),
+                    };
+                }
+                if (OrdinalRisk && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/2", StringComparison.Ordinal))
+                {
+                    Assert.NotNull(heldOrdinal);
+                    var accepted = await base.SendAsync(request, ct);
+                    Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+                    await AssertExactOrdinalsAsync(f, new[] { 0, 2 }, ct);
+                    await AssertGenerationAsync(f, 1, ct);
+                    sawOutOfOrder = true;
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-095 REAL_STAGE_0_2 ACCEPTED MISSING_1 G1_CURRENT");
+                    return accepted;
+                }
                 if (Interrupt && uri.AbsolutePath.EndsWith($"/stage/{replaySave:N}/{LastOrdinal}", StringComparison.Ordinal) && ++lastStageAttempts == 1)
                 {
                     await AssertGenerationAsync(f, 1, ct);
@@ -5684,6 +5931,157 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     return await ReplayFinalAsync(request, f, ct);
             }
             return await base.SendAsync(request, ct);
+        }
+
+        private async Task<(string Db, string Objects)> CaptureOrdinalCutAsync(CancellationToken ct)
+        {
+            await using var db = open();
+            string dbSha = await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, ct);
+            var provider = objects;
+            var keys = (await provider.ListAsync(null, ct)).Order(StringComparer.Ordinal).ToArray();
+            Assert.InRange(keys.Length, 1, 256);
+            long total = 0;
+            var manifest = new List<(string Key, long Bytes, string Sha)>(keys.Length);
+            foreach (string key in keys)
+            {
+                byte[] bytes = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
+                try
+                {
+                    total = checked(total + bytes.LongLength);
+                    Assert.InRange(total, 1, 128L * 1024 * 1024);
+                    manifest.Add((key, bytes.LongLength, Convert.ToHexString(SHA256.HashData(bytes))));
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+            // ValueTuple default serialization ignores fields, explicitly project properties.
+            string objectsSha = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                manifest.Select(x => new { x.Key, x.Bytes, x.Sha }).ToArray())));
+            return (dbSha, objectsSha);
+        }
+
+        private async Task RejectActualLocalWritesAsync(HttpRequestMessage request, V8FileDekContext file,
+            byte[] bytes, byte[] digest, CancellationToken ct)
+        {
+            Assert.True(OperatingSystem.IsLinux()
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            var reservation = new V8SequentialReservation(new(file, 2), replaySave, 9L * 1024 * 1024 + 37, 1048576);
+            string key = V8SequentialStagingService.ObjectKey(reservation, 0);
+            string root = Path.GetFullPath(objectsRoot) + Path.DirectorySeparatorChar;
+            string path = Path.GetFullPath(Path.Combine(root, key));
+            Assert.StartsWith(root, path);
+            string parent = Path.GetDirectoryName(path)!;
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Directory.CreateDirectory(parent);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+            UnixFileMode originalMode = File.GetUnixFileMode(parent);
+            string originalObjects = (await CaptureOrdinalCutAsync(ct)).Objects;
+
+            async Task RejectStage(string risk, string fault)
+            {
+                int status = 0;
+                try
+                {
+                    using var faulted = Copy(request, bytes);
+                    using var response = await base.SendAsync(faulted, ct);
+                    Assert.False(response.IsSuccessStatusCode);
+                    status = (int)response.StatusCode;
+                }
+                catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+                await AssertGenerationAsync(file, 1, ct);
+                await AssertStagedCountAsync(file, 1, ct);
+                await AssertOrdinalAsync(file, digest, ct);
+                await using var db = open();
+                var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                Assert.Null(admission.ReadyCommitSha256);
+                Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == replaySave, ct));
+                Console.WriteLine($"V8_RISK_SQLITE_LOCAL ID={risk} FAULT={fault} CLIENT_STATUS={status} G1_CURRENT ORDINAL_BOUND NO_READY_NO_RECEIPT");
+            }
+
+            if (DiskFullRisk)
+            {
+                // Mount a 64KiB memory filesystem ONLY on the newly-created empty
+                // synthetic save parent. Never fill or alter the runner's root disk.
+                async Task<string> Command(string executable, params string[] args)
+                {
+                    var spec = new System.Diagnostics.ProcessStartInfo(executable)
+                    { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                    foreach (string arg in args) spec.ArgumentList.Add(arg);
+                    using var proc = System.Diagnostics.Process.Start(spec) ?? throw new IOException("Could not start isolated fixture command.");
+                    Task<string> stdout = proc.StandardOutput.ReadToEndAsync();
+                    Task<string> stderr = proc.StandardError.ReadToEndAsync();
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    await proc.WaitForExitAsync(limit.Token);
+                    Assert.True(proc.ExitCode == 0, "Isolated fixture command failed: " + (await stderr).Trim());
+                    return (await stdout).Trim();
+                }
+                string uid = await Command("id", "-u"), gid = await Command("id", "-g");
+                Assert.True(int.TryParse(uid, out int userId) && userId > 0);
+                Assert.True(int.TryParse(gid, out int groupId) && groupId > 0);
+                bool mounted = false;
+                try
+                {
+                    await Command("sudo", "-n", "mount", "-t", "tmpfs", "-o",
+                        $"size=65536,mode=0700,uid={userId},gid={groupId},nosuid,nodev,noexec", "cistanas-qa-isolated", parent);
+                    mounted = true;
+                    string probe = Path.Combine(parent, "enospc-probe");
+                    try
+                    {
+                        var failure = await Assert.ThrowsAnyAsync<IOException>(() => File.WriteAllBytesAsync(probe, new byte[128 * 1024], ct));
+                        Assert.True(failure.Message.Contains("space", StringComparison.OrdinalIgnoreCase)
+                            || (failure.HResult & 0xffff) is 28 or 112, "Expected actual ENOSPC from the test-only tmpfs.");
+                    }
+                    finally { if (File.Exists(probe)) File.Delete(probe); }
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                    await RejectStage("R-118", "LOCAL_ACTUAL_ENOSPC");
+                    Assert.False(await objects.ExistsAsync(key, ct));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                }
+                finally
+                {
+                    if (mounted) await Command("sudo", "-n", "umount", parent);
+                }
+                Assert.Equal(originalMode, File.GetUnixFileMode(parent));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+                Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+                Console.WriteLine($"V8_RISK_SQLITE_LOCAL EXACT_OBJECTS_SHA={originalObjects} SAME_CIPHERTEXT_RETRY");
+                return;
+            }
+
+            // Restrict a new empty, exact per-save fixture directory only.
+            // The non-root hosted server then encounters the actual OS denial.
+            try
+            {
+                File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                Assert.Throws<UnauthorizedAccessException>(() =>
+                {
+                    using var unexpected = new FileStream(Path.Combine(parent, "permission-probe"), FileMode.CreateNew, FileAccess.Write);
+                });
+                await RejectStage("R-104 R-119", "LOCAL_PERMISSION_DENIED");
+            }
+            finally { File.SetUnixFileMode(parent, originalMode); }
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+
+            // A temporary path obstruction is a real local I/O failure, not
+            // an artificial successful stage or a destructive disk-fill test.
+            Directory.Delete(parent, recursive: false);
+            try
+            {
+                await File.WriteAllTextAsync(parent, "isolated synthetic obstruction", ct);
+                Assert.ThrowsAny<IOException>(() => Directory.CreateDirectory(parent));
+                await RejectStage("R-105", "LOCAL_TEMPORARY_IO_FAILURE");
+            }
+            finally
+            {
+                if (File.Exists(parent)) File.Delete(parent);
+                Directory.CreateDirectory(parent);
+                File.SetUnixFileMode(parent, originalMode);
+            }
+            Assert.False(await objects.ExistsAsync(key, ct));
+            Assert.Equal(originalObjects, (await CaptureOrdinalCutAsync(ct)).Objects);
+            Console.WriteLine($"V8_RISK_SQLITE_LOCAL EXACT_OBJECTS_SHA={originalObjects} SAME_CIPHERTEXT_RETRY");
         }
 
         private async Task<HttpResponseMessage> ReplayStageAsync(HttpRequestMessage request, V8FileDekContext file, CancellationToken ct)
@@ -5718,6 +6116,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         await AssertStagedCountAsync(file, 0, ct);
                         Console.WriteLine($"V8_RISK_SQLITE_INTERRUPTION ID=R-087 DECLARED={bytes.Length} WRITTEN={shortBody.WrittenBytes} NO_ORDINAL G1_CURRENT");
                     }
+                    if (LocalFaultRisk)
+                        await RejectActualLocalWritesAsync(request, file, bytes, digest, ct);
                     using var acknowledged = await base.SendAsync(request, ct);
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
@@ -5726,10 +6126,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     try
                     {
                         // Correct digest but different body at the bound ordinal.
+                        var beforeDenied = OrdinalRisk ? await CaptureOrdinalCutAsync(ct) : default;
                         using var different = Copy(request, changed, sha: Convert.ToHexString(SHA256.HashData(changed)));
                         using var conflict = await base.SendAsync(different, ct);
                         Assert.Equal(System.Net.HttpStatusCode.Conflict, conflict.StatusCode);
                         Console.WriteLine("V8_RISK_SQLITE_REPLAY ID=R-093 HTTP=409 DIFFERENT_IMMUTABLE_ORDINAL_REJECTED");
+                        if (OrdinalRisk)
+                        {
+                            Assert.Equal(beforeDenied, await CaptureOrdinalCutAsync(ct));
+                            Console.WriteLine($"V8_RISK_SQLITE_ORDINAL ID=R-310 DB_AND_OBJECTS_EXACT DB_SHA={beforeDenied.Db} OBJECT_SHA={beforeDenied.Objects}");
+                        }
                         // Body and original digest disagree.
                         using var wrongHash = Copy(request, changed, sha: Convert.ToHexString(digest));
                         using var mismatch = await base.SendAsync(wrongHash, ct);
@@ -5780,13 +6186,159 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_RISK_SQLITE_INTERRUPTION ID=R-089 LAST_STAGE_ACKNOWLEDGED FINAL_NOT_SENT G1_CURRENT");
                     throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic disconnect before final");
                 }
+                if (OrdinalRisk)
+                {
+                    Assert.True(sawOutOfOrder);
+                    var missing = Enumerable.Range(0, LastOrdinal + 1).Where(i => i != 1).ToArray();
+                    await AssertExactOrdinalsAsync(file, missing, ct);
+                    var beforeIncomplete = await CaptureOrdinalCutAsync(ct);
+                    using (var incomplete = Copy(request, bytes))
+                    using (var denied = await base.SendAsync(incomplete, ct))
+                        Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+                    // AssertGenerationAsync also proves no G2 receipt.
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertExactOrdinalsAsync(file, missing, ct);
+                    await using (var db = open())
+                    {
+                        var admission = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == replaySave, ct);
+                        Assert.Null(admission.ReadyCommitSha256);
+                    }
+                    Assert.Equal(beforeIncomplete, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_ORDINAL ID=R-311 DB_AND_OBJECTS_EXACT DB_SHA={beforeIncomplete.Db} OBJECT_SHA={beforeIncomplete.Objects}");
+                    rejectedMissing = true;
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-311 GENUINE_FINAL_HTTP409 MISSING_1 G1_CURRENT NO_READY_NO_RECEIPT");
+                    using (var released = await base.SendAsync(heldOrdinal!, ct))
+                    {
+                        Assert.Equal(HttpStatusCode.OK, released.StatusCode);
+                        var receipt = JsonSerializer.Deserialize<V8SequentialStageReceipt>(await released.Content.ReadAsByteArrayAsync(ct), options);
+                        Assert.Equal(new V8SequentialStageReceipt(replaySave, heldObject!), receipt);
+                    }
+                    heldOrdinal!.Dispose(); heldOrdinal = null;
+                    CryptographicOperations.ZeroMemory(heldOrdinalBytes!); heldOrdinalBytes = null;
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    await AssertGenerationAsync(file, 1, ct);
+                    Console.WriteLine("V8_RISK_SQLITE_ORDINAL ID=R-095 EXACT_MISSING_1_LATE_ACK ALL_ORDINALS G1_CURRENT");
+                }
                 using (var mismatch = Copy(request, bad))
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
                 await AssertGenerationAsync(file, 1, ct);
+                if (disconnect is not null)
+                {
+                    Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var beforeDisconnect = await CaptureOrdinalCutAsync(ct);
+                    disconnect.Arm(replaySave);
+                    int status = 0;
+                    try
+                    {
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                    }
+                    catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+                    Assert.True(disconnect.Fired);
+                    await AssertGenerationAsync(file, disconnect.AfterCommit ? 2 : 1, ct);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    Assert.Equal(beforeDisconnect.Objects, (await CaptureOrdinalCutAsync(ct)).Objects);
+                    if (disconnect.AfterCommit)
+                        Console.WriteLine($"V8_RISK_SQLITE_POSTCOMMIT ID=R-113 ACTUAL_CONNECTION_CLOSED_AFTER_COMMIT CLIENT_STATUS={status} G2_CURRENT ONE_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
+                    else
+                        Console.WriteLine($"V8_RISK_SQLITE_DB_DISCONNECT ID=R-112 ACTUAL_CONNECTION_CLOSED_BEFORE_COMMIT CLIENT_STATUS={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
+                }
+                if (readOnly is not null)
+                {
+                    Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    Assert.False(readOnly.Active);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var beforeReadOnly = await CaptureOrdinalCutAsync(ct);
+                    int status = 0;
+                    try
+                    {
+                        readOnly.Active = true;
+                        // Probe the same explicit writer context factory, against
+                        // the real source DB opened SQLite READONLY, not a fake result.
+                        await using (var probe = open())
+                        {
+                            await probe.Database.OpenConnectionAsync(ct);
+                            var connection = Assert.IsType<SqliteConnection>(probe.Database.GetDbConnection());
+                            Assert.Equal(SqliteOpenMode.ReadOnly, new SqliteConnectionStringBuilder(connection.ConnectionString).Mode);
+                            var error = await Assert.ThrowsAsync<SqliteException>(async () =>
+                            {
+                                await using var tx = connection.BeginTransaction(deferred: true);
+                                await using var command = connection.CreateCommand();
+                                command.Transaction = tx;
+                                command.CommandText = "UPDATE \"V8SequentialAdmissions\" SET \"KeyEpoch\"=\"KeyEpoch\" WHERE \"SaveId\"=$save";
+                                command.Parameters.AddWithValue("$save", replaySave);
+                                await command.ExecuteNonQueryAsync(ct);
+                                await tx.RollbackAsync(ct);
+                            });
+                            Assert.Equal(8, error.SqliteErrorCode); // SQLITE_READONLY
+                        }
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    }
+                    finally { readOnly.Active = false; }
+                    Assert.Equal(beforeReadOnly, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_READ_ONLY ID=R-114 ACTUAL_SQLITE_READONLY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeReadOnly.Objects}");
+                }
+                if (writeLock is not null)
+                {
+                    Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    Assert.False(writeLock.Active);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var beforeLock = await CaptureOrdinalCutAsync(ct);
+                    int status = 0;
+                    var source = new SqliteConnectionStringBuilder
+                    {
+                        DataSource = Path.Combine(Path.GetDirectoryName(objectsRoot)!, "src.sqlite"),
+                        Mode = SqliteOpenMode.ReadWrite, Pooling = false, DefaultTimeout = 1
+                    };
+                    await using var blocker = new SqliteConnection(source.ToString());
+                    await blocker.OpenAsync(ct);
+                    await using var held = blocker.BeginTransaction(deferred: false); // actual BEGIN IMMEDIATE
+                    try
+                    {
+                        writeLock.Active = true;
+                        // A separate real connection must actually receive SQLITE_BUSY/LOCKED.
+                        await using (var probe = open())
+                        {
+                            await probe.Database.OpenConnectionAsync(ct);
+                            var connection = Assert.IsType<SqliteConnection>(probe.Database.GetDbConnection());
+                            var failure = Assert.Throws<SqliteException>(() => { using var impossible = connection.BeginTransaction(deferred: false); });
+                            Assert.True(failure.SqliteErrorCode is 5 or 6);
+                        }
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                        await AssertGenerationAsync(file, 1, ct);
+                    }
+                    finally
+                    {
+                        writeLock.Active = false;
+                        await held.RollbackAsync(CancellationToken.None);
+                    }
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    Assert.Equal(beforeLock, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_LOCK ID=R-116 ACTUAL_BEGIN_IMMEDIATE_BUSY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} DB_AND_OBJECTS_EXACT_SHA={beforeLock.Db}:{beforeLock.Objects}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                if (disconnect is not null) Console.WriteLine(disconnect.AfterCommit
+                    ? "V8_RISK_SQLITE_POSTCOMMIT EXACT_FINAL_RETRY HTTP200 SAME_RECEIPT"
+                    : "V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");
+                if (writeLock is not null) Console.WriteLine("V8_RISK_SQLITE_LOCK EXACT_FINAL_RETRY HTTP200");
+                if (readOnly is not null) Console.WriteLine("V8_RISK_SQLITE_READ_ONLY EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
@@ -5862,13 +6414,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 throw new IOException("Synthetic interruption halfway through encrypted request.");
             }
         }
-        private async Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+        private Task AssertStagedCountAsync(V8FileDekContext f, int count, CancellationToken ct)
+            => AssertExactOrdinalsAsync(f, Enumerable.Range(0, count).ToArray(), ct);
+        private async Task AssertExactOrdinalsAsync(V8FileDekContext f, int[] expected, CancellationToken ct)
         {
             await using var db = open();
             var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
                 r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == replaySave)
                 .OrderBy(r => r.Ordinal).Select(r => r.Ordinal).ToArrayAsync(ct);
-            Assert.Equal(Enumerable.Range(0, count).ToArray(), rows);
+            Assert.Equal(expected, rows);
         }
         private async Task AssertOrdinalAsync(V8FileDekContext f, byte[] digest, CancellationToken ct)
         {

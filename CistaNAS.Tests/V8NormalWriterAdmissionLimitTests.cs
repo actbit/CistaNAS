@@ -157,9 +157,9 @@ public sealed class V8NormalWriterAdmissionLimitTests
     [Theory]
     [InlineData(63, true)]
     [InlineData(64, true)]
-    [InlineData(65, false)]
-    [InlineData(127, false)]
-    [InlineData(128, false)]
+    [InlineData(65, true)]
+    [InlineData(127, true)]
+    [InlineData(128, true)]
     [InlineData(129, false)]
     public void StreamedRootCeilingIsDistinctFromNamespaceEntryCeiling(int roots, bool accepted)
     {
@@ -177,6 +177,10 @@ public sealed class V8NormalWriterAdmissionLimitTests
         var policy = V8NormalWriterAdmissionLimits.Create(mode, 8, budget);
         Assert.Equal(roots, policy.Sequential.MaxStreamedInitialRoots);
         Assert.Equal(roots, policy.Overlay.MaxDrafts);
+        Assert.Equal(128, V8SequentialWriteLimits.MaxSupportedInitialNamedRoots);
+        Assert.Equal(128, V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots);
+        Assert.Equal(256, V8SequentialWriteLimits.MaxSupportedRetainedSequentialAdmissions);
+        Assert.Equal(4, V8NormalWriterAdmissionLimits.Default.Sequential.MaxStreamedInitialRoots);
         Assert.True(policy.RequiredFutureCiphertextHeadroom(8) <= budget.MaxCiphertextBytes);
     }
 
