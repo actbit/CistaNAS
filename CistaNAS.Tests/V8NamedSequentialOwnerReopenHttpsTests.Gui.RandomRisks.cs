@@ -298,15 +298,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }, false);
             await withPeer(peer =>
             {
-                Assert.True(Directory.Exists(Path.Combine(peer, oldParent)));
-                Directory.Move(oldDir, newDir);
-                Assert.False(Directory.Exists(oldDir));
-                Assert.True(Directory.Exists(newDir));
-                // The other projection still has the old path. Its attempt
-                // to start a new file must validate the current parent.
+                // Re-authenticate the mover after the child's publication.
+                // The original primary remains the stale peer. A stale
+                // namespace can fail closed instead of moving a newer tree.
+                string peerOld = Path.Combine(peer, oldParent), peerNew = Path.Combine(peer, newParent);
+                Assert.Equal(first, File.ReadAllBytes(Path.Combine(peerOld, name)));
+                Directory.Move(peerOld, peerNew);
+                Assert.False(Directory.Exists(peerOld));
+                Assert.True(Directory.Exists(peerNew));
                 Assert.ThrowsAny<IOException>(() =>
                 {
-                    using var stale = File.OpenHandle(Path.Combine(peer, oldParent, "stale-child.bin"),
+                    using var stale = File.OpenHandle(Path.Combine(oldDir, "stale-child.bin"),
                         FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
                 });
                 Console.WriteLine("V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 PARENT_MOVE_FIRST STALE_CHILD_CREATE_EXPLICIT_ERROR");
