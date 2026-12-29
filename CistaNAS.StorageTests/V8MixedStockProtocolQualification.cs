@@ -320,6 +320,15 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             RecoveryVolume = recoveryVolume;
         }
 #if CISTANAS_PG_BROWSER_QA
+        if (CrossVolumeRequested && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE") == "1")
+        {
+            // The extra native qualification deliberately creates separate
+            // login sessions on the same loopback IP. Let the stock 60s
+            // auth limiter window expire before the ordinary browser
+            // login/logout/re-login checks; do not raise or bypass its limit.
+            await Task.Delay(TimeSpan.FromSeconds(61), ct);
+            Console.WriteLine("V8_RISK_CROSS_VOLUME NATIVE_LOGINS_DRAINED_BEFORE_BROWSER");
+        }
         BrowserVolume = await V8MixedStockBrowserQualification.RunAsync(origin, _spki, _deployment,
             enrollment.Card, _login, volumePassword, phrase, VolumeName, ct);
         if (V8StockPgNativeGuiQualification.MixedLinuxRequested)
