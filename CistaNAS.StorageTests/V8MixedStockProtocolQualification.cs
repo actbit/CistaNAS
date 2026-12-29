@@ -53,7 +53,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private string? _malformedDbSha;
     private Guid _malformedG1Save;
     internal static bool InterruptionRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_INTERRUPTION") == "1";
-    internal static bool ReplayRiskRequested => InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
+    internal static bool ReplayRiskRequested => ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
@@ -249,7 +250,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.InRange(count, 1, read.Length - offset); offset += count;
             }
             Assert.Equal(NewV8Bytes, read);
-            await VerifyPracticalCapacityAsync(v8, session, created, enrollment, key, phrase, observed, ct);
+            await VerifyPracticalCapacityAsync(v8, session, created, enrollment, key, phrase, observed, ct, api, origin, trust, pin);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
         // Both protocols remain readable after issuing a separate ordinary login.
@@ -1374,7 +1375,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     // than the changed-chunk budget.
     private async Task VerifyPracticalCapacityAsync(CistaNasV8SigningIdentityClient client,
         V8OwnerVolumesSession session, V8OwnOwnerVolume volume, V8IdentityEnrollment enrollment,
-        byte[] key, byte[] phrase, MixedWriterObserver observed, CancellationToken ct)
+        byte[] key, byte[] phrase, MixedWriterObserver observed, CancellationToken ct,
+        CistaNasApiClient api, Uri origin, Func<HttpClientHandler> trust, V8SlotSignerPin pin)
     {
         var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(
             await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
@@ -1407,6 +1409,43 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 using var draft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
                     enrollment.Card, LargeName, LargeLength, last is null ? null : LargeName, last, 0,
                     key, signer, ct, ct);
+                // Separate authenticated reader, opened on G1 before writer B commits G2.
+                using var peerWire = ConcurrentReadRiskRequested && generation == 2 ? new MixedWriterObserver(trust()) : null;
+                using var readPeer = peerWire is not null
+                    ? new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), peerWire) : null;
+                V8PinnedFileReader? peerHandle = null;
+                CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? peerDraft = null;
+                using var peerLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                if (readPeer is not null)
+                {
+                    var peerIdentity = Assert.IsType<V8OwnSigningIdentity>(await readPeer.GetOwnAsync(ct));
+                    var peerSession = readPeer.BindOwnerVolumes(peerIdentity, _deployment, pin);
+                    var old = Assert.IsType<V8VerifiedNamespace>(await readPeer.ListVerifiedOwnerNamespaceAsync(
+                        peerSession, enrollment.Card, NewVolume, 1, key, peerLifetime.Token, 0, ct));
+                    var oldEntry = Assert.Single(old.Entries, e => e.RelativePath == LargeName);
+                    Assert.Equal(last, oldEntry.FileScope);
+                    peerHandle = await readPeer.OpenVerifiedOwnerPinnedFileAsync(peerSession, last!, oldEntry.VerifiedMetadata!, key, peerLifetime.Token, ct);
+                    // Separately authenticate and prepare a different G2 operation against the exact same G1.
+                    var peerSigner = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis, enrollment.Salt, 1, _deployment, peerSession.Pin);
+                    try
+                    {
+                        peerDraft = await readPeer.PrepareNormalOwnerStreamWithCryptoAsync(peerSession, volume, enrollment.Card,
+                            LargeName, LargeLength, LargeName, last, 0, key, peerSigner, peerLifetime.Token, ct);
+                    }
+                    catch { peerSigner.Dispose(); throw; }
+                    Assert.NotEqual(draft.Operation, peerDraft.Operation);
+                    Assert.Equal(draft.Target, peerDraft.Target);
+                }
+                using var retainedPeerDraft = peerDraft;
+                using var retainedPeerHandle = peerHandle;
+                if (retainedPeerHandle is not null)
+                {
+                    byte[] head = new byte[65536], oracle = new byte[65536];
+                    PatternSource.Fill(oracle, 0, 73, 1);
+                    Assert.Equal(head.Length, await retainedPeerHandle.ReadAsync(0, head, ct));
+                    Assert.Equal(oracle, head);
+                    Console.WriteLine("V8_RISK_CONCURRENT_READ_G1_BEFORE_G2_COMMIT");
+                }
                 using var body = new PatternSource(LargeLength, 73, generation);
                 int stages = observed.Stages;
                 if (ReplayRiskRequested && generation == 2)
@@ -1415,6 +1454,26 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
                     _replayG2Save = draft.Operation;
                     observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
+                    if (retainedPeerDraft is not null)
+                    {
+                        observed.AfterFirstStage = async () =>
+                        {
+                            // A has actually staged its first ciphertext ordinal while G1 remains current.
+                            // B now attempts a distinct G2 save before A can finalize.
+                            using var competingBody = new PatternSource(LargeLength, 99, 2);
+                            var error = await Record.ExceptionAsync(() => retainedPeerDraft.SaveAsync(competingBody, ct));
+                            Assert.True(error is HttpRequestException or InvalidDataException, "Competing save must be rejected.");
+                            Assert.Equal(0, competingBody.BytesRead);
+                            Assert.Equal(0, peerWire!.Stages);
+                            Assert.False(retainedPeerDraft.CanConfirmFinal);
+                            await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                            Guid loser = retainedPeerDraft.Operation;
+                            Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == loser, ct));
+                            Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == loser, ct));
+                            Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == loser, ct));
+                            Console.WriteLine($"V8_RISK_CONCURRENT_SAVE_G2_LOSER_REJECTED HTTP={peerWire.LastBeginStatus} SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT");
+                        };
+                    }
                 }
                 if (InterruptionRiskRequested && generation == 2)
                 {
@@ -1429,6 +1488,42 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 }
                 else last = await draft.SaveAsync(body, ct);
                 if (ReplayRiskRequested && generation == 2) observed.FinishReplayRisk();
+                if (retainedPeerHandle is not null)
+                {
+                    byte[] next = Enumerable.Repeat((byte)0xA6, 65536).ToArray();
+                    byte[] sentinel = next.ToArray(), oldOracle = new byte[next.Length];
+                    const int readOffset = 1048576;
+                    PatternSource.Fill(oldOracle, readOffset, 73, 1);
+                    // An exact old-generation read must never silently return new bytes.
+                    bool oldStillReadable = false;
+                    try
+                    {
+                        Assert.Equal(next.Length, await retainedPeerHandle.ReadAsync(readOffset, next, ct));
+                        Assert.Equal(oldOracle, next);
+                        oldStillReadable = true;
+                    }
+                    catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
+                    {
+                        Assert.Equal(sentinel, next);
+                        Console.WriteLine($"V8_RISK_CONCURRENT_READ_G1_INVALIDATED HTTP={(int)error.StatusCode!} DESTINATION_UNCHANGED");
+                    }
+                    if (oldStillReadable)
+                    {
+                        using var oldHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        await VerifyPatternAsync(retainedPeerHandle, LargeLength, 73, 1, oldHash, ct);
+                        Console.WriteLine($"V8_RISK_CONCURRENT_READ_G1_PINNED_FULL_SHA={Convert.ToHexString(oldHash.GetHashAndReset())}");
+                    }
+                    var peerIdentity = Assert.IsType<V8OwnSigningIdentity>(await readPeer!.GetOwnAsync(ct));
+                    var peerSession = readPeer.BindOwnerVolumes(peerIdentity, _deployment, pin);
+                    var latest = Assert.IsType<V8VerifiedNamespace>(await readPeer.ListVerifiedOwnerNamespaceAsync(
+                        peerSession, enrollment.Card, NewVolume, 1, key, peerLifetime.Token, 0, ct));
+                    var latestEntry = Assert.Single(latest.Entries, e => e.RelativePath == LargeName);
+                    Assert.Equal(last, latestEntry.FileScope);
+                    using var latestPeer = await readPeer.OpenVerifiedOwnerPinnedFileAsync(peerSession, last, latestEntry.VerifiedMetadata!, key, peerLifetime.Token, ct);
+                    using var latestHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    await VerifyPatternAsync(latestPeer, LargeLength, 73, 2, latestHash, ct);
+                    Console.WriteLine($"V8_RISK_CONCURRENT_READ_G2_REOPEN_FULL_SHA={Convert.ToHexString(latestHash.GetHashAndReset())}");
+                }
                 Assert.Equal(generation, last.ContentGeneration);
                 Assert.Equal(LargeLength, body.BytesRead);
                 Assert.InRange(body.MaxRead, 1, 1024 * 1024);
@@ -1686,7 +1781,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
-        internal int Writes, Stages, UnauthorizedResponses;
+        internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
+        internal Func<Task>? AfterFirstStage;
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private string? replayConnection;
@@ -1739,6 +1835,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     return await ReplayFinalAsync(request, f, ct);
             }
             var response = await base.SendAsync(request, ct);
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal)) LastBeginStatus = (int)response.StatusCode;
             if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) UnauthorizedResponses++;
             return response;
         }
@@ -1779,6 +1876,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                     await AssertGenerationAsync(file, 1, ct);
+                    if (AfterFirstStage is { } concurrent)
+                    {
+                        AfterFirstStage = null;
+                        await concurrent();
+                        await AssertGenerationAsync(file, 1, ct);
+                    }
                     byte[] changed = bytes.ToArray(); changed[changed.Length / 2] ^= 1;
                     try
                     {
