@@ -49,6 +49,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool CrossVolumeRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CROSS_VOLUME") == "1";
+    private readonly Guid[] crossVolumeIds = [Guid.NewGuid(), Guid.NewGuid()];
+    private readonly V8PinnedReadScope?[] crossVolumeG1 = new V8PinnedReadScope?[2];
+    private readonly V8PinnedReadScope?[] crossVolumeG2 = new V8PinnedReadScope?[2];
+    internal int CrossVolumeCount => CrossVolumeRequested ? crossVolumeIds.Length : 0;
+    private const string CrossVolumeName = "same-name-separate-volume.bin";
+    private static byte[] CrossVolumeOracle(int index, int generation)
+    {
+        byte[] bytes = Enumerable.Range(0, 2 * 1048576 + 1)
+            .Select(i => unchecked((byte)(i * 37 + (i >> 11) * 19 + index * 43 + 7))).ToArray();
+        if (generation == 2) bytes[index == 0 ? 12345 : 1048576 + 77] ^= 0xff;
+        return bytes;
+    }
     internal static bool AuthRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_AUTHORIZATION") == "1";
     internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
     private V8FileDekContext? _malformedTarget;
@@ -293,6 +306,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         Console.WriteLine("V8_MIXED_SAME_HTTPS_JWT V7_EXISTING_AND_NEW_V8_SIGNED_READ_WRITE RELOGIN");
         if (BoundaryQualificationRequested)
             await VerifyBoundaryQualificationAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
+        if (CrossVolumeRequested)
+            await VerifyCrossVolumeAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
         if (NamedInitialRecoveryRequested)
         {
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -1005,6 +1020,151 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             await VerifyRecipientAsync(origin, trust, _firstUpdated!, ct);
         }
         finally { CryptographicOperations.ZeroMemory(basis); }
+    }
+
+    private async Task VerifyCrossVolumeAsync(CistaNasApiClient api, Uri origin, Func<HttpClientHandler> trust,
+        V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] password, byte[] phrase, CancellationToken ct)
+    {
+        Assert.True(origin.IsLoopback && origin.Scheme == "https"
+            && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        string tokenA = await api.LoginAsync(_owner, _login, ct), tokenB = await api.LoginAsync(_owner, _login, ct);
+        using var a = new CistaNasV8SigningIdentityClient(origin, tokenA, trust());
+        using var b = new CistaNasV8SigningIdentityClient(origin, tokenB, trust());
+        CistaNasV8SigningIdentityClient[] devices = [a, b];
+        V8OwnerVolumesSession[] sessions = [a.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await a.GetOwnAsync(ct)), _deployment, pin),
+            b.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await b.GetOwnAsync(ct)), _deployment, pin)];
+        var volumes = new V8OwnOwnerVolume[2];
+        byte[][] keys = [[], []];
+        try
+        {
+            for (int index = 0; index < 2; index++)
+            {
+                var creation = devices[index].PrepareSignedOwnerVolume(sessions[index], crossVolumeIds[index], password, phrase);
+                Assert.Equal(V8OwnerVolumeCreation.Created, await devices[index].CreateSignedOwnerVolumeAsync(sessions[index], creation, ct));
+                volumes[index] = await devices[index].ConfirmCreatedSignedOwnerVolumeAsync(sessions[index], creation, ct);
+                Assert.Equal(crossVolumeIds[index], volumes[index].Scope.VolumeId);
+                using var unlock = V8OwnerPasswordBootstrap.Open(volumes[index].Scope, volumes[index].PasswordWrap, password);
+                keys[index] = unlock.Borrow().ToArray();
+            }
+            Assert.False(CryptographicOperations.FixedTimeEquals(keys[0], keys[1]));
+            for (int generation = 1; generation <= 2; generation++)
+            {
+                int currentGeneration = generation;
+                using var preparedA = await devices[0].PrepareNormalOwnerStreamAsync(sessions[0], volumes[0], enrollment.Card,
+                    CrossVolumeName, CrossVolumeOracle(0, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                    generation == 2 ? crossVolumeG1[0] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                using var preparedB = await devices[1].PrepareNormalOwnerStreamAsync(sessions[1], volumes[1], enrollment.Card,
+                    CrossVolumeName, CrossVolumeOracle(1, currentGeneration).LongLength, generation == 2 ? CrossVolumeName : null,
+                    generation == 2 ? crossVolumeG1[1] : null, generation == 2 ? 1 : 0, password, phrase, ct, ct);
+                using var inputA = new MemoryStream(CrossVolumeOracle(0, currentGeneration), writable: false);
+                using var inputB = new MemoryStream(CrossVolumeOracle(1, currentGeneration), writable: false);
+                var parallel = await Task.WhenAll(preparedA.SaveAsync(inputA, ct), preparedB.SaveAsync(inputB, ct));
+                Assert.NotEqual(parallel[0].File.FileId, parallel[1].File.FileId);
+                for (int index = 0; index < 2; index++)
+                {
+                    Assert.Equal(crossVolumeIds[index], parallel[index].File.VolumeId);
+                    Assert.Equal(currentGeneration, parallel[index].ContentGeneration);
+                    if (currentGeneration == 1) crossVolumeG1[index] = parallel[index];
+                    else { Assert.Equal(crossVolumeG1[index]!.File, parallel[index].File); crossVolumeG2[index] = parallel[index]; }
+                    var names = Assert.IsType<V8VerifiedNamespace>(await devices[index].ListVerifiedOwnerNamespaceAsync(sessions[index],
+                        enrollment.Card, crossVolumeIds[index], 1, keys[index], ct, currentGeneration, ct));
+                    var liveEntry = Assert.Single(names.Entries);
+                    Assert.Equal(CrossVolumeName, liveEntry.RelativePath);
+                    Assert.Equal(parallel[index], liveEntry.FileScope);
+                    using var reader = await devices[index].OpenVerifiedOwnerPinnedFileAsync(sessions[index], parallel[index],
+                        liveEntry.VerifiedMetadata!, keys[index], ct, ct);
+                    await VerifyCrossVolumeBytes(reader, index, currentGeneration, "HTTPS_PARALLEL", ct);
+                }
+            }
+            // A fresh ordinary login on the same account sees both independent
+            // identities and their exact current content, not a cached alias.
+            using var reauth = new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), trust());
+            var session = reauth.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await reauth.GetOwnAsync(ct)), _deployment, pin);
+            for (int index = 0; index < 2; index++)
+            {
+                var volume = Assert.IsType<V8OwnOwnerVolume>(await reauth.ReadOwnOwnerVolumeAsync(session, crossVolumeIds[index], ct));
+                using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, password);
+                byte[] freshKey = unlock.Borrow().ToArray();
+                try
+                {
+                    Assert.Equal(keys[index], freshKey);
+                    var names = Assert.IsType<V8VerifiedNamespace>(await reauth.ListVerifiedOwnerNamespaceAsync(session, enrollment.Card,
+                        crossVolumeIds[index], 1, freshKey, ct, 2, ct));
+                    var entry = Assert.Single(names.Entries);
+                    Assert.Equal(crossVolumeG2[index], entry.FileScope);
+                    using var reader = await reauth.OpenVerifiedOwnerPinnedFileAsync(session, entry.FileScope!, entry.VerifiedMetadata!, freshKey, ct, ct);
+                    await VerifyCrossVolumeBytes(reader, index, 2, "HTTPS_RELOGIN", ct);
+                }
+                finally { CryptographicOperations.ZeroMemory(freshKey); }
+            }
+            Console.WriteLine("V8_RISK_CROSS_VOLUME ID=R-080 SAME_OWNER_TWO_LOGINS SAME_NAME DISTINCT_VOLUME_FILE_AND_GROUP_KEYS PARALLEL_G1_G2 RELOGIN");
+        }
+        finally { foreach (var key in keys) CryptographicOperations.ZeroMemory(key); }
+    }
+
+    internal async Task VerifyRetainedCrossVolumeAsync(AppDbContext restored, IStorageProvider objects,
+        V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] password, CancellationToken ct)
+    {
+        Assert.True(CrossVolumeRequested);
+        for (int index = 0; index < 2; index++)
+        {
+            Guid volumeId = crossVolumeIds[index];
+            var boot = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored)
+                .ReadVerifiedCreationAsync(_deployment, volumeId, pin, ct));
+            using var unlock = V8OwnerPasswordBootstrap.Open(boot.Proof.Scope, boot.PasswordWrap, password);
+            byte[] key = unlock.Borrow().ToArray();
+            try
+            {
+                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(restored, objects)
+                    .ListAsync(_deployment, volumeId, 1, _owner, null, ct));
+                var names = V8NamespaceProjection.Open(snapshot, _deployment, volumeId, 1, pin, card, key);
+                var entry = Assert.Single(names.Entries);
+                Assert.Equal(CrossVolumeName, entry.RelativePath);
+                var current = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(crossVolumeG2[index], current);
+                var descriptor = await restored.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                    r.DeploymentId == _deployment && r.VolumeId == volumeId && r.FileId == current.File.FileId, ct);
+                Assert.True(V8InitialNameLineage.TryRead(descriptor, out var initial));
+                var prior = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(restored, current.File,
+                    initial!, pin, card, ct));
+                Assert.Equal(crossVolumeG1[index], prior.Reservation.Target);
+                var next = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored)
+                    .DescribeNamedOwnForAccountAsync(current, _owner, ct));
+                foreach (var proof in new[] { prior, next })
+                {
+                    var layout = V8ReadManifestCommitment.OpenVerifiedLayout(proof.Reservation.Target, proof.EncryptedMetadata, proof.Dek, key,
+                        proof.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                    using var reader = V8PinnedFileReader.Open(proof.Reservation.Target, layout, key, async (request, destination, token) =>
+                    {
+                        byte[] bytes = Assert.IsType<byte[]>(await objects.ReadAsync(
+                            V8SequentialStagingService.ObjectKey(proof.Reservation, request.Ordinal), token));
+                        bytes.AsSpan().CopyTo(destination.Span); return new(request, bytes.Length);
+                    }, ct, allowAuthenticatedRamCache: true);
+                    await VerifyCrossVolumeBytes(reader, index, checked((int)proof.Reservation.Target.ContentGeneration), "INDEPENDENT", ct);
+                }
+                var receipts = await restored.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                    r.DeploymentId == _deployment && r.VolumeId == volumeId && r.FileId == current.File.FileId)
+                    .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(ct);
+                Assert.Equal(new long?[] { 1, 2 }, receipts);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+        Console.WriteLine("V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS");
+    }
+
+    private static async Task VerifyCrossVolumeBytes(V8PinnedFileReader reader, int index, int generation, string route, CancellationToken ct)
+    {
+        byte[] expected = CrossVolumeOracle(index, generation);
+        Assert.Equal(expected.LongLength, reader.Length);
+        byte[] actual = new byte[expected.Length];
+        for (int at = 0; at < actual.Length;)
+        {
+            int got = await reader.ReadAsync(at, actual.AsMemory(at), ct);
+            Assert.InRange(got, 1, actual.Length - at); at += got;
+        }
+        Assert.Equal(expected, actual);
+        Console.WriteLine($"V8_RISK_CROSS_VOLUME ID=R-080 ROUTE={route} VOLUME_INDEX={index} GENERATION={generation} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
     }
 
     internal async Task VerifyRetainedBoundariesAsync(AppDbContext restored, IStorageProvider objects,
