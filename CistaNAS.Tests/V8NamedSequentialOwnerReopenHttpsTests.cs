@@ -1,4 +1,7 @@
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using System.Data.Common;
+using System.Data;
 using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -248,6 +251,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
+        var sqliteCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1"
+            ? new SqliteCommitConnectionDisconnect() : null;
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
         using var cert = normalGui is not null
             ? X509CertificateLoader.LoadPkcs12FromFile(Environment.GetEnvironmentVariable("CISTANAS_QA_V8_GUI_WRITER_TLS_PFX")
@@ -1538,7 +1543,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects")) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
@@ -5366,9 +5371,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             builder.Services.AddScoped<V8SigningIdentityRegistry>();
             builder.Services.AddScoped<V8VolumeSlotRegistry>();
             builder.Services.AddScoped<V8SignedAttachmentService>();
-            builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
-                new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
-                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+            builder.Services.ConfigureDbContext<AppDbContext>(o =>
+            {
+                o.UseSqlite(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                    sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                if (sqliteCommitDisconnect is not null && restoredDatabase is null)
+                    o.AddInterceptors(sqliteCommitDisconnect);
+            });
             builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
             {
@@ -5736,7 +5745,43 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     // Reuse the same real-request fault sequence as the hosted PG/Seaweed
     // qualification, with an independently opened SQLite context.
-    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot) : DelegatingHandler(inner)
+    // Actual isolated SQLite connection closure at the exact receipt-bearing
+    // transaction's commit boundary. It is not a fake response or a commit skip.
+    private sealed class SqliteCommitConnectionDisconnect : DbTransactionInterceptor
+    {
+        private readonly object gate = new();
+        private Guid target;
+        private bool fired;
+        internal void Arm(Guid save)
+        {
+            lock (gate) { Assert.Equal(Guid.Empty, target); Assert.False(fired); Assert.NotEqual(Guid.Empty, save); target = save; }
+        }
+        internal bool Fired { get { lock (gate) return fired; } }
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            bool disconnect = false;
+            lock (gate)
+            {
+                if (target != Guid.Empty && !fired && eventData.Context is AppDbContext context
+                    && context.ChangeTracker.Entries<V8SaveOperationReceipt>().Any(r =>
+                        r.Entity.SaveId == target && r.Entity.ExpectedGeneration == 1 && r.Entity.CompletedGeneration == 2))
+                { fired = true; disconnect = true; }
+            }
+            if (disconnect)
+            {
+                var connection = Assert.IsType<SqliteConnection>(transaction.Connection);
+                Assert.Equal(ConnectionState.Open, connection.State);
+                await connection.CloseAsync();
+                Assert.Equal(ConnectionState.Closed, connection.State);
+                // The real transaction cannot now commit. Do not replace the result with success.
+            }
+            return result;
+        }
+    }
+
+    private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot,
+        SqliteCommitConnectionDisconnect? disconnect) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -6084,9 +6129,32 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
                 await AssertGenerationAsync(file, 1, ct);
+                if (disconnect is not null)
+                {
+                    Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var beforeDisconnect = await CaptureOrdinalCutAsync(ct);
+                    disconnect.Arm(replaySave);
+                    int status = 0;
+                    try
+                    {
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                    }
+                    catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+                    Assert.True(disconnect.Fired);
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    Assert.Equal(beforeDisconnect.Objects, (await CaptureOrdinalCutAsync(ct)).Objects);
+                    Console.WriteLine($"V8_RISK_SQLITE_DB_DISCONNECT ID=R-112 ACTUAL_CONNECTION_CLOSED_BEFORE_COMMIT CLIENT_STATUS={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={beforeDisconnect.Objects}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                if (disconnect is not null) Console.WriteLine("V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
