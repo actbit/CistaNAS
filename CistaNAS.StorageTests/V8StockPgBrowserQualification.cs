@@ -186,5 +186,76 @@ internal static class V8StockPgBrowserQualification
         Console.WriteLine($"V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA={Convert.ToHexString(SHA256.HashData(Oracle))}");
         return (volume, slot);
     }
+
+    internal static async Task RevokeAsync(Uri origin, string certificateSpkiSha256, Guid deployment,
+        Guid volume, Guid slot, V8ContactIdentityCard ownerCard, V8ContactIdentityCard receiverCard,
+        string receiverLogin, string slotPassword, CancellationToken ct)
+    {
+        Assert.Equal("https", origin.Scheme); Assert.Equal("127.0.0.1", origin.Host);
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new()
+        { Headless = true, Args = [$"--ignore-certificate-errors-spki-list={certificateSpkiSha256}"] });
+        await using var context = await browser.NewContextAsync();
+        var page = await context.NewPageAsync();
+        const int timeout = 60000;
+        int deleteRequests = 0;
+        string path = $"/api/v8/receiver-slots/{slot:D}/volumes/{volume:D}";
+        bool IsDelete(IRequest request) => request.Method == "DELETE"
+            && new Uri(request.Url).AbsolutePath == path && new Uri(request.Url).Query == "?epoch=1";
+        page.Request += (_, request) => { if (IsDelete(request)) Interlocked.Increment(ref deleteRequests); };
+        async Task Fill(string selector, string value)
+        {
+            ct.ThrowIfCancellationRequested();
+            await page.Locator(selector).FillAsync(value);
+            await page.Locator(selector).PressAsync("Tab");
+        }
+        var nav = await page.GotoAsync(new Uri(origin, "/login").AbsoluteUri);
+        Assert.Equal(200, nav!.Status);
+        await page.Locator("form input").Nth(0).WaitForAsync(new() { Timeout = timeout });
+        await page.Locator("form input").Nth(0).FillAsync(receiverCard.UserId);
+        await page.Locator("form input").Nth(0).PressAsync("Tab");
+        await page.Locator("form input[type=password]").FillAsync(receiverLogin);
+        await page.Locator("form input[type=password]").PressAsync("Tab");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        await page.GetByRole(AriaRole.Link, new() { Name = "V8 受領ボリューム", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-received", new() { Timeout = timeout });
+        await Fill("#v8-received-deployment", deployment.ToString("D"));
+        await Fill("#v8-received-self-id", receiverCard.UserId);
+        await Fill("#v8-received-self-pin", receiverCard.Fingerprint);
+        await page.Locator("#v8-received-connect").ClickAsync();
+        await page.Locator("#v8-received-self-confirmed").WaitForAsync(new() { Timeout = timeout });
+        await page.Locator("#v8-received-slots").GetByRole(AriaRole.Button, new() { Name = slot.ToString("D"), Exact = true }).ClickAsync();
+        await page.Locator("#v8-received-volumes").GetByRole(AriaRole.Button, new() { Name = volume.ToString("D"), Exact = true }).ClickAsync();
+        await Fill("#v8-received-owner-card", JsonSerializer.Serialize(ownerCard, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        await Fill("#v8-received-owner-id", ownerCard.UserId);
+        await Fill("#v8-received-owner-pin", ownerCard.Fingerprint);
+        await Fill("#v8-received-slot-password", slotPassword);
+        await page.Locator("#v8-received-unlock").ClickAsync();
+        var file = page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button, new() { Name = "ファイル: " + FileName, Exact = true });
+        await file.WaitForAsync(new() { Timeout = timeout }); await file.ClickAsync();
+        await Fill("#v8-received-slot-password", slotPassword);
+        await page.Locator("#v8-received-preview").ClickAsync();
+        await page.Locator("#v8-received-preview-text").WaitForAsync(new() { Timeout = timeout });
+        Assert.Equal(Encoding.UTF8.GetString(Oracle), await page.Locator("#v8-received-preview-text").TextContentAsync());
+        await page.Locator("#v8-received-revoke-prepare").ClickAsync();
+        await page.Locator("#v8-received-revoke-warning").WaitForAsync(new() { Timeout = timeout });
+        Assert.Equal(0, Volatile.Read(ref deleteRequests));
+        await page.GetByRole(AriaRole.Button, new() { Name = "キャンセル", Exact = true }).ClickAsync();
+        Assert.Equal(0, await page.Locator("#v8-received-revoke-confirm").CountAsync());
+        Assert.Equal(0, Volatile.Read(ref deleteRequests));
+        await page.Locator("#v8-received-revoke-prepare").ClickAsync();
+        var response = await page.RunAndWaitForResponseAsync(
+            () => page.Locator("#v8-received-revoke-confirm").ClickAsync(),
+            r => IsDelete(r.Request), new() { Timeout = timeout });
+        Assert.Equal(204, response.Status);
+        await Assertions.Expect(page.Locator("#v8-received-revoke-status")).ToContainTextAsync("受領共有を解除しました", new() { Timeout = timeout });
+        Assert.Equal(1, Volatile.Read(ref deleteRequests));
+        Assert.Equal(0, await page.Locator("#v8-received-preview-text").CountAsync());
+        Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
+        Assert.Equal(0, await page.Locator("#v8-received-volumes").GetByRole(AriaRole.Button,
+            new() { Name = volume.ToString("D"), Exact = true }).CountAsync());
+        Console.WriteLine("V8_RISK_RECIPIENT_REVOKE_BROWSER CONFIRM_CANCEL_NO_DELETE CONFIRM_HTTP204 EXACT_ONE_DELETE PREVIEW_AND_NAMESPACE_CLEARED");
+    }
 }
 #endif

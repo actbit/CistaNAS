@@ -2798,6 +2798,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         other.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", dynamicToken);
                                         string revokeRoute = $"/api/v8/receiver-slots/{revokeSlot:D}/volumes/{browserCreation.VolumeId:D}?epoch=1";
                                         using (var denied = await other.DeleteAsync(revokeRoute, dynamicStop)) Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                                        await V8StockPgBrowserQualification.RevokeAsync(origin,
+                                            Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
+                                            browserCreation.VolumeId, revokeSlot, enrollment.Card, receiverEnrollment.Card,
+                                            newRecipientLogin, System.Text.Encoding.UTF8.GetString(slotPassword), dynamicStop);
+                                        // The browser performed the first user-confirmed revoke. A
+                                        // previously verified typed request remains idempotent.
                                         Assert.True(await receiver.RevokeReceivedVolumeAsync(binding, received, dynamicStop, dynamicStop));
                                         Assert.True(await receiver.RevokeReceivedVolumeAsync(binding, received, dynamicStop, dynamicStop));
                                         Assert.Equal(0, await competingDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == revokeSlot).Select(x => x.VolumeCount).SingleAsync(dynamicStop));
@@ -2821,7 +2827,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                         }
                                         finally { CryptographicOperations.ZeroMemory(ownerKey); }
                                         revokedBrowserSlot = revokeSlot;
-                                        Console.WriteLine($"V8_RISK_RECIPIENT_REVOKE_PG ID=R-177 REAL_HTTPS_PG_S3 DELETE_TWICE OLD_HANDLE_404 QUOTA_ONCE OBJECTS_SHA={originalDigest} OWNER_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                                        Console.WriteLine($"V8_RISK_RECIPIENT_REVOKE_PG ID=R-177 REAL_HTTPS_PG_S3 BROWSER_DELETE_TYPED_REPLAY_TWICE OLD_HANDLE_404 QUOTA_ONCE OBJECTS_SHA={originalDigest} OWNER_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
                                     }
                                     finally { CryptographicOperations.ZeroMemory(slotPassword); }
                                 }
