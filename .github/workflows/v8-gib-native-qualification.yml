@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-native-pinned-read, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-s3-errors]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-native-pinned-read, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-s3-errors, test/v8-risk-read-profile-96m, test/v8-risk-read-profile-gib]
   workflow_dispatch:
 permissions:
   contents: read
@@ -189,7 +189,10 @@ jobs:
           export CISTANAS_QA_PG_LINUX_DENSE=1
           export CISTANAS_QA_PG_LINUX_GIB=1
           pages=1024 bytes=1073741824 candidates=2048
-          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-read-profile-96m ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB
+            pages=96 bytes=100663296 candidates=128
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then

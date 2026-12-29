@@ -135,6 +135,37 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    // Profile real mounted sequential reads without skipping any bytes or
+    // changing the authenticated product transport. Keep the original SHA oracle.
+    private static async Task<byte[]> ProfileDenseReadAsync(FileStream file, int generation, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0, next = 16L * 1024 * 1024, previousBytes = 0;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        long previousMs = 0;
+        try
+        {
+            while (true)
+            {
+                int n = await file.ReadAsync(buffer, ct);
+                if (n == 0) break;
+                hash.AppendData(buffer, 0, n);
+                total += n;
+                if (total >= next || total == file.Length)
+                {
+                    long elapsed = watch.ElapsedMilliseconds;
+                    Console.WriteLine($"V8_RISK_DENSE_READ_PROFILE G={generation} BYTES={total} TOTAL_MS={elapsed} DELTA_BYTES={total - previousBytes} DELTA_MS={elapsed - previousMs}");
+                    previousMs = elapsed; previousBytes = total;
+                    next = total + 16L * 1024 * 1024;
+                }
+            }
+            Assert.Equal(file.Length, total);
+            return hash.GetHashAndReset();
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
+    }
+
     private static byte[] DenseGuiSha(long size, int generation)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -314,7 +345,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await using (var file = File.OpenRead(local))
                 {
                     Assert.Equal(fixture.Size, file.Length);
-                    byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
+                    byte[] sha = dense ? await ProfileDenseReadAsync(file, iteration + 1, fixture.Stop)
+                        : await SHA256.HashDataAsync(file, fixture.Stop);
                     byte[] expected = fixture.ExpectedSha;
                     if (dense) expected = DenseGuiSha(fixture.Size, iteration + 1);
                     else if (mixed)
