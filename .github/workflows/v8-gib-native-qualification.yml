@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease]
   workflow_dispatch:
 permissions:
   contents: read
@@ -53,6 +53,7 @@ jobs:
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
               <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.RandomRisks.cs" />
+              <Compile Include="../CistaNAS.Tests/V8OwnerReadLeaseCacheTests.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
               <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
@@ -61,6 +62,14 @@ jobs:
           EOF
           dotnet build QaV8PgGui -c Release -m:1 -p:BuildInParallel=false
           cp -a "$RUNNER_TEMP/v8-pg-gui-fuse/runtimes" QaV8PgGui/bin/Release/net10.0/
+      - name: Verify bounded owner read lease lifetime and scope
+        if: github.ref == 'refs/heads/test/v8-risk-owner-read-lease'
+        shell: bash
+        run: |
+          mkdir -p artifacts/test-results
+          dotnet test QaV8PgGui/QaV8PgGui.csproj --no-build -c Release \
+            --filter FullyQualifiedName~V8OwnerReadLeaseCacheTests \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=owner-read-lease-cache.trx" --results-directory artifacts/test-results
       - name: Verify real SQLite FUSE HTTPS lost responses and retained independent generations
         if: github.ref == 'refs/heads/test/v8-risk-replay-sqlite' || github.ref == 'refs/heads/test/v8-risk-communication-combined'
         shell: bash
@@ -190,7 +199,7 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http || "$GITHUB_REF" == refs/heads/test/v8-risk-communication-combined ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_INTERRUPTION=1
-          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read ]]; then
+          elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read || "$GITHUB_REF" == refs/heads/test/v8-risk-owner-read-lease ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_CONCURRENT_READ=1
           elif [[ "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http ]]; then
@@ -213,7 +222,7 @@ jobs:
             grep -E 'V8_RISK_TOKEN_EXPIRY BEFORE=200 WITHIN_SKEW=200 AFTER=401 STALE_SAVE_401 SOURCE_0 NO_STAGE NO_FINAL OLD_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_TOKEN_EXPIRY_RESTORED_G1_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_TOKEN_EXPIRY_DURABLE V8_LOGICAL_CUT_DATA_OBJECTS_UNCHANGED PRIOR_PAIR_RETAINED NEW_PAIR_FULL_SHA EXACT_ACTIVE_CLOSE' artifacts/test-results/pg-stock-gib-native.trx
-          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$GITHUB_REF" != refs/heads/test/v8-risk-native-identical && "$GITHUB_REF" != refs/heads/test/v8-risk-native-open-move && "$GITHUB_REF" != refs/heads/test/v7-risk-native-boundaries && "$GITHUB_REF" != refs/heads/test/v8-risk-malformed-http && "$GITHUB_REF" != refs/heads/test/v8-risk-replay-http && "$GITHUB_REF" != refs/heads/test/v8-risk-interruption-http && "$GITHUB_REF" != refs/heads/test/v8-risk-communication-combined && "$GITHUB_REF" != refs/heads/test/v8-risk-concurrent-read ]]; then
+          elif [[ "$GITHUB_REF" != refs/heads/test/v8-risk-native-random && "$GITHUB_REF" != refs/heads/test/v8-risk-native-truncate && "$GITHUB_REF" != refs/heads/test/v8-risk-native-handles && "$GITHUB_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$GITHUB_REF" != refs/heads/test/v8-risk-native-identical && "$GITHUB_REF" != refs/heads/test/v8-risk-native-open-move && "$GITHUB_REF" != refs/heads/test/v7-risk-native-boundaries && "$GITHUB_REF" != refs/heads/test/v8-risk-malformed-http && "$GITHUB_REF" != refs/heads/test/v8-risk-replay-http && "$GITHUB_REF" != refs/heads/test/v8-risk-interruption-http && "$GITHUB_REF" != refs/heads/test/v8-risk-communication-combined && "$GITHUB_REF" != refs/heads/test/v8-risk-concurrent-read && "$GITHUB_REF" != refs/heads/test/v8-risk-owner-read-lease ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
             grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
@@ -321,7 +330,7 @@ jobs:
               grep -E "V7_RISK_NATIVE_SIZE_RESTORED ID=R-${risk} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
             done
           fi
-          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read || "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http || "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http || "$GITHUB_REF" == refs/heads/test/v8-risk-communication-combined ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-owner-read-lease || "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read || "$GITHUB_REF" == refs/heads/test/v8-risk-replay-http || "$GITHUB_REF" == refs/heads/test/v8-risk-interruption-http || "$GITHUB_REF" == refs/heads/test/v8-risk-communication-combined ]]; then
             for risk in R-090 R-092 R-093 R-094 R-096 R-097 R-312; do
               grep -F "V8_RISK_REPLAY ID=$risk " artifacts/test-results/pg-stock-gib-native.trx
             done
@@ -337,11 +346,17 @@ jobs:
             done
             grep -F 'V8_RISK_INTERRUPTION_EXPLICIT_FINAL_REPLAY_NO_SOURCE' artifacts/test-results/pg-stock-gib-native.trx
           fi
-          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-concurrent-read || "$GITHUB_REF" == refs/heads/test/v8-risk-owner-read-lease ]]; then
             grep -F 'V8_RISK_CONCURRENT_READ_G1_BEFORE_G2_COMMIT' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_CONCURRENT_SAVE_G2_LOSER_REJECTED HTTP=(0|404|409) SOURCE_0 STAGE_0 NO_ADMISSION_NO_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_CONCURRENT_READ_G1_(PINNED_FULL_SHA=[0-9A-F]{64}|INVALIDATED HTTP=(404|409) DESTINATION_UNCHANGED)' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_CONCURRENT_READ_G2_REOPEN_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+            if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-owner-read-lease ]]; then
+              grep -E 'V8_RISK_CONCURRENT_READ_G1_PINNED_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+              grep -F 'V8_RISK_CONCURRENT_READ_LEASE_NO_REOPEN_NO_TOKEN_OTHER_LOGIN_DENIED' artifacts/test-results/pg-stock-gib-native.trx
+              grep -F 'V8_RISK_CONCURRENT_READ_LEASE_WRONG_ACCOUNT_TOKEN_EPOCH_FILE_GENERATION_DENIED' artifacts/test-results/pg-stock-gib-native.trx
+              grep -E 'V8_RISK_CONCURRENT_READ_AFTER_G3 G1=[0-9A-F]{64} G2=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+            fi
           fi
           if [[ "$GITHUB_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
             for risk in $(seq -w 001 008); do

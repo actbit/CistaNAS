@@ -8,6 +8,7 @@ using CistaNAS.Web.Storage;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Api;
 
@@ -17,6 +18,70 @@ internal static class V8PinnedFileReadEndpoints
     internal sealed record ChunkDeclaration(int Ordinal, int CiphertextLength, string CiphertextSha256,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int Revision = 0);
     private const int MaxFileProofBytes = 8192;
+    private const string ReadLeaseHeader = "X-Cista-V8-Read-Lease";
+    // Process-local, bounded owner handle snapshot. This records only verified
+    // immutable ciphertext references, never a plaintext buffer or secret key.
+    // Offline-only reclamation cannot run concurrently with this writer; a
+    // process restart invalidates every lease. Any future live GC must fence it.
+    internal sealed record LeaseChunk(string Key, int Ordinal, int Length, string Sha256, int Revision);
+    internal sealed class ReadLeaseCache(TimeProvider? timeProvider = null)
+    {
+        private const int MaxLeases = 128, MaxReferences = 262144;
+        private static readonly TimeSpan Idle = TimeSpan.FromMinutes(10), Absolute = TimeSpan.FromHours(4);
+        private sealed record Lease(string Account, Guid Login, V8PinnedReadScope Scope, LeaseChunk[] Chunks,
+            long Created, long LastUsed);
+        private readonly Dictionary<Guid, Lease> leases = new();
+        private readonly object gate = new();
+        private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+        private int references;
+        private void Expire(long now)
+        {
+            foreach (var id in leases.Where(x => clock.GetElapsedTime(x.Value.Created, now) >= Absolute
+                || clock.GetElapsedTime(x.Value.LastUsed, now) >= Idle).Select(x => x.Key).ToArray())
+            {
+                references -= leases[id].Chunks.Length;
+                leases.Remove(id);
+            }
+        }
+        internal Guid? Open(string account, Guid login, V8PinnedReadScope scope, Func<LeaseChunk[]> capture)
+        {
+            lock (gate)
+            {
+                long now = clock.GetTimestamp();
+                Expire(now);
+                // Repeated descriptor requests in the same authenticated
+                // login for an immutable generation share one bounded snapshot.
+                foreach (var item in leases)
+                    if (item.Value.Account == account && item.Value.Login == login && item.Value.Scope == scope)
+                    {
+                        leases[item.Key] = item.Value with { LastUsed = now };
+                        return item.Key;
+                    }
+                if (leases.Count >= MaxLeases || references >= MaxReferences) return null;
+                var chunks = capture();
+                if (chunks.Length is < 1 or > V8PinnedFileReader.MaxManifestChunks
+                    || chunks.Length > MaxReferences - references
+                    || chunks.Where((c, i) => c.Ordinal != i || c.Length <= 0 || c.Revision < 0
+                        || c.Key.Length is < 1 or > 1024 || c.Sha256.Length != 64).Any()) return null;
+                Guid id = Guid.NewGuid();
+                leases.Add(id, new(account, login, scope, chunks, now, now));
+                references += chunks.Length;
+                return id;
+            }
+        }
+        internal LeaseChunk? Find(Guid id, string account, Guid login, V8PinnedReadScope scope, int ordinal)
+        {
+            lock (gate)
+            {
+                long now = clock.GetTimestamp();
+                Expire(now);
+                if (!leases.TryGetValue(id, out var lease) || lease.Account != account || lease.Login != login
+                    || lease.Scope != scope || ordinal < 0 || ordinal >= lease.Chunks.Length) return null;
+                leases[id] = lease with { LastUsed = now };
+                return lease.Chunks[ordinal];
+            }
+        }
+    }
     private static readonly JsonSerializerOptions ProofJson = new(JsonSerializerDefaults.Web)
     {
         MaxDepth = 9, PropertyNameCaseInsensitive = false,
@@ -31,6 +96,7 @@ internal static class V8PinnedFileReadEndpoints
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("A deployment identity is required.", nameof(deploymentId));
         if (!storage.SupportsImmutableCreate) throw new ArgumentException("An immutable fixture store is required.", nameof(storage));
+        var ownerReadLeases = new ReadLeaseCache();
         const string file = "/volumes/{volumeId:guid}/files/{fileId:guid}";
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
@@ -123,6 +189,21 @@ internal static class V8PinnedFileReadEndpoints
                 return Results.NotFound();
             var ct = ctx.RequestAborted;
 
+            // Existing clients retain current-generation behavior. A negotiated
+            // owner lease selects an old immutable reference only after fresh
+            // current-file authorization; it is not a grant. Recipient grants
+            // are deliberately unchanged until the slot/revocation fence is qualified.
+            Guid login = Guid.Empty;
+            bool ownerLease = !slotId.HasValue && !ownerOnlyReadOnly && !readOnly
+                && Guid.TryParse(ctx.User.FindFirst("jti")?.Value, out login) && login != Guid.Empty;
+            string requestedLease = ctx.Request.Headers[ReadLeaseHeader].ToString();
+            V8PinnedReadScope pinned = new(scope, generation);
+            void OfferLease(Func<LeaseChunk[]> capture)
+            {
+                if (ownerLease && requestedLease == "open"
+                    && ownerReadLeases.Open(account.Id, login, pinned, capture) is Guid lease)
+                    ctx.Response.Headers[ReadLeaseHeader] = lease.ToString("N");
+            }
             // Authorize again for each chunk. A prior descriptor is not a grant or an object locator.
             var selection = slotId.HasValue
                 ? await new V8RecipientFileReadService(db, storage).DescribeCurrentAsync(scope, account.Id, slotId.Value, generation, ct)
@@ -136,11 +217,43 @@ internal static class V8PinnedFileReadEndpoints
             var delta = selection?.Delta;
             if (!slotId.HasValue && legacy is null && sequential is null)
                 delta = await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(db, new(scope, generation), account.Id, ct);
+            if (ownerLease && ordinal.HasValue && Guid.TryParseExact(requestedLease, "N", out Guid leaseId))
+            {
+                if (legacy is not null || sequential is not null || delta is not null)
+                    _ = ownerReadLeases.Find(leaseId, account.Id, login, pinned, ordinal.Value);
+                else
+                {
+                    // Only a reference captured at successful open, not an
+                    // arbitrary old generation or caller-supplied object key.
+                    var reference = ownerReadLeases.Find(leaseId, account.Id, login, pinned, ordinal.Value);
+                    if (reference is null) return Results.NotFound();
+                    long? latest = await db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f =>
+                        f.DeploymentId == scope.DeploymentId && f.VolumeId == scope.VolumeId && f.FileId == scope.FileId
+                        && f.KeyEpoch == scope.KeyEpoch).Select(f => (long?)f.Generation).SingleOrDefaultAsync(ct);
+                    if (latest is not long current || current <= generation) return Results.NotFound();
+                    // The authenticated current owner/epoch, signed descriptor,
+                    // receipt and undeleted file must still be valid. No historic
+                    // access if the current canonical proof is missing/invalid.
+                    if (await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(scope, account.Id, current, ct) is null
+                        && await new V8SequentialCommittedReadService(db).DescribeNamedOwnForAccountAsync(new(scope, current), account.Id, ct) is null
+                        && await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(db, new(scope, current), account.Id, ct) is null)
+                        return Results.NotFound();
+                    byte[] held = await V8EncryptedObjectStaging.ReadVerifiedChunkAsync(storage, reference.Key,
+                        new(reference.Ordinal, reference.Length, Convert.FromHexString(reference.Sha256)), ct);
+                    ctx.Response.Headers["X-Cista-V8-Generation"] = generation.ToString(CultureInfo.InvariantCulture);
+                    ctx.Response.Headers["X-Cista-V8-Ordinal"] = ordinal.Value.ToString(CultureInfo.InvariantCulture);
+                    ctx.Response.Headers["X-Cista-V8-Revision"] = reference.Revision.ToString(CultureInfo.InvariantCulture);
+                    return Results.File(held, "application/octet-stream");
+                }
+            }
             if (delta is not null)
             {
                 if (!ordinal.HasValue)
+                {
+                    OfferLease(() => delta.Objects.Select(c => new LeaseChunk(c.Key, c.Ordinal, c.Length, c.Sha256, c.Revision)).ToArray());
                     return RespondDescriptor(ctx, new Descriptor(new(scope, generation), delta.Intent.EncryptedMetadata, delta.Intent.Dek,
                         delta.Objects.Select(c => new ChunkDeclaration(c.Ordinal, c.Length, c.Sha256, c.Revision)).ToArray()));
+                }
                 if (ordinal.Value >= delta.Objects.Count) return Results.NotFound();
                 var reference = delta.Objects[ordinal.Value];
                 byte[] body = await V8EncryptedObjectStaging.ReadVerifiedChunkAsync(storage, reference.Key,
@@ -153,9 +266,13 @@ internal static class V8PinnedFileReadEndpoints
             if (sequential is not null)
             {
                 if (!ordinal.HasValue)
+                {
+                    OfferLease(() => sequential.Objects.Select(c => new LeaseChunk(
+                        V8SequentialStagingService.ObjectKey(sequential.Reservation, c.Ordinal), c.Ordinal, c.CiphertextLength, c.CiphertextSha256, 0)).ToArray());
                     return RespondDescriptor(ctx, new Descriptor(new(scope, generation), sequential.EncryptedMetadata, sequential.Dek,
                         sequential.Objects.Select(c => new ChunkDeclaration(c.Ordinal, c.CiphertextLength,
                             c.CiphertextSha256)).ToArray()));
+                }
                 if (ordinal.Value >= sequential.Objects.Count) return Results.NotFound();
                 var reference = sequential.Objects[ordinal.Value];
                 var objectReference = new V8StagedObjectReference(reference.Ordinal, reference.CiphertextLength,
@@ -169,8 +286,12 @@ internal static class V8PinnedFileReadEndpoints
             var selected = legacy;
             if (selected?.Manifest is not { } manifest) return Results.NotFound();
             if (!ordinal.HasValue)
+            {
+                OfferLease(() => manifest.Chunks.Select(c => new LeaseChunk(
+                    manifest.Key(scope, c.Ordinal), c.Ordinal, c.Length, Convert.ToHexString(c.Sha256), 0)).ToArray());
                 return RespondDescriptor(ctx, new Descriptor(new(scope, selected.Generation), selected.EncryptedMetadata, selected.Dek,
                     manifest.Chunks.Select(c => new ChunkDeclaration(c.Ordinal, c.Length, Convert.ToHexString(c.Sha256))).ToArray()));
+            }
 
             if (ordinal.Value >= manifest.Chunks.Length) return Results.NotFound();
             var chunk = manifest.Chunks[ordinal.Value];
