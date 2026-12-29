@@ -1327,20 +1327,37 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     {
                                         var item = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
                                         var target = Assert.IsType<V8PinnedReadScope>(item.FileScope);
-                                        Assert.Equal(risk is 26 or 40 ? 2 : 3, target.ContentGeneration);
+                                        Assert.Equal(risk is 26 or 38 or 40 ? 2 : 3, target.ContentGeneration);
                                         var canonical = await independent.Set<V8FileDescriptorRecord>().AsNoTracking()
                                             .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId, liveRead.Token);
                                         Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
                                         var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(
                                             independent, target.File, initial!, pin, enrollment.Card, liveRead.Token));
                                         await VerifyRandomSequential(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, risk, 1);
-                                        if (risk is 26 or 40)
+                                        if (risk is 26 or 38 or 40)
                                         {
                                             var current = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(independent)
                                                 .DescribeNamedOwnForAccountAsync(target, owner, liveRead.Token));
                                             Assert.Empty(await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking()
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId).ToArrayAsync(liveRead.Token));
                                             await VerifyRandomSequential(current.Reservation, current.EncryptedMetadata, current.Dek, current.Objects, risk, 2);
+                                            if (risk == 38)
+                                            {
+                                                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 2),
+                                                    V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3));
+                                                Assert.Empty(await independent.Set<V8DeltaOverlayPageRecord>().AsNoTracking()
+                                                    .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId).ToArrayAsync(liveRead.Token));
+                                                string suffix = FormattableString.Invariant($"{target.File.DeploymentId:N}/{target.File.VolumeId:N}/{target.File.FileId:N}/{target.File.KeyEpoch}/");
+                                                var keys = await liveV8.ListAsync(null, liveRead.Token);
+                                                Assert.Empty(keys.Where(k => k.StartsWith("v8/delta-objects/" + suffix, StringComparison.Ordinal)
+                                                    || k.StartsWith("v8/delta-overlay/" + suffix, StringComparison.Ordinal)));
+                                                var expectedKeys = g1.Objects.Select(c => V8SequentialStagingService.ObjectKey(g1.Reservation, c.Ordinal))
+                                                    .Concat(current.Objects.Select(c => V8SequentialStagingService.ObjectKey(current.Reservation, c.Ordinal)))
+                                                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+                                                Assert.Equal(expectedKeys, keys.Where(k => k.StartsWith("v8/sequential-objects/" + suffix, StringComparison.Ordinal))
+                                                    .Order(StringComparer.Ordinal).ToArray());
+                                                Console.WriteLine("V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=0 NEW_CIPHERTEXT_BYTES=0 NO_DELTA_ADMISSION LIVE_KEYS_EXACT");
+                                            }
                                             Console.WriteLine($"V8_RISK_RANDOM_NOOP ID=R-{risk:D3} GENERATION=2 NO_DELTA_ADMISSION");
                                             continue;
                                         }
