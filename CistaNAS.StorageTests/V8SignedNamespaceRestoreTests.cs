@@ -919,6 +919,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         // Scale the offline verification ceiling for this fixture alone; never weaken pairing checks.
                         if (V8MixedStockProtocolQualification.BoundaryQualificationRequested)
                             budget = new V8PairVerificationBudget(256L * 1024 * 1024, TimeSpan.FromMinutes(3));
+                        // Two 17MiB files, each with three retained generations,
+                        // add up to 102MiB plus authentication overhead and base
+                        // fixture objects. Keep the explicit bounded offline
+                        // verification large enough for the full retained set.
+                        // No change to the product admission or legacy budget.
+                        if (V8MixedStockProtocolQualification.ChangedCapRequested)
+                            budget = new V8PairVerificationBudget(256L * 1024 * 1024, TimeSpan.FromMinutes(5));
 #if CISTANAS_PG_NATIVE_QA
                         // The dedicated native case adds a distinct 17MiB G1/G2/G3
                         // retained lineage to the already qualified mixed fixture.
