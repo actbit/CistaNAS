@@ -58,11 +58,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
     internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool S3CorruptReadRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CORRUPT_READ") == "1";
     internal static bool StockS3FaultRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_STOCK_S3") == "1";
     internal static bool S3CapacityRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY") == "1";
     internal static bool S3InitialCapacityRequested => S3CapacityRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL") == "1";
-    internal static bool ReplayRiskRequested => S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool ReplayRiskRequested => S3CorruptReadRequested || S3CapacityRequested || DbReadOnlyRequested || StockS3FaultRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool DbPostCommitRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_POSTCOMMIT") == "1";
@@ -1827,7 +1828,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(before, observed.Writes);
             }
             V8PinnedReadScope? last = null;
-            await using var faultInventory = (S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
+            await using var faultInventory = (S3CorruptReadRequested || S3CapacityRequested || StockS3FaultRequested || OrdinalRiskRequested) ? OpenFaultInventory() : null;
             S3StorageProvider OpenFaultInventory()
             {
                 Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -2031,6 +2032,15 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));
                     var exact = Assert.Single(current.Entries, x => x.RelativePath == LargeName);
                     Assert.Equal(last, exact.FileScope);
+                    if (generation == 1 && S3CorruptReadRequested)
+                    {
+                        var provider = Assert.IsType<S3StorageProvider>(faultInventory);
+                        var reservation = new V8SequentialReservation(last, draft.Operation, LargeLength, 1048576);
+                        string targetKey = V8SequentialStagingService.ObjectKey(reservation, 1);
+                        await VerifyCorruptS3ReadsAsync(provider, targetKey, last, current.CatalogRevision, pin,
+                            async stop => await client.OpenVerifiedOwnerPinnedFileAsync(session, last, exact.VerifiedMetadata!,
+                                key, ct, stop, allowAuthenticatedRamCache: false), ct);
+                    }
                     using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, last,
                         exact.VerifiedMetadata!, key, ct, ct);
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -2392,6 +2402,72 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private async Task VerifyCorruptS3ReadsAsync(S3StorageProvider provider, string targetKey, V8PinnedReadScope scope,
+        long revision, V8SlotSignerPin pin, Func<CancellationToken, Task<V8PinnedFileReader>> open, CancellationToken ct)
+    {
+        // Only the synthetic committed ciphertext of this exact disposable
+        // mixed PG/SeaweedFS fixture is changed. Always restore exact bytes.
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        Assert.StartsWith("qa-mixed-v8-", _v8Bucket);
+        Assert.Equal(1, scope.ContentGeneration);
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+        var cut = new V8ExpectedSnapshot(scope.File.DeploymentId, scope.File.VolumeId, scope.File.KeyEpoch, revision);
+        var verified = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, provider, cut, pin, ct);
+        string dbSha = await V8PostgreSqlLogicalCut.ComputeAsync(db, ct);
+        string objectsSha = await CaptureReadOnlyObjectsAsync(ct);
+        byte[] original = Assert.IsType<byte[]>(await provider.ReadAsync(targetKey, ct));
+        Assert.True(original.Length > 1048576);
+        string cipherSha = Convert.ToHexString(SHA256.HashData(original));
+        byte[] flipped = original.ToArray(); flipped[^1] ^= 1;
+        byte[] shorter = original[..^1], longer = [.. original, (byte)0x79];
+        async Task Put(byte[] body, CancellationToken stop)
+        {
+            using var input = new MemoryStream(body, writable: false);
+            await provider.WriteAsync(targetKey, input, stop);
+        }
+        try
+        {
+            foreach (var (risk, variant, body) in new (string, string, byte[]?)[]
+                { ("R-107", "MISSING", null), ("R-108", "BITFLIP", flipped), ("R-109", "SHORT", shorter), ("R-109", "LONG", longer) })
+            {
+                using var reader = await open(ct);
+                try
+                {
+                    if (body is null) { await provider.DeleteAsync(targetKey, ct); Assert.False(await provider.ExistsAsync(targetKey, ct)); }
+                    else { await Put(body, ct); Assert.Equal(body, await provider.ReadAsync(targetKey, ct)); }
+                    byte[] destination = Enumerable.Repeat((byte)0xA6, 64).ToArray(), sentinel = destination.ToArray();
+                    // The first 16 plaintext bytes are in a healthy ordinal;
+                    // failure on ordinal 1 must not disclose any partial data.
+                    var fault = await Record.ExceptionAsync(async () => { _ = await reader.ReadAsync(1048576 - 16, destination, ct); });
+                    Assert.True(fault is HttpRequestException or IOException or InvalidDataException or CryptographicException, "Expected real read integrity failure, not success or deadline.");
+                    Assert.Equal(sentinel, destination);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, provider, cut, pin, ct));
+                    Assert.Equal(dbSha, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+                    Console.WriteLine($"V8_RISK_S3_CORRUPT_READ ID={risk} VARIANT={variant} REAL_HTTPS_REFUSED BUFFER_UNCHANGED INDEPENDENT_VERIFIER_REFUSED DB_SHA={dbSha} ERROR={fault!.GetType().Name}");
+                }
+                finally
+                {
+                    using var repair = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                    await Put(original, repair.Token);
+                }
+                Assert.Equal(original, await provider.ReadAsync(targetKey, ct));
+                Assert.Equal(objectsSha, await CaptureReadOnlyObjectsAsync(ct));
+                Assert.Equal(dbSha, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+                Assert.Equal(verified, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, provider, cut, pin, ct));
+                using var reopened = await open(ct);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                await VerifyPatternAsync(reopened, LargeLength, 73, 1, hash, ct);
+                Console.WriteLine($"V8_RISK_S3_CORRUPT_READ ID={risk} VARIANT={variant} EXACT_CIPHER_RESTORED={cipherSha} OBJECTS_SHA={objectsSha} G1_FULL_SHA={Convert.ToHexString(hash.GetHashAndReset())}");
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(original); CryptographicOperations.ZeroMemory(flipped);
+            CryptographicOperations.ZeroMemory(shorter); CryptographicOperations.ZeroMemory(longer);
+        }
     }
 
     private async Task<string> CaptureReadOnlyObjectsAsync(CancellationToken ct)
