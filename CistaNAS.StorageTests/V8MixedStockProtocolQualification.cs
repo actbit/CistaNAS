@@ -1411,8 +1411,9 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     key, signer, ct, ct);
                 // Separate authenticated reader, opened on G1 before writer B commits G2.
                 using var peerWire = ConcurrentReadRiskRequested && generation == 2 ? new MixedWriterObserver(trust()) : null;
+                string? peerToken = peerWire is not null ? await api.LoginAsync(_owner, _login, ct) : null;
                 using var readPeer = peerWire is not null
-                    ? new CistaNasV8SigningIdentityClient(origin, await api.LoginAsync(_owner, _login, ct), peerWire) : null;
+                    ? new CistaNasV8SigningIdentityClient(origin, peerToken!, peerWire) : null;
                 V8PinnedFileReader? peerHandle = null;
                 CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? peerDraft = null;
                 using var peerLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1509,6 +1510,26 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     }
                     if (oldStillReadable)
                     {
+                        // Negative controls: a prior-generation request is not
+                        // legal merely because it knows the generation or another
+                        // login's token. No old descriptor is reopened.
+                        string lease = Assert.IsType<string>(peerWire!.LastReadLease);
+                        Assert.True(Guid.TryParseExact(lease, "N", out _));
+                        string path = $"/api/v8/owner/volumes/{NewVolume:D}/files/{last.File.FileId:D}";
+                        string query = $"?epoch={last.File.KeyEpoch}&generation=1";
+                        using var raw = new HttpClient(trust()) { BaseAddress = origin };
+                        raw.DefaultRequestHeaders.Authorization = new("Bearer", peerToken);
+                        using (var noLease = await raw.GetAsync(path + "/chunks/1" + query, ct))
+                            Assert.Equal(System.Net.HttpStatusCode.NotFound, noLease.StatusCode);
+                        using (var noDescriptor = await raw.GetAsync(path + query, ct))
+                            Assert.Equal(System.Net.HttpStatusCode.NotFound, noDescriptor.StatusCode);
+                        using var otherLogin = new HttpClient(trust()) { BaseAddress = origin };
+                        otherLogin.DefaultRequestHeaders.Authorization = new("Bearer", await api.LoginAsync(_owner, _login, ct));
+                        using var copied = new HttpRequestMessage(HttpMethod.Get, path + "/chunks/1" + query);
+                        copied.Headers.Add("X-Cista-V8-Read-Lease", lease);
+                        using var unauthorized = await otherLogin.SendAsync(copied, ct);
+                        Assert.Equal(System.Net.HttpStatusCode.NotFound, unauthorized.StatusCode);
+                        Console.WriteLine("V8_RISK_CONCURRENT_READ_LEASE_NO_REOPEN_NO_TOKEN_OTHER_LOGIN_DENIED");
                         using var oldHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                         await VerifyPatternAsync(retainedPeerHandle, LargeLength, 73, 1, oldHash, ct);
                         Console.WriteLine($"V8_RISK_CONCURRENT_READ_G1_PINNED_FULL_SHA={Convert.ToHexString(oldHash.GetHashAndReset())}");
@@ -1783,6 +1804,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
         internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
         internal Func<Task>? AfterFirstStage;
+        internal string? LastReadLease;
         private V8FileDekContext? replayFile;
         private Guid replaySave;
         private string? replayConnection;
@@ -1835,6 +1857,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     return await ReplayFinalAsync(request, f, ct);
             }
             var response = await base.SendAsync(request, ct);
+            if (response.Headers.TryGetValues("X-Cista-V8-Read-Lease", out var leases))
+                LastReadLease = leases.Single();
             if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal)) LastBeginStatus = (int)response.StatusCode;
             if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) UnauthorizedResponses++;
             return response;
