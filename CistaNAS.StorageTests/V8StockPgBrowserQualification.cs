@@ -172,12 +172,16 @@ internal static class V8StockPgBrowserQualification
             await file.WaitForAsync(new() { Timeout = timeout });
             await file.ClickAsync();
         }
-        async Task<string> ReadRecipient(IPage page)
+        async Task ShowPreview(IPage page)
         {
             await Fill(page, "#v8-received-slot-password", SlotPassword);
             await page.Locator("#v8-received-preview").ClickAsync();
             await page.Locator("#v8-received-preview-text").WaitForAsync(new() { Timeout = timeout });
             Assert.Equal(Encoding.UTF8.GetString(Oracle), await page.Locator("#v8-received-preview-text").TextContentAsync());
+        }
+        async Task<string> ReadRecipient(IPage page)
+        {
+            await ShowPreview(page);
             await Fill(page, "#v8-received-slot-password", SlotPassword);
             var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(), new() { Timeout = timeout });
             Assert.Equal(FileName, download.SuggestedFilename);
@@ -201,6 +205,9 @@ internal static class V8StockPgBrowserQualification
                 var expected = Convert.ToHexString(SHA256.HashData(Oracle));
                 var parallel = await Task.WhenAll(ReadRecipient(page), ReadRecipient(secondPage));
                 Assert.All(parallel, hash => Assert.Equal(expected, hash));
+                // Export deliberately clears each RAM preview. Re-open both
+                // previews before logout, so isolation checks live plaintext.
+                await Task.WhenAll(ShowPreview(page), ShowPreview(secondPage));
                 await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
                 await page.Locator(".sidebar").GetByRole(AriaRole.Link, new() { Name = "ログイン", Exact = true }).WaitForAsync(new() { Timeout = timeout });
                 await Assertions.Expect(page.Locator("#v8-received-preview-text")).ToHaveCountAsync(0);
