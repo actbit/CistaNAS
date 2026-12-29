@@ -239,11 +239,22 @@ public sealed partial class CistaNasV8SigningIdentityClient
             var file = expected.File;
             string query = FormattableString.Invariant($"?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
             using var request = CreatePinnedDescriptorRequest(path + query);
+            const string leaseHeader = "X-Cista-V8-Read-Lease";
+            bool requestOwnerLease = path.StartsWith(OwnerVolumesPath, StringComparison.Ordinal);
+            if (requestOwnerLease) request.Headers.Add(leaseHeader, "open");
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
                 deadline.Token).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedStatus(response.StatusCode);
             if (response.Headers.CacheControl?.NoStore != true)
                 throw new InvalidDataException("The V8 descriptor response was not marked no-store.");
+            string? readLease = null;
+            if (requestOwnerLease && response.Headers.TryGetValues(leaseHeader, out var leaseValues))
+            {
+                var values = leaseValues.Take(2).ToArray();
+                if (values.Length != 1 || !Guid.TryParseExact(values[0], "N", out Guid lease) || lease == Guid.Empty)
+                    throw new InvalidDataException("Invalid V8 owner read lease.");
+                readLease = values[0];
+            }
             var wire = await ReadPinnedDescriptorAsync(response, deadline.Token).ConfigureAwait(false);
             if (wire.Scope != expected || wire.EncryptedMetadata is not { } encrypted
                 || !CryptographicOperations.FixedTimeEquals(encrypted, metadata)
@@ -280,6 +291,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 string generation = expected.ContentGeneration.ToString(CultureInfo.InvariantCulture);
                 using var chunkDeadline = ReceiverDeadline(stop);
                 using var chunkRequest = CreateRequest(HttpMethod.Get, path + "/chunks/" + ordinal + query);
+                if (readLease is not null) chunkRequest.Headers.Add(leaseHeader, readLease);
                 chunkRequest.Headers.Accept.Clear();
                 chunkRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
                 using var reply = await _http.SendAsync(chunkRequest, HttpCompletionOption.ResponseHeadersRead,
