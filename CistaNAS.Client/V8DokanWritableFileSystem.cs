@@ -224,19 +224,29 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         bytesRead = count;
         return status;
     }
-    private NtStatus Mutate(IDokanFileInfo info, Action<Handle, ulong> work) => Run(() =>
+    // Reject demonstrably impossible whole-request geometry before entering
+    // any mutation. A callback that actually starts and fails still poisons
+    // the handle, so Cleanup cannot publish a partially applied request.
+    private const long MaxRepresentableLength = CistaNAS.Shared.Crypto.V8.V8SequentialReplacementHttp.MaxSupportedPlainLength;
+    private static NtStatus CheckLength(long length) => length < 0 ? DokanResult.InvalidParameter
+        : length > MaxRepresentableLength ? NtStatus.DiskFull : DokanResult.Success;
+    private NtStatus Mutate(IDokanFileInfo info, Action<Handle, ulong> work, Func<ulong, NtStatus>? preflight = null) => Run(() =>
     {
         var h = Active(info);
         if (!h.Write || h.Failed || h.Id is not ulong id) return DokanResult.AccessDenied;
+        if (preflight is not null)
+        {
+            NtStatus status = preflight(id);
+            if (status != DokanResult.Success) return status;
+        }
         try { work(h, id); return DokanResult.Success; }
         catch { h.Failed = true; throw; }
     });
     public NtStatus WriteFile(string fileName, byte[] buffer, out int bytesWritten, long offset, IDokanFileInfo info)
     {
+        long at = 0;
         var status = Mutate(info, (_, id) =>
         {
-            long at = info.WriteToEndOfFile || offset == -1 ? projection.GetOpenFileAttr(id).Length : offset;
-            if (at < 0) throw new ArgumentException("Invalid offset.");
             // Dokan can provide larger buffers than the bounded shared page
             // writer. Slice without an additional plaintext copy or publication.
             // If any slice fails, Mutate marks the whole handle failed, so later
@@ -247,6 +257,13 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
                 Await(projection.WriteAsync(id, buffer.AsMemory(written, ask), checked(at + written), lifetime));
                 written += ask;
             }
+        }, id =>
+        {
+            at = info.WriteToEndOfFile || offset == -1 ? projection.GetOpenFileAttr(id).Length : offset;
+            if (at < 0) return DokanResult.InvalidParameter;
+            if (at > MaxRepresentableLength || buffer.LongLength > MaxRepresentableLength - at)
+                return NtStatus.DiskFull;
+            return DokanResult.Success;
         });
         bytesWritten = status == DokanResult.Success ? buffer.Length : 0;
         return status;
@@ -260,13 +277,12 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         catch { h.Failed = true; throw; }
     });
     public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info)
-        => Mutate(info, (_, id) => Await(projection.TruncateAsync(id, length, lifetime)));
+        => Mutate(info, (_, id) => Await(projection.TruncateAsync(id, length, lifetime)), _ => CheckLength(length));
     public NtStatus SetAllocationSize(string fileName, long length, IDokanFileInfo info)
         => Mutate(info, (_, id) =>
         {
-            if (length < 0) throw new ArgumentException("Invalid allocation size.");
             if (length < projection.GetOpenFileAttr(id).Length) Await(projection.TruncateAsync(id, length, lifetime));
-        });
+        }, _ => CheckLength(length));
 
     private static FileInformation Information(string path, bool directory, long length, DateTimeOffset created, DateTimeOffset modified)
         => new() { FileName = Leaf(path), Attributes = directory ? FileAttributes.Directory : FileAttributes.Normal,
@@ -328,11 +344,18 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         if (dest.Length == 0) return DokanResult.AccessDenied;
         if (Same(dest, h.Path)) dest = Join(Parent(dest), Leaf(Normalize(newName))); // case-only rename
         else if (existing is not null && !replace) return DokanResult.FileExists;
-        if (projection.HasConflictingNamespaceHandle(h.Path, dest)
-            || handles.Any(x => x != h && (Below(x.Path, h.Path) || Below(x.Path, dest)
-            || x.DeleteApproved && (Below(h.Path, x.Path) || Below(dest, x.Path)))))
+        string source = h.Path;
+        bool replacement = existing is not null && !Same(dest, source);
+        bool moveOpenSource = !h.Directory && !replacement;
+        bool Movable(Handle other) => moveOpenSource && other.Id is not null && other.Write
+            && !other.DeleteApproved && Same(other.Path, source) && other.Share.HasFlag(FileShare.Delete);
+        if ((moveOpenSource ? projection.HasConflictingFileMoveHandle(source, dest, false)
+                : projection.HasConflictingNamespaceHandle(source, dest))
+            || handles.Any(x => x != h && !Movable(x) && (Below(x.Path, source) || Below(x.Path, dest)
+            || x.DeleteApproved && (Below(source, x.Path) || Below(dest, x.Path)))))
             return DokanResult.SharingViolation;
-        Await(projection.RenameAsync(h.Path, dest, replace, lifetime));
+        Await(projection.RenameAsync(source, dest, replace, lifetime));
+        foreach (var other in handles.Where(Movable)) other.Path = dest;
         h.Path = dest;
         return DokanResult.Success;
     });

@@ -5,9 +5,59 @@ namespace CistaNAS.Tests;
 
 public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
+    private const string LegacyNativeVolume = "group__qa-old-v7-mixed";
+    private static void ExerciseLegacyNativeBoundaryFiles(string mount, int iteration)
+    {
+        int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            string path = Path.Combine(mount, $"v7-native-risk-{i + 1:D3}.bin");
+            byte[] expected = Enumerable.Range(0, lengths[i]).Select(n => unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3))).ToArray();
+            if (iteration == 0)
+            {
+                using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                if (expected.Length > 0) RandomAccess.Write(write, expected, 0);
+                RandomAccess.FlushToDisk(write);
+            }
+            Assert.True(File.Exists(path), $"V7 native risk R-{i + 1:D3} missing after iteration {iteration}"); Assert.False(Directory.Exists(path));
+            using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.Equal(expected.LongLength, RandomAccess.GetLength(read));
+            byte[] actual = new byte[expected.Length];
+            for (int at = 0; at < actual.Length;)
+            {
+                int count = RandomAccess.Read(read, actual.AsSpan(at), at);
+                Assert.InRange(count, 1, actual.Length - at); at += count;
+            }
+            byte[] eof = [0x7b];
+            Assert.Equal(0, RandomAccess.Read(read, eof, actual.LongLength));
+            // Native Windows may zero-fill the caller buffer on a successful EOF.
+            // The OS read count (zero) is the contract; exact file bytes are checked below.
+            if (!OperatingSystem.IsWindows()) Assert.Equal(new byte[] { 0x7b }, eof);
+            Assert.Equal(expected, actual);
+            Console.WriteLine($"V7_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
+        }
+        string folder = Path.Combine(mount, "v7-native-empty-folder");
+        if (iteration == 0) Directory.CreateDirectory(folder);
+        Assert.True(Directory.Exists(folder)); Assert.False(File.Exists(folder));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(folder));
+        string absent = Path.Combine(mount, "v7-native-absent");
+        Assert.False(File.Exists(absent)); Assert.False(Directory.Exists(absent));
+        Console.WriteLine("V7_RISK_NATIVE_EMPTY_FILE_FOLDER_ABSENT_DISTINCT");
+    }
+
     // Only invoked from the explicit disposable native GUI risk profile.
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE") == "1")
+        {
+            ExerciseNativeOpenMoveRisks(mount, iteration);
+            return;
+        }
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_NOOP_OVERFLOW") == "1")
+        {
+            ExerciseNativeNoopOverflowRisks(mount, iteration);
+            return;
+        }
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_HANDLES") == "1")
         {
             ExerciseNativeHandleRisks(mount, iteration);
@@ -128,6 +178,58 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     }
 
 
+    private static void ExerciseNativeNoopOverflowRisks(string mount, int iteration)
+    {
+        const int page = 1048576;
+        foreach (int id in new[] { 38, 40 })
+        {
+            string path = Path.Combine(mount, $"risk-random-{id:D3}.bin");
+            byte[] oracle = new byte[2 * page + 1];
+            for (int i = 0; i < oracle.Length; i++)
+                oracle[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+            if (iteration >= 1) oracle[12345] ^= 0xff;
+            if (iteration == 0)
+            {
+                using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(write, oracle, 0);
+                RandomAccess.FlushToDisk(write);
+            }
+            else if (iteration == 1)
+            {
+                using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                RandomAccess.Write(write, oracle.AsSpan(12345, 1), 12345);
+                RandomAccess.FlushToDisk(write);
+            }
+            else
+            {
+                using var write = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                if (id == 38)
+                    RandomAccess.Write(write, oracle.AsSpan(page, page), page);
+                else
+                {
+                    var error = Record.Exception(() => RandomAccess.Write(write,
+                        new byte[] { 0x5a, 0xa5, 0xc3 }, long.MaxValue - 1));
+                    Assert.True(error is IOException or ArgumentOutOfRangeException,
+                        $"Expected bounded native overflow rejection, got {error?.GetType().Name ?? "success"}");
+                    Assert.Equal(oracle.LongLength, RandomAccess.GetLength(write));
+                    Console.WriteLine("V8_RISK_NATIVE_OFFSET_OVERFLOW_REJECTED LENGTH_UNCHANGED");
+                }
+                RandomAccess.FlushToDisk(write);
+            }
+            using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.Equal(oracle.LongLength, RandomAccess.GetLength(read));
+            byte[] actual = new byte[oracle.Length];
+            for (int at = 0; at < actual.Length;)
+            {
+                int got = RandomAccess.Read(read, actual.AsSpan(at), at);
+                Assert.InRange(got, 1, actual.Length - at);
+                at += got;
+            }
+            Assert.Equal(oracle, actual);
+            Console.WriteLine($"V8_RISK_RANDOM_NATIVE ID=R-{id:D3} ITERATION={iteration} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))}");
+        }
+    }
+
     private static void ExerciseNativeHandleRisks(string mount, int iteration)
     {
         const int page = 1048576;
@@ -222,6 +324,61 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     // R036 intentionally does not flush: only close releases the writer.
                 }
                 if (id == 36) Console.WriteLine("V8_RISK_HANDLE_CLOSE_ONLY_REOPEN");
+            }
+            VerifyHandleRisk(path, id, iteration, expected);
+        }
+    }
+
+    private static void ExerciseNativeOpenMoveRisks(string mount, int iteration)
+    {
+        const int page = 1048576;
+        foreach (int id in new[] { 41, 42 })
+        {
+            string original = Path.Combine(mount, $"risk-random-{id:D3}.bin");
+            string path = original;
+            byte[] expected = new byte[2 * page + 1];
+            for (int i = 0; i < expected.Length; i++)
+                expected[i] = unchecked((byte)(i * 37 + (i >> 11) * 19 + id * 13 + 7));
+            if (iteration == 0)
+            {
+                using var writer = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected, 0);
+                RandomAccess.FlushToDisk(writer);
+            }
+            else if (iteration == 1)
+            {
+                expected[12345] ^= 0xff;
+                using var writer = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected.AsSpan(12345, 1), 12345);
+                RandomAccess.FlushToDisk(writer);
+            }
+            else
+            {
+                expected[12345] ^= 0xff;
+                expected[page + 77] ^= 0xff;
+                using var writer = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                RandomAccess.Write(writer, expected.AsSpan(page + 77, 1), page + 77);
+                if (id == 41)
+                {
+                    path = Path.Combine(mount, "risk-random-041-moved.bin");
+                    File.Move(original, path);
+                    Assert.False(File.Exists(original));
+                    Assert.True(File.Exists(path));
+                    RandomAccess.FlushToDisk(writer);
+                    Assert.Equal(expected.LongLength, RandomAccess.GetLength(writer));
+                    Console.WriteLine("V8_RISK_OPEN_WRITER_RENAME_DIRTY_FLUSH_NEW_NAME_ONLY");
+                }
+                else
+                {
+                    // Until a verified unlink-on-open protocol exists, reject
+                    // rather than permitting a stale handle to resurrect a path.
+                    Assert.ThrowsAny<IOException>(() => File.Delete(path));
+                    Assert.True(File.Exists(path));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount, ".fuse_hidden*"));
+                    RandomAccess.FlushToDisk(writer);
+                    Assert.Equal(expected.LongLength, RandomAccess.GetLength(writer));
+                    Console.WriteLine("V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED NO_HIDDEN_NAME");
+                }
             }
             VerifyHandleRisk(path, id, iteration, expected);
         }

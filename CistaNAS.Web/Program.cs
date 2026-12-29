@@ -347,6 +347,17 @@ builder.Services.AddRateLimiter(options =>
             TokenLimit = 64, TokensPerPeriod = 8, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
             AutoReplenishment = true, QueueLimit = 16, QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
         }));
+    // Native V7 path lookups and catalog revalidation are bounded separately
+    // from management and body transfers. A normal remount must not exhaust
+    // the shared management window just by opening several existing files.
+    options.AddPolicy("v7-metadata-read", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.User.Identity?.IsAuthenticated == true && !string.IsNullOrEmpty(ctx.User.Identity.Name)
+            ? "user:" + ctx.User.Identity.Name : "ip:" + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 64, TokensPerPeriod = 8, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true, QueueLimit = 16, QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     options.AddPolicy("v7-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new TokenBucketRateLimiterOptions

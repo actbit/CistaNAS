@@ -993,6 +993,16 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(DokanResult.Success, fs.WriteFile(path, body, out int n, 1024 * 1024 - 3, h));
                 Assert.Equal(body.Length, n);
                 Assert.Equal(DokanResult.Success, fs.FlushFileBuffers(path, h));
+                Assert.Equal(NtStatus.DiskFull, fs.WriteFile(path, new byte[] { 1, 2, 3 },
+                    out int rejected, long.MaxValue - 1, h));
+                Assert.Equal(0, rejected);
+                Assert.Equal(NtStatus.DiskFull, fs.SetEndOfFile(path, long.MaxValue, h));
+                Assert.Equal(NtStatus.DiskFull, fs.SetAllocationSize(path, long.MaxValue, h));
+                Assert.Equal(DokanResult.Success, fs.GetFileInformation(path, out var still, h));
+                Assert.Equal(expected.LongLength, still.Length);
+                Assert.Equal(DokanResult.Success, fs.FlushFileBuffers(path, h));
+                Assert.False(fs.HasCloseFailure);
+                Console.WriteLine("V8_DOKAN_ABSOLUTE_GEOMETRY_REJECTED_NO_POISON");
                 byte[] changed = [0x65, 0x12, 0x29, 0x41];
                 changed.CopyTo(expected, 4 * 1024 * 1024 - 1);
                 Assert.Equal(DokanResult.Success, fs.WriteFile(path, changed, out n, 4 * 1024 * 1024 - 1, h));

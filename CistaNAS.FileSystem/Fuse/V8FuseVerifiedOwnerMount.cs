@@ -632,7 +632,17 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                         return published;
                                     }
                                     finally { CryptographicOperations.ZeroMemory(communication); }
-                                }, maxDifferentialLength: differentialCapability.MaxPlainLength, overlay: overlay, maxChangedChunks: differentialCapability.MaxChangedChunks);
+                                }, maxDifferentialLength: differentialCapability.MaxPlainLength, overlay: overlay, maxChangedChunks: differentialCapability.MaxChangedChunks,
+                                confirmUnchangedBaseline: async stop =>
+                                {
+                                    var (latest, latestScope) = await LatestEntryAsync(prior, stop);
+                                    if (latestScope != current || latest.VerifiedMetadata is null || entry.VerifiedMetadata is null
+                                        || !CryptographicOperations.FixedTimeEquals(latest.VerifiedMetadata, entry.VerifiedMetadata))
+                                        throw new E2eeConflictException("The exact unchanged-write predecessor changed.");
+                                    using var exact = await ReadDescriptor(latest, stop);
+                                    if (exact.Scope != current || exact.Length != verified.Length)
+                                        throw new E2eeConflictException("The authenticated unchanged-write descriptor changed.");
+                                });
                         }
                         catch { overlay?.Dispose(); throw; }
                     }
