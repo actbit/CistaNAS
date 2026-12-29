@@ -44,6 +44,10 @@ public sealed class V8PinnedFileReader : IDisposable
     // Covers the body, its snapshot, decode input/output, and managed provider scratch.
     // This is not a process RSS limit or a limit on caller-owned buffers.
     private static readonly TransferMemoryBudget Budget = new(384);
+    // A writer can consume one verification-aligned page without retaining a
+    // plaintext cache. Bound that larger temporary staging allocation across
+    // all active writer readers, independently of the ciphertext/decode budget.
+    private static readonly TransferMemoryBudget WriterBaselineScratch = new(32);
     private readonly object _sync = new();
     private bool _emptyAuthenticated;
     private readonly SemaphoreSlim _singleRead = new(1, 1);
@@ -141,7 +145,17 @@ public sealed class V8PinnedFileReader : IDisposable
     /// <summary>Reads at an explicit offset. Failure or cancellation leaves destination unchanged.
     /// A shorter successful result can reflect the read cap or EOF. For an empty file,
     /// the first read still authenticates its committed zero-byte ciphertext chunk.</summary>
-    public async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken ct = default)
+    public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken ct = default)
+        => ReadCoreAsync(offset, destination, writerBaseline: false, ct);
+
+    // Only the private authenticated writer's baseline assembly consumes
+    // verification-aligned pages. Keep the public preview/read-at cap at 64 KiB.
+    // One bounded request authenticates at most one ordinal with no cache
+    // expansion; large/legacy geometry keeps the ordinary public bound.
+    internal ValueTask<int> ReadWriterBaselineAsync(long offset, Memory<byte> destination, CancellationToken ct = default)
+        => ReadCoreAsync(offset, destination, writerBaseline: true, ct);
+
+    private async ValueTask<int> ReadCoreAsync(long offset, Memory<byte> destination, bool writerBaseline, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         lock (_sync) ObjectDisposedException.ThrowIf(_disposed, this);
@@ -149,13 +163,20 @@ public sealed class V8PinnedFileReader : IDisposable
         var token = operation.Token;
         await _singleRead.WaitAsync(token).ConfigureAwait(false);
         byte[]? scratch = null;
+        IDisposable? writerScratch = null;
         try
         {
+            // No larger scratch lease while a caller is waiting for the
+            // per-reader gate. Keep release inside the operation's finally.
+            bool pageRead = writerBaseline && _chunkSize <= ChunkCacheMaxBytes && _cacheTimer is null;
+            writerScratch = pageRead
+                ? await WriterBaselineScratch.ReserveAsync(1, token).ConfigureAwait(false) : null;
             bool verifyEmpty;
             lock (_sync)
             {
                 CheckActive(token);
-                int size = (int)Math.Min(Math.Min(destination.Length, MaxReadBytes), Math.Max(0L, Length - offset));
+                int readLimit = pageRead ? _chunkSize - (int)(offset % _chunkSize) : MaxReadBytes;
+                int size = (int)Math.Min(Math.Min(destination.Length, readLimit), Math.Max(0L, Length - offset));
                 verifyEmpty = Length == 0 && !_emptyAuthenticated;
                 if (!verifyEmpty && size == 0) return 0;
                 if (!verifyEmpty) _staging = scratch = new byte[size];
@@ -199,6 +220,7 @@ public sealed class V8PinnedFileReader : IDisposable
                 if (scratch is not null) CryptographicOperations.ZeroMemory(scratch);
                 _staging = null;
             }
+            writerScratch?.Dispose();
             _singleRead.Release();
         }
     }

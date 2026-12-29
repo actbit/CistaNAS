@@ -135,6 +135,37 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    // Profile real mounted sequential reads without skipping any bytes or
+    // changing the authenticated product transport. Keep the original SHA oracle.
+    private static async Task<byte[]> ProfileDenseReadAsync(FileStream file, int generation, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0, next = 16L * 1024 * 1024, previousBytes = 0;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        long previousMs = 0;
+        try
+        {
+            while (true)
+            {
+                int n = await file.ReadAsync(buffer, ct);
+                if (n == 0) break;
+                hash.AppendData(buffer, 0, n);
+                total += n;
+                if (total >= next || total == file.Length)
+                {
+                    long elapsed = watch.ElapsedMilliseconds;
+                    Console.WriteLine($"V8_RISK_DENSE_READ_PROFILE G={generation} BYTES={total} TOTAL_MS={elapsed} DELTA_BYTES={total - previousBytes} DELTA_MS={elapsed - previousMs}");
+                    previousMs = elapsed; previousBytes = total;
+                    next = total + 16L * 1024 * 1024;
+                }
+            }
+            Assert.Equal(file.Length, total);
+            return hash.GetHashAndReset();
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
+    }
+
     private static byte[] DenseGuiSha(long size, int generation)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -274,6 +305,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             for (int iteration = 0; iteration < 3; iteration++)
             {
                 if (iteration == 2) await LoginAndOpenOwnerAsync();
+                var mountWatch = System.Diagnostics.Stopwatch.StartNew();
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
@@ -292,6 +324,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 });
                 await WaitAsync($"native writable attach {iteration}", () => window.FindControl<TextBlock>("Status")!.Text == "読み書きでマウントしました。");
                 Assert.Equal(0, await MountpointAsync(mount.FullName));
+                if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G={iteration + 1} MOUNT_MS={mountWatch.ElapsedMilliseconds}");
                 if (iteration == 0)
                 {
                     using var file = File.OpenHandle(local, createNew ? FileMode.CreateNew : FileMode.Open,
@@ -299,6 +332,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (dense)
                     {
                         byte[] page = new byte[1048576];
+                        var writeWatch = System.Diagnostics.Stopwatch.StartNew();
+                        long previousMs = 0, previousBytes = 0;
                         // A genuine mounted file, each full page generated independently; no full-file RAM buffer.
                         for (long offset = 0; offset < fixture.Size; offset += page.Length)
                         {
@@ -307,7 +342,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             for (int i = 0; i < count; i++)
                                 page[i] = (byte)((i * 29 + (offset / page.Length) * 37 + 11) & 255);
                             RandomAccess.Write(file, page.AsSpan(0, count), offset);
+                            long written = offset + count;
+                            if (written - previousBytes >= 16L * 1024 * 1024 || written == fixture.Size)
+                            {
+                                long elapsed = writeWatch.ElapsedMilliseconds;
+                                Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G=1 BYTES={written} TOTAL_MS={elapsed} DELTA_BYTES={written - previousBytes} DELTA_MS={elapsed - previousMs}");
+                                previousMs = elapsed; previousBytes = written;
+                            }
                         }
+                        CryptographicOperations.ZeroMemory(page);
                         Console.WriteLine($"V8_DENSE_NATIVE_WRITE PAGES={(fixture.Size + page.Length - 1) / page.Length} PAGE_BYTES=1048576");
                     }
                     else
@@ -315,7 +358,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         RandomAccess.Write(file, fixture.Patch, fixture.Offset);
                         if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
                     }
+                    var flushWatch = System.Diagnostics.Stopwatch.StartNew();
                     RandomAccess.FlushToDisk(file);
+                    if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G=1 FSYNC_MS={flushWatch.ElapsedMilliseconds}");
                 }
                 else if (mixed && !dense && iteration == 1
                     && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") == "1")
@@ -326,14 +371,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 else if (mixed)
                 {
                     using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    var editWatch = System.Diagnostics.Stopwatch.StartNew();
                     RandomAccess.Write(file, new byte[] { iteration == 1 ? (byte)0x55 : (byte)0x77 },
                         iteration == 1 ? 12345 : dense ? Math.Min(fixture.Size - 1, ((fixture.Size - 1) / 1048576) * 1048576 + 7) : 16 * 1048576 + 7);
+                    long writeMs = editWatch.ElapsedMilliseconds;
                     RandomAccess.FlushToDisk(file);
+                    if (dense) Console.WriteLine($"V8_RISK_DENSE_WRITE_PROFILE G={iteration + 1} EDIT_ONE_BYTE_MS={writeMs} FSYNC_MS={editWatch.ElapsedMilliseconds - writeMs}");
                 }
                 await using (var file = File.OpenRead(local))
                 {
                     Assert.Equal(fixture.Size, file.Length);
-                    byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
+                    byte[] sha = dense ? await ProfileDenseReadAsync(file, iteration + 1, fixture.Stop)
+                        : await SHA256.HashDataAsync(file, fixture.Stop);
                     byte[] expected = fixture.ExpectedSha;
                     if (dense) expected = DenseGuiSha(fixture.Size, iteration + 1);
                     else if (mixed)

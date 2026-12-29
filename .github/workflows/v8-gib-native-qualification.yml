@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile]
   workflow_dispatch:
 permissions:
   contents: read
@@ -376,7 +376,11 @@ jobs:
           export CISTANAS_QA_PG_LINUX_DENSE=1
           export CISTANAS_QA_PG_LINUX_GIB=1
           pages=1024 bytes=1073741824 candidates=2048
-          if [[ "$QA_REF" == refs/heads/test/v8-risk-two-gib ]]; then
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-writer-page-profile ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB
+            pages=96 bytes=100663296 candidates=128
+            export CISTANAS_QA_PG_DENSE_HTTP_PROFILE=1
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-two-gib ]]; then
             export CISTANAS_QA_PG_LINUX_TWO_GIB_BOUNDARY=1
             pages=2049 bytes=2147483649 candidates=4096
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-boundaries ]]; then
@@ -601,6 +605,9 @@ jobs:
             for marker in V8_RISK_OPEN_WRITER_RENAME_DIRTY_FLUSH_NEW_NAME_ONLY V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED; do
               grep -F "$marker" artifacts/test-results/pg-mixed-linux-native-gui.trx
             done
+          fi
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-writer-page-profile ]]; then
+            grep -F 'V8_RISK_DENSE_HTTP_PROFILE PAGE_ALIGNED_BASELINE_FETCH_COUNT=95' artifacts/test-results/pg-stock-gib-native.trx
           fi
           if [[ "$QA_REF" == refs/heads/test/v8-risk-native-conflict ]]; then
             for risk in 068 069; do

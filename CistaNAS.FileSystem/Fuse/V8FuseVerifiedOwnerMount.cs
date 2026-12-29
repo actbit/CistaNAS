@@ -586,7 +586,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         Guid bootstrapOperation = allocateKnownLengthOperation?.Invoke() ?? Guid.NewGuid();
                         if (bootstrapOperation == Guid.Empty) throw new InvalidDataException("A stable bootstrap operation ID is required.");
                         return new V8FuseRandomWriteSession(target, current, verified.Length,
-                            (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                            (offset, bytes, ct) => client.ReadVerifiedOwnerWriterBaselineAsync(owner, current, verified, offset, bytes, ct), verified.Dispose,
                             async (body, length, stop) =>
                             {
                                 byte[] communication = await readOwnedCommunicationPassword(stop);
@@ -619,7 +619,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         try
                         {
                             return new V8FuseRandomWriteSession(target, current, verified.Length,
-                                (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                                (offset, bytes, ct) => client.ReadVerifiedOwnerWriterBaselineAsync(owner, current, verified, offset, bytes, ct), verified.Dispose,
                                 publish: null, login: loginLifetime, publishDifferential: async (length, changed, readChanged, stop) =>
                                 {
                                     byte[] communication = await readOwnedCommunicationPassword(stop);
@@ -647,7 +647,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         catch { overlay?.Dispose(); throw; }
                     }
                     return new V8FuseRandomWriteSession(target, current, verified.Length,
-                        (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                        (offset, bytes, ct) => client.ReadVerifiedOwnerWriterBaselineAsync(owner, current, verified, offset, bytes, ct), verified.Dispose,
                         async (body, length, stop) =>
                         {
                             byte[] communication = await readOwnedCommunicationPassword(stop);
