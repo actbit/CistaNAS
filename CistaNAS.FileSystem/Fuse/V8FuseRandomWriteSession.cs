@@ -23,6 +23,10 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     internal delegate Task<V8PinnedReadScope> PublishDifferential(long length, IReadOnlyCollection<int> changed,
         Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged, CancellationToken ct);
     private readonly PublishDifferential? _publishDifferential;
+    private readonly Func<CancellationToken, Task>? _confirmUnchangedBaseline;
+    // Even an uncertain stage attempt may have charged an immutable candidate.
+    // Do not quietly skip an admission that could already have staged bodies.
+    private bool _stageAttempted;
     private readonly long _maxLength, _originalLength;
     private readonly bool _scopedBootstrap;
     private readonly int _maxChangedChunks;
@@ -48,7 +52,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
         PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null, V8PrivateOverlaySession? overlay = null,
         int maxChangedChunks = CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks, long? maxScopedBootstrapLength = null,
-        V8InitialOverlaySession? initialOverlay = null)
+        V8InitialOverlaySession? initialOverlay = null, Func<CancellationToken, Task>? confirmUnchangedBaseline = null)
     {
         _scopedBootstrap = maxScopedBootstrapLength is not null;
         _maxLength = initialOverlay?.MaxPlainLength ?? (publishDifferential is null ? maxScopedBootstrapLength ?? MaxLength
@@ -69,7 +73,10 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         ArgumentNullException.ThrowIfNull(readBaseline);
         ArgumentNullException.ThrowIfNull(releaseBaseline);
         login.ThrowIfCancellationRequested();
+        if (confirmUnchangedBaseline is not null && publishDifferential is null)
+            throw new ArgumentException("Only a verified differential baseline can omit identical writes.");
         _publishDifferential = publishDifferential;
+        _confirmUnchangedBaseline = confirmUnchangedBaseline;
         _maxChangedChunks = maxChangedChunks;
         _overlay = overlay;
         _initialOverlay = initialOverlay;
@@ -126,6 +133,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
                 if (evict < 0) throw new V8FuseWriteLimitException();
                 var body = _dirty[evict];
                 _staged.EnsureCapacity(_staged.Count + 1);
+                _stageAttempted = true;
                 var staged = _initialOverlay is { } initial
                     ? new StagedPage(null, await initial.StageAsync(checked((int)evict), body, token).ConfigureAwait(false), PageBytes)
                     : new StagedPage(await _overlay!.StageAsync(checked((int)evict), body, token).ConfigureAwait(false), null, PageBytes);
@@ -244,6 +252,9 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             // call a fresh encryptor with the same operation ID on ambiguous failure.
             if (_commit is null)
             {
+                if (_confirmUnchangedBaseline is not null && !_stageAttempted
+                    && _length == _originalLength && _baselineEnd == _originalLength && _dirty.Count != 0)
+                    await RemoveVerifiedIdenticalPagesAsync(token).ConfigureAwait(false);
                 int[]? changed = _publishDifferential is null ? null : ChangedOrdinals();
                 if (changed is { Length: 0 } && _length == _originalLength)
                 {
@@ -258,6 +269,40 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             }
             return await _commit.WaitAsync(token).ConfigureAwait(false);
         }, ct);
+
+    // Compare only retained in-RAM dirty pages with the exact authenticated
+    // predecessor. Geometry changes and any attempted remote staging are
+    // deliberately excluded. No admission or publisher is invoked for an
+    // identical image, but only after a fresh signed authority check.
+    private async Task RemoveVerifiedIdenticalPagesAsync(CancellationToken ct)
+    {
+        byte[] baseline = new byte[PageBytes];
+        List<long> identical = [];
+        try
+        {
+            foreach (var page in _dirty)
+            {
+                long start = page.Key * PageBytes;
+                int count = (int)Math.Clamp(_originalLength - start, 0, PageBytes);
+                if (count == 0) continue;
+                await ReadBaselineExactlyAsync(start, baseline.AsMemory(0, count), ct).ConfigureAwait(false);
+                if (CryptographicOperations.FixedTimeEquals(baseline.AsSpan(0, count), page.Value.AsSpan(0, count)))
+                    identical.Add(page.Key);
+            }
+            // A same-content write still requires the exact current predecessor:
+            // do not silently accept it after another device has saved or moved
+            // the file. Leave every dirty page in place if authority fails.
+            if (identical.Count == _dirty.Count)
+                await _confirmUnchangedBaseline!(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            foreach (long page in identical)
+            {
+                CryptographicOperations.ZeroMemory(_dirty[page]);
+                _dirty.Remove(page);
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(baseline); }
+    }
 
     // Geometry changes and discarded-then-reintroduced suffixes require
     // new authenticated ciphertext even when no dirty page exists for them.
