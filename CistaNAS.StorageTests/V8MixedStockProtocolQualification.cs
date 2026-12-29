@@ -56,6 +56,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool ReplayRiskRequested => ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
+    internal static bool CommitCrashRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
     internal static bool TokenExpiryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_TOKEN_EXPIRY") == "1";
     internal static bool NamedInitialRecoveryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NAMED_INITIAL_RECOVERY") == "1";
     internal const string RecoveryFileName = "abandoned-before-body.bin";
@@ -1235,6 +1236,139 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         return failed.ToArray();
     }
 
+    // A deferred receipt-only constraint trigger is a test DB barrier, not a
+    // product fault hook. The app is killed while PostgreSQL is actually at
+    // COMMIT; either complete transaction outcome is valid after disconnect.
+    internal byte[] CrashReplacementBytes => NewV8Bytes.Select(b => (byte)(b ^ 0xA5)).ToArray();
+    internal async Task<(V8PinnedReadScope Original, Guid SaveId, long Published)> VerifyCommitCrashAsync(
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts, V8SlotSignerPin pin, V8ContactIdentityCard card,
+        byte[] volumePassword, byte[] phrase)
+    {
+        Assert.True(CommitCrashRequested && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        var connection = new Npgsql.NpgsqlConnectionStringBuilder(_connection);
+        Assert.Equal("127.0.0.1", connection.Host);
+        Assert.StartsWith("backup_mixed", connection.Database);
+        Process? stockHost = null;
+        V8PinnedReadScope? original = null;
+        Guid saveId = Guid.Empty;
+        long published = 0;
+        await RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+        {
+            using var client = new CistaNasV8SigningIdentityClient(origin, token, trust());
+            var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+            var session = client.BindOwnerVolumes(identity, _deployment, pin);
+            var volume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, NewVolume, ct));
+            using var unlock = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword);
+            byte[] group = unlock.Borrow().ToArray();
+            try
+            {
+                var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                    session, card, NewVolume, 1, group, ct, 0, ct));
+                var entry = Assert.Single(before.Entries, e => e.RelativePath == NewV8Name);
+                original = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(1, original.ContentGeneration);
+                using var draft = await client.PrepareNormalOwnerStreamAsync(session, volume, card,
+                    NewV8Name, NewV8Bytes.Length, NewV8Name, original, before.CatalogRevision,
+                    volumePassword, phrase, ct, ct);
+                saveId = draft.Operation;
+                Assert.Equal(2, draft.Target.ContentGeneration);
+                Assert.Equal(original.File, draft.Target.File);
+                int gate = RandomNumberGenerator.GetInt32(1, int.MaxValue);
+                await using var blocker = new Npgsql.NpgsqlConnection(_connection);
+                await blocker.OpenAsync(ct);
+                async Task ExecuteAsync(string sql)
+                {
+                    await using var cmd = new Npgsql.NpgsqlCommand(sql, blocker);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+                await ExecuteAsync($"SELECT pg_advisory_lock({gate}::bigint)");
+                bool triggerInstalled = false, released = false;
+                try
+                {
+                    await ExecuteAsync($"""
+                        CREATE FUNCTION qa_r091_commit_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN PERFORM pg_advisory_xact_lock({gate}::bigint); RETURN NEW; END $$;
+                        CREATE CONSTRAINT TRIGGER qa_r091_commit_gate
+                        AFTER INSERT OR UPDATE ON "V8SaveOperationReceipts"
+                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                        WHEN (NEW."SaveId" = '{saveId:D}'::uuid AND NEW."CompletedGeneration" = 2)
+                        EXECUTE FUNCTION qa_r091_commit_gate();
+                        """);
+                    triggerInstalled = true;
+                    using var source = new MemoryStream(CrashReplacementBytes, writable: false);
+                    Task<V8PinnedReadScope> saving = draft.SaveAsync(source, ct);
+                    int? pid = null;
+                    using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    wait.CancelAfter(TimeSpan.FromSeconds(75));
+                    while (pid is null)
+                    {
+                        Assert.False(saving.IsCompleted, "Save completed before the deferred commit barrier.");
+                        await using var inspect = new Npgsql.NpgsqlCommand($"""
+                            SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+                            WHERE l.locktype='advisory' AND l.objid={gate}::oid AND NOT l.granted
+                                AND a.wait_event_type='Lock' AND a.wait_event='advisory'
+                                AND a.query ILIKE '%COMMIT%'
+                            """, blocker);
+                        if (await inspect.ExecuteScalarAsync(wait.Token) is int waitingPid) pid = waitingPid;
+                        else await Task.Delay(100, wait.Token);
+                    }
+                    Assert.True(draft.CanConfirmFinal);
+                    Assert.Equal(source.Length, source.Position);
+                    await using (var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options))
+                    {
+                        var old = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                            r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct);
+                        Assert.Equal(1, old.Generation);
+                        Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == saveId && r.CompletedGeneration != null, ct));
+                        Assert.Equal(2, await db.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                    }
+                    Console.WriteLine($"V8_RISK_COMMIT_CRASH_BARRIER SAVE={saveId:N} SOURCE={source.Position} STAGED=2 DB_G1 UNCOMMITTED");
+                    var host = Assert.IsType<Process>(stockHost);
+                    Assert.False(host.HasExited);
+                    host.Kill(entireProcessTree: true);
+                    await host.WaitForExitAsync(ct);
+                    Assert.NotEqual(0, host.ExitCode);
+                    await ExecuteAsync($"SELECT pg_advisory_unlock({gate}::bigint)");
+                    released = true;
+                    // Do not terminate the PG backend or force rollback. Observe
+                    // whether the already-issued COMMIT completed or rolled back.
+                    var failure = await Record.ExceptionAsync(async () => await saving.WaitAsync(ct));
+                    Assert.NotNull(failure);
+                    using var settle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    settle.CancelAfter(TimeSpan.FromSeconds(45));
+                    while (true)
+                    {
+                        await using var inspect = new Npgsql.NpgsqlCommand($"SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid={pid.Value})", blocker);
+                        if (await inspect.ExecuteScalarAsync(settle.Token) is false) break;
+                        await Task.Delay(100, settle.Token);
+                    }
+                    await using var finalDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                    var current = await finalDb.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                        r.DeploymentId == _deployment && r.VolumeId == NewVolume && r.FileId == original.File.FileId, ct);
+                    published = current.Generation;
+                    Assert.InRange(published, 1, 2);
+                    var receipts = await finalDb.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.SaveId == saveId).ToArrayAsync(ct);
+                    if (published == 1) Assert.DoesNotContain(receipts, r => r.CompletedGeneration != null);
+                    else Assert.Equal(2, Assert.Single(receipts).CompletedGeneration);
+                    Assert.Equal(2, await finalDb.Set<V8SequentialOrdinalRecord>().CountAsync(r => r.SaveId == saveId, ct));
+                    Console.WriteLine($"V8_RISK_COMMIT_CRASH_ATOMIC G{published} EXACT_RECEIPT_STATE STAGED=2 REAL_PROCESS_EXIT");
+                }
+                finally
+                {
+                    if (!released) await ExecuteAsync($"SELECT pg_advisory_unlock({gate}::bigint)");
+                    if (triggerInstalled) await ExecuteAsync("""
+                        DROP TRIGGER qa_r091_commit_gate ON "V8SaveOperationReceipts";
+                        DROP FUNCTION qa_r091_commit_gate();
+                        """);
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }, expectedCrash: true, hostStarted: host => stockHost = host);
+        Assert.NotEqual(Guid.Empty, saveId);
+        return (Assert.IsType<V8PinnedReadScope>(original), saveId, published);
+    }
+
     // Use a normal login against a disposable stock server with an explicit
     // one-minute JWT. No new expiry policy, stored credentials or fake clock.
     internal Task VerifyTokenExpiryAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
@@ -2220,7 +2354,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     }
 
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null)
+        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null, bool expectedCrash = false, Action<Process>? hostStarted = null)
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
@@ -2357,6 +2491,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         host.OutputDataReceived += (_, e) => Observe(e.Data); host.ErrorDataReceived += (_, e) => Observe(e.Data);
         host.Exited += (_, _) => ready.TrySetException(new IOException("Mixed stock fixture exited before listening."));
         Assert.True(host.Start()); host.BeginOutputReadLine(); host.BeginErrorReadLine();
+        hostStarted?.Invoke(host);
         try
         {
             await ready.Task.WaitAsync(ct);
@@ -2367,8 +2502,16 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             string token = await api.LoginAsync(_owner, _login, ct);
             api.SetToken(token);
             await exercise(api, token, origin, Trust, ct);
-            await V8SignedNamespaceRestoreTests.StopStockPgProcessAsync(host, ct);
-            if (mixed) Assert.Contains(lines, x => x.Contains("V8_MIXED_HTTP_AND_LEGACY_WRITERS_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
+            if (expectedCrash)
+            {
+                Assert.True(host.HasExited);
+                Assert.DoesNotContain(lines, x => x.Contains("V8_MIXED_HTTP_AND_LEGACY_WRITERS_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
+            }
+            else
+            {
+                await V8SignedNamespaceRestoreTests.StopStockPgProcessAsync(host, ct);
+                if (mixed) Assert.Contains(lines, x => x.Contains("V8_MIXED_HTTP_AND_LEGACY_WRITERS_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
+            }
         }
         finally
         {
