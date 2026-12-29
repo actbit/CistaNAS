@@ -282,7 +282,9 @@ jobs:
           if fields is not None:
               assert len(fields) >= 50, "Incomplete process stat"
               assert fields[0] == "Z" and int(fields[49]) == 9, "Original testhost not proven SIGKILL-dead"
-              assert not list((proc / "fd").iterdir()), "Dead process unexpectedly holds file descriptors"
+              # The kernel has already released the file table of a zombie.
+              # Do not require ptrace-gated /proc/PID/fd access. State Z and
+              # the actual SIGKILL exit code are mandatory.
           state = "REAPED" if fields is None else "SIGKILL_ZOMBIE"
           print(f"V8_RISK_SQLITE_WAL ID=R-117 PHASE={phase} ORIGINAL_PROCESS_GONE STATE={state} WAL_BYTES={mark['walBytes']}")
           PYWAL
