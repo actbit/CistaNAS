@@ -2035,11 +2035,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.NotNull(replayG2);
                                 var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
                                     session, ownerEnrollment.Card, volume, 1, group, login.Token));
-                                var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == streamPath));
-                                Assert.Equal(new V8PinnedReadScope(target.File, 1), entry.FileScope);
+                                var walEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == streamPath));
+                                Assert.Equal(new V8PinnedReadScope(target.File, 1), walEntry.FileScope);
                                 Console.WriteLine("V8_RISK_SQLITE_WAL REAL_G1_MOUNT_DETACHED NORMAL_HTTPS_G2");
                                 using var draft = await client.PrepareNormalOwnerStreamAsync(session, state, ownerEnrollment.Card,
-                                    Path.GetFileName(streamPath), replayG2.LongLength, streamPath, entry.FileScope,
+                                    Path.GetFileName(streamPath), replayG2.LongLength, streamPath, walEntry.FileScope,
                                     list.CatalogRevision, volumePass, phrase, login.Token, login.Token);
                                 using var body = new MemoryStream(replayG2, writable: false);
                                 await draft.SaveAsync(body, login.Token);
