@@ -62,6 +62,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static byte[] RecoveryBytes => Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 17)).ToArray();
     internal byte[] NewV8Bytes { get; } = Enumerable.Range(0, 1048576 + 41).Select(i => (byte)(i * 29 + 3)).ToArray();
     internal const string NewV8Name = "mixed-signed-v8.bin";
+    internal static bool RootBoundaryRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ROOT_BOUNDARY") == "1";
     internal static int PracticalRoots
     {
         get
@@ -75,6 +76,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (V8StockPgNativeGuiQualification.NativeTruncateRequested) return 6;
             if (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.NativeRandomRequested) return 9;
 #endif
+            if (RootBoundaryRequested) return V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots;
             return 8;
         }
     }
@@ -85,6 +87,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA
             if (V8StockPgNativeGuiQualification.DenseLinuxRequested) return V8StockPgNativeGuiQualification.DenseLength;
 #endif
+            if (RootBoundaryRequested) return 18L * 1024 * 1024;
             return 32L * 1024 * 1024;
         }
     }
@@ -1609,8 +1612,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             using var waitingDraft = await client.PrepareNormalOwnerStreamWithCryptoAsync(session, volume,
                 enrollment.Card, "prepared-before-capacity-filled.bin", 1, null, null, 0, key, waitingSigner, ct, ct);
             Assert.Equal(writes, observed.Writes);
+            Dictionary<string, V8PinnedReadScope>? beforeLastRoot = null;
+            if (RootBoundaryRequested)
+            {
+                Assert.True(origin.IsLoopback && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                    && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                Assert.Equal(64, PracticalRoots);
+            }
             for (int n = 0; n < PracticalRoots - 2; n++)
             {
+                if (RootBoundaryRequested && n == PracticalRoots - 3)
+                {
+                    var oneLeft = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                        await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
+                    Assert.Equal(1, oneLeft.AvailableInitialRoots);
+                    var pre = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));
+                    Assert.Equal(63, pre.Entries.Count);
+                    beforeLastRoot = pre.Entries.ToDictionary(e => e.RelativePath,
+                        e => Assert.IsType<V8PinnedReadScope>(e.FileScope), StringComparer.Ordinal);
+                    Assert.Equal(63, beforeLastRoot.Values.Select(e => e.File.FileId).Distinct().Count());
+                    Console.WriteLine("V8_RISK_ROOT_BOUNDARY COUNT=63 UNIQUE_IDS REMAINING=1");
+                }
                 var (name, length, seed, generation) = SmallFile(n);
                 using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(basis,
                     enrollment.Salt, 1, _deployment, session.Pin);
@@ -1647,6 +1670,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
                 session, enrollment.Card, NewVolume, 1, key, ct, 0, ct));
             Assert.Equal(PracticalRoots, listing.Entries.Count);
+            if (RootBoundaryRequested)
+            {
+                Assert.NotNull(beforeLastRoot);
+                Assert.Equal(64, listing.Entries.Select(e => e.FileScope!.File.FileId).Distinct().Count());
+                foreach (var (name, priorScope) in beforeLastRoot!)
+                    Assert.Equal(priorScope, Assert.Single(listing.Entries, e => e.RelativePath == name).FileScope);
+                Console.WriteLine("V8_RISK_ROOT_BOUNDARY COUNT=64 EXACT_PREVIOUS_IDS AND_COUNT65_REJECTED SOURCE_0 NO_WRITE");
+            }
             using var aggregate = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             foreach (var (name, length, seed, generation) in PracticalFiles())
             {
@@ -1657,6 +1688,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 await VerifyPatternAsync(reader, length, seed, generation, aggregate, ct);
             }
             practicalSha = Convert.ToHexString(aggregate.GetHashAndReset());
+            if (RootBoundaryRequested)
+                Console.WriteLine($"V8_RISK_ROOT_BOUNDARY LIVE_ALL_64_INCLUDING_INITIAL_G1 FULL_REMAINING_63_SHA={practicalSha}");
             Console.WriteLine($"V8_MIXED_PRACTICAL_ROOTS COUNT={PracticalRoots} SPARSE_G3_ONE_STAGE OVERFLOW_NO_WRITE FULL_SHA={practicalSha}");
         }
         finally { CryptographicOperations.ZeroMemory(basis); }
@@ -1705,6 +1738,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
         string restoredSha = Convert.ToHexString(hash.GetHashAndReset());
         Assert.Equal(practicalSha, restoredSha);
+        if (RootBoundaryRequested)
+        {
+            Assert.Equal(64, projection.Entries.Select(e => e.FileScope!.File.FileId).Distinct().Count());
+            Console.WriteLine($"V8_RISK_ROOT_BOUNDARY INDEPENDENT_RESTORE_COUNT=64 FULL_REMAINING_63_SHA={restoredSha}");
+        }
         Console.WriteLine($"V8_MIXED_PRACTICAL_RETAINED COUNT={PracticalRoots} SPARSE_G3_ONE_CHANGED FULL_SHA={restoredSha}");
     }
 
@@ -2227,7 +2265,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && RootBoundaryRequested ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -2318,7 +2356,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     env[mode + "MaxInitialOverlayCandidates"] = V8StockPgNativeGuiQualification.DenseCandidateLimit.ToString(System.Globalization.CultureInfo.InvariantCulture);
 #endif
             }
-            env[mode + "VerificationMaxCiphertextBytes"] = "68719476736";
+            env[mode + "VerificationMaxCiphertextBytes"] = RootBoundaryRequested ? "137438953472" : "68719476736";
             env[mode + "VerificationTimeoutSeconds"] = "120";
 #if CISTANAS_PG_BROWSER_QA
             if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)

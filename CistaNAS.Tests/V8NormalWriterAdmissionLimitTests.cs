@@ -155,6 +155,32 @@ public sealed class V8NormalWriterAdmissionLimitTests
     }
 
     [Theory]
+    [InlineData(63, true)]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    [InlineData(127, false)]
+    [InlineData(128, false)]
+    [InlineData(129, false)]
+    public void StreamedRootCeilingIsDistinctFromNamespaceEntryCeiling(int roots, bool accepted)
+    {
+        var mode = new V8NormalLocalWriteServingOptions
+        {
+            RequireSignedVolumeCreationProofs = true, MaxRetainedInitialRoots = roots,
+            MaxInitialFileBytes = 18L * 1024 * 1024, VerificationMaxCiphertextBytes = 128L * 1024 * 1024 * 1024,
+        };
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes.Value, TimeSpan.FromMinutes(2));
+        if (!accepted)
+        {
+            Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, budget));
+            return;
+        }
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 8, budget);
+        Assert.Equal(roots, policy.Sequential.MaxStreamedInitialRoots);
+        Assert.Equal(roots, policy.Overlay.MaxDrafts);
+        Assert.True(policy.RequiredFutureCiphertextHeadroom(8) <= budget.MaxCiphertextBytes);
+    }
+
+    [Theory]
     [InlineData(0, 16777216L)]
     [InlineData(17, 16777216L)]
     [InlineData(4, 0L)]
