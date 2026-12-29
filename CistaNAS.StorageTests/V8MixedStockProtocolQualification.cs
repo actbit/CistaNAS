@@ -55,7 +55,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal static bool InterruptionRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_INTERRUPTION") == "1";
     internal static bool ConcurrentReadRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CONCURRENT_READ") == "1";
     internal static bool OrdinalRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_ORDINALS") == "1";
-    internal static bool ReplayRiskRequested => OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
+    internal static bool DbReadOnlyRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_READ_ONLY") == "1";
+    internal static bool ReplayRiskRequested => DbReadOnlyRequested || OrdinalRiskRequested || ConcurrentReadRiskRequested || InterruptionRiskRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_REPLAY") == "1";
     private Guid _replayG2Save;
     internal static bool DbDisconnectRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_DB_DISCONNECT") == "1";
     internal static bool CommitCrashRequested => DbDisconnectRequested || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_COMMIT_CRASH") == "1";
@@ -1673,6 +1674,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         Assert.Equal("github-hosted", Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT"));
                         _replayG2Save = draft.Operation;
                         observed.ArmReplayRisk(draft.Target.File, draft.Operation, _connection);
+                        if (DbReadOnlyRequested)
+                            observed.CaptureReadOnlyObjects = CaptureReadOnlyObjectsAsync;
                         if (retainedPeerDraft is not null)
                         {
                             observed.AfterFirstStage = async () =>
@@ -2081,6 +2084,27 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    private async Task<string> CaptureReadOnlyObjectsAsync(CancellationToken ct)
+    {
+        var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
+        Assert.Equal("http", endpoint.Scheme); Assert.Equal("127.0.0.1", endpoint.Host);
+        Assert.StartsWith("qa-mixed-v8-", _v8Bucket);
+        string access = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+        string secret = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+        Assert.StartsWith("fixture-", access); Assert.StartsWith("fixture-", secret);
+        using var sdk = new Amazon.S3.AmazonS3Client(access, secret, new Amazon.S3.AmazonS3Config
+        { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true });
+        await using var objects = new S3StorageProvider(_v8Bucket, "us-east-1", endpoint.AbsoluteUri, _prefix,
+            sdk, new S3ConditionalRequestOptions(), enableImmutableCreate: true);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (string key in (await objects.ListAsync(null, ct)).Order(StringComparer.Ordinal))
+        {
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(key));
+            hash.AppendData(SHA256.HashData(Assert.IsType<byte[]>(await objects.ReadAsync(key, ct))));
+        }
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
     private sealed class MixedWriterObserver(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
@@ -2104,6 +2128,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             base.Dispose(disposing);
         }
         private int stageAttempts, finalAttempts, beginAttempts, lastStageAttempts;
+        internal Func<CancellationToken, Task<string>>? CaptureReadOnlyObjects;
         private static readonly int LastOrdinal = E2eeCrypto.ComputeChunkCount(LargeLength, 1048576) - 1;
         internal void ArmReplayRisk(V8FileDekContext file, Guid save, string connection)
         {
@@ -2329,9 +2354,59 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 using (var denied = await base.SendAsync(mismatch, ct))
                     Assert.Equal(System.Net.HttpStatusCode.Conflict, denied.StatusCode);
                 await AssertGenerationAsync(file, 1, ct);
+                if (DbReadOnlyRequested)
+                {
+                    Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                    var conn = new Npgsql.NpgsqlConnectionStringBuilder(replayConnection!);
+                    Assert.Equal("127.0.0.1", conn.Host); Assert.StartsWith("backup_mixed", conn.Database);
+                    Assert.False(conn.Pooling);
+                    var capture = Assert.IsType<Func<CancellationToken, Task<string>>>(CaptureReadOnlyObjects);
+                    string before = await capture(ct);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    await using var controller = new Npgsql.NpgsqlConnection(replayConnection);
+                    await controller.OpenAsync(ct);
+                    async Task Execute(string sql, CancellationToken stop)
+                    {
+                        await using var cmd = new Npgsql.NpgsqlCommand(sql, controller);
+                        await cmd.ExecuteNonQueryAsync(stop);
+                    }
+                    using var quote = new Npgsql.NpgsqlCommandBuilder();
+                    string database = quote.QuoteIdentifier(conn.Database!);
+                    await using (var check = new Npgsql.NpgsqlCommand("SHOW default_transaction_read_only", controller))
+                        Assert.Equal("off", await check.ExecuteScalarAsync(ct));
+                    bool set = false;
+                    int status = 0;
+                    try
+                    {
+                        await Execute($"ALTER DATABASE {database} SET default_transaction_read_only TO on", ct);
+                        set = true;
+                        await using (var probe = new Npgsql.NpgsqlConnection(replayConnection))
+                        {
+                            await probe.OpenAsync(ct);
+                            await using var check = new Npgsql.NpgsqlCommand("SHOW transaction_read_only", probe);
+                            Assert.Equal("on", await check.ExecuteScalarAsync(ct));
+                        }
+                        using var faulted = Copy(request, bytes);
+                        using var denied = await base.SendAsync(faulted, ct);
+                        Assert.False(denied.IsSuccessStatusCode);
+                        status = (int)denied.StatusCode;
+                        await AssertGenerationAsync(file, 1, ct);
+                        await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    }
+                    finally
+                    {
+                        // Only the unique isolated disposable DB was changed.
+                        // The established control connection remains writable.
+                        if (set) await Execute($"ALTER DATABASE {database} RESET default_transaction_read_only", CancellationToken.None);
+                    }
+                    Assert.Equal(before, await capture(ct));
+                    Console.WriteLine($"V8_RISK_PG_READ_ONLY ID=R-114 ACTUAL_DB_READ_ONLY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} OBJECTS_SHA={before}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                if (DbReadOnlyRequested) Console.WriteLine("V8_RISK_PG_READ_ONLY EXACT_FINAL_RETRY HTTP200");
                 await AssertGenerationAsync(file, 2, ct);
                 // Exact real commit has happened; only caller's acknowledgement is lost.
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost commit acknowledgement");
