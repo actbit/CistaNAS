@@ -256,6 +256,91 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    private static bool NativeFolderCreateRaceRequested =>
+        Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_FOLDER_CREATE") == "1";
+
+    // Both orderings: a dirty initial child's durable draft fences moving
+    // its parent; after completion the move may win, so a stale peer cannot
+    // create another child through the old path. No failed staged body is
+    // silently republished under a different name or identity.
+    private static async Task ExerciseNativeFolderCreateRaceAsync(string primary, int iteration,
+        Func<Func<string, Task>, bool, Task> withPeer)
+    {
+        const int id = 76;
+        const string oldParent = "risk-parent-076", newParent = "risk-parent-076-moved", name = "risk-random-076.bin";
+        string oldDir = Path.Combine(primary, oldParent), newDir = Path.Combine(primary, newParent);
+        if (iteration == 0)
+        {
+            Directory.CreateDirectory(oldDir);
+            Assert.True(Directory.Exists(oldDir));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(oldDir));
+            return;
+        }
+        if (iteration == 1)
+        {
+            byte[] first = NativeConcurrentOracle(id, 1);
+            await withPeer(peer =>
+            {
+                string child = Path.Combine(peer, oldParent, name);
+                using (var pending = File.OpenHandle(child, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    RandomAccess.Write(pending, first, 0);
+                    // The other native mount has no local dirty handle. Its
+                    // move has to be rejected by the server's pending-name fence.
+                    Assert.ThrowsAny<IOException>(() => Directory.Move(oldDir, newDir));
+                    Assert.True(Directory.Exists(oldDir));
+                    Assert.False(Directory.Exists(newDir));
+                    RandomAccess.FlushToDisk(pending);
+                }
+                VerifyHandleRisk(child, id, 0, first);
+                Console.WriteLine("V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 DIRTY_CHILD_FIRST PARENT_MOVE_EXPLICIT_CONFLICT CHILD_G1_CONFIRMED");
+                return Task.CompletedTask;
+            }, false);
+            await withPeer(peer =>
+            {
+                Assert.True(Directory.Exists(Path.Combine(peer, oldParent)));
+                Directory.Move(oldDir, newDir);
+                Assert.False(Directory.Exists(oldDir));
+                Assert.True(Directory.Exists(newDir));
+                // The other projection still has the old path. Its attempt
+                // to start a new file must validate the current parent.
+                Assert.ThrowsAny<IOException>(() =>
+                {
+                    using var stale = File.OpenHandle(Path.Combine(peer, oldParent, "stale-child.bin"),
+                        FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                });
+                Console.WriteLine("V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 PARENT_MOVE_FIRST STALE_CHILD_CREATE_EXPLICIT_ERROR");
+                return Task.CompletedTask;
+            }, false);
+            await withPeer(peer =>
+            {
+                string renamed = Path.Combine(peer, newParent, name);
+                Assert.False(Directory.Exists(Path.Combine(peer, oldParent)));
+                Assert.False(File.Exists(Path.Combine(peer, newParent, "stale-child.bin")));
+                Assert.Equal(first, File.ReadAllBytes(renamed));
+                byte[] second = NativeConcurrentOracle(id, 2);
+                using (var writer = File.OpenHandle(renamed, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    RandomAccess.Write(writer, second.AsSpan(12345, 1), 12345);
+                    RandomAccess.FlushToDisk(writer);
+                }
+                VerifyHandleRisk(renamed, id, 1, second);
+                return Task.CompletedTask;
+            }, false);
+            return;
+        }
+        Assert.False(Directory.Exists(oldDir));
+        Assert.False(File.Exists(Path.Combine(newDir, "stale-child.bin")));
+        string final = Path.Combine(newDir, name);
+        byte[] third = NativeConcurrentOracle(id, 3);
+        using (var writer = File.OpenHandle(final, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            RandomAccess.Write(writer, third.AsSpan(1048576 + 77, 1), 1048576 + 77);
+            RandomAccess.FlushToDisk(writer);
+        }
+        VerifyHandleRisk(final, id, 2, third);
+    }
+
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE") == "1")

@@ -84,6 +84,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeFolderCreateRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeDeleteSaveRequested) return 4;
             if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested) return 3;
@@ -406,7 +407,13 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 var listing = Assert.IsType<V8VerifiedNamespace>(await fresh.ListVerifiedOwnerNamespaceAsync(
                     freshSession, enrollment.Card, id, 1, group, ct, 0, ct));
-                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1, listing.Entries.Count);
+                Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 +
+                    (V8StockPgNativeGuiQualification.NativeFolderCreateRequested ? 1 : 0), listing.Entries.Count);
+                if (V8StockPgNativeGuiQualification.NativeFolderCreateRequested)
+                {
+                    Assert.Contains(listing.Entries, e => e.RelativePath == "risk-parent-076-moved" && e.FileScope is null);
+                    Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-parent-076" || e.RelativePath.EndsWith("/stale-child.bin", StringComparison.Ordinal));
+                }
                 if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
                     Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-random-041.bin");
                 if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested)

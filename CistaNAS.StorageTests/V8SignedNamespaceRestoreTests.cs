@@ -1285,7 +1285,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var names = V8NamespaceProjection.Open(snapshot, deployment, nativeVolume, 1, pin, enrollment.Card, group);
                                 bool boundaries = (linux || windows) && V8StockPgNativeGuiQualification.NativeBoundaryRequested;
                                 bool random = (linux || windows) && V8StockPgNativeGuiQualification.NativeRandomRequested;
-                                Assert.Equal(random ? V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 : boundaries ? 9 : 1, names.Entries.Count);
+                                Assert.Equal(random ? V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1 +
+                                    (V8StockPgNativeGuiQualification.NativeFolderCreateRequested ? 1 : 0) : boundaries ? 9 : 1, names.Entries.Count);
                                 var entry = Assert.Single(names.Entries, e => e.RelativePath == nativeName);
                                 if (boundaries)
                                 {
@@ -1409,7 +1410,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 Assert.Equal(V8SequentialStagingService.ObjectKey(g2, retained.Ordinal), retained.Key);
                                             Console.WriteLine($"V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES={rewritten.Length} PRIOR_BODY_RETAINED");
                                         }
-                                        if (risk is 68 or 69 or 74 or 75)
+                                        if (risk is 68 or 69 or 74 or 75 or 76)
                                         {
                                             var admitted = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
@@ -1420,7 +1421,18 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
                                                 .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(liveRead.Token);
                                             Assert.Equal(new long?[] { 1, 2, 3 }, receipts);
-                                            if (risk == 75)
+                                            if (risk == 76)
+                                            {
+                                                var parent = Assert.Single(names.Entries, e =>
+                                                    e.RelativePath == "risk-parent-076-moved" && e.FileScope is null);
+                                                Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-parent-076" || e.RelativePath.EndsWith("/stale-child.bin", StringComparison.Ordinal));
+                                                Assert.Equal(parent.AuthenticatedName!.Mutation.NodeId, item.AuthenticatedName!.Mutation.ParentNodeId);
+                                                Assert.Equal(2L, parent.AuthenticatedName.Mutation.NodeRevision);
+                                                Assert.Single(await independent.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().Where(r =>
+                                                    r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.NodeId == parent.AuthenticatedName.Mutation.NodeId).ToArrayAsync(liveRead.Token));
+                                                Console.WriteLine("V8_RISK_NATIVE_FOLDER_CREATE_RESTORED ID=R-076 STABLE_PARENT NEW_PATH_ONLY EXACT_G1_G2_G3_RECEIPTS NO_STALE_CHILD");
+                                            }
+                                            else if (risk == 75)
                                             {
                                                 // The independent post-unlink pair must also contain the
                                                 // terminal original descriptor and every encrypted byte.
