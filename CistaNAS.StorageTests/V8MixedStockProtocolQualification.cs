@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -48,6 +49,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? LinuxVolume { get; private set; }
     internal Guid? DenseLinuxVolume { get; private set; }
     internal Guid? RecoveryVolume { get; private set; }
+    internal static bool AuthRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_AUTHORIZATION") == "1";
     internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
     private V8FileDekContext? _malformedTarget;
     private string? _malformedDbSha;
@@ -239,6 +241,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(1, saved.ContentGeneration);
             if (MalformedRiskRequested)
                 await VerifyMalformedHttpAsync(origin, trust, token, saved, firstSave.Operation, ct);
+            if (AuthRiskRequested)
+                await VerifyAuthHttpAsync(origin, trust, token, saved, firstSave.Operation, ct);
             // Interleave an ordinary V7 write on the exact same JWT, host and shared Identity.
             _secondId = await WriteLegacyAsync(api, "old-after-v8.bin", _second, ct);
             _firstUpdated = _first.ToArray();
@@ -1039,6 +1043,152 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     // Exercise only the disposable real stock HTTPS server after a known
     // successful G1. Each rejected call must preserve the exact catalog,
     // immutable receipts and ordinal declarations before the next attempt.
+    private async Task VerifyAuthHttpAsync(Uri origin, Func<HttpClientHandler> trust, string ownerToken,
+        V8PinnedReadScope current, Guid committedSave, CancellationToken ct)
+    {
+        Assert.True(AuthRiskRequested && origin.IsLoopback && origin.Scheme == "https"
+            && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        _malformedTarget = current.File; _malformedG1Save = committedSave;
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+        _malformedDbSha = await CaptureMalformedDbAsync(db, current.File, ct);
+        using var http = new HttpClient(trust()) { BaseAddress = origin };
+        const string outside = "qa-snapshot-new-recipient", outsidePassword = "synthetic PG new receiver9!";
+        // Exact three distinct existing synthetic identities (owner, existing
+        // V8 recipient, and account with no share), not unknown-user lookup only.
+        foreach (string name in new[] { _owner, Recipient, outside })
+        {
+            using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new { username = name, password = "synthetic-wrong-credential!" }, ct);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(ct));
+        }
+        Console.WriteLine("V8_RISK_AUTH ID=R-169 THREE_EXISTING_ACCOUNTS HTTP401 NO_TOKEN");
+        foreach (var (name, password) in new[] { ("", _login), (_owner, ""), ("", "") })
+        {
+            using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new { username = name, password }, ct);
+            Assert.Contains((int)response.StatusCode, new[] { 400, 401 });
+            string body = await response.Content.ReadAsStringAsync(ct);
+            Assert.DoesNotContain("accessToken", body, StringComparison.OrdinalIgnoreCase);
+        }
+        Console.WriteLine("V8_RISK_AUTH ID=R-170 EMPTY_NAME_PASSWORD_BOTH NO_TOKEN NO_CRASH");
+        var api = new CistaNasApiClient(http);
+        string recipientToken = await api.LoginAsync(Recipient, RecipientLogin, ct);
+        string outsiderToken = await api.LoginAsync(outside, outsidePassword, ct);
+        _ = await api.LoginAsync(_owner, _login, ct); // clears the one expected failure counter
+        string unchanged = await V8PostgreSqlLogicalCut.ComputeAsync(db, ct);
+
+        string ownerPath = $"/api/v8/owner/volumes/{current.File.VolumeId:D}/files/{current.File.FileId:D}";
+        string q = $"?epoch={current.File.KeyEpoch}&generation=1";
+        async Task<HttpResponseMessage> Request(HttpMethod method, string path, string bearer, HttpContent? content = null)
+        {
+            using var request = new HttpRequestMessage(method, path) { Content = content };
+            request.Headers.Authorization = new("Bearer", bearer);
+            return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
+        using (var positive = await Request(HttpMethod.Get, ownerPath + q, ownerToken))
+            Assert.Equal(System.Net.HttpStatusCode.OK, positive.StatusCode);
+        foreach (string bearer in new[] { recipientToken, outsiderToken })
+        {
+            foreach (string path in new[] { ownerPath + q, ownerPath + "/chunks/0" + q,
+                $"/api/v8/owner/volumes/{current.File.VolumeId:D}/files/{Guid.NewGuid():D}" + q })
+            {
+                using var refused = await Request(HttpMethod.Get, path, bearer);
+                Assert.Equal(System.Net.HttpStatusCode.NotFound, refused.StatusCode);
+                Assert.Empty(await refused.Content.ReadAsByteArrayAsync(ct));
+            }
+            var reservedSave = Guid.NewGuid();
+            var reservation = new V8SequentialReservation(new(current.File, 2), reservedSave, NewV8Bytes.Length, 1048576);
+            using var denied = await Request(HttpMethod.Post, V8SequentialReplacementHttp.NormalResolvedContinuationPath(current.File) + "/begin", bearer,
+                JsonContent.Create(reservation));
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, denied.StatusCode);
+            Assert.Empty(await denied.Content.ReadAsByteArrayAsync(ct));
+            Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == reservedSave, ct));
+        }
+        Console.WriteLine("V8_RISK_AUTH ID=R-174 R-175 OWNER_POSITIVE NONOWNER_READ_CHUNK_SAVE_404 NO_ADMISSION");
+        var shared = await (from slot in db.V8VolumeSlots.AsNoTracking()
+            join grant in db.Set<V8SlotVolume>().AsNoTracking() on slot.SlotId equals grant.SlotId
+            join file in db.Set<V8FileDescriptorRecord>().AsNoTracking() on grant.VolumeId equals file.VolumeId
+            where slot.DeploymentId == _deployment && slot.RecipientId == Recipient && !grant.IsRevoked
+                && file.DeploymentId == _deployment && file.KeyEpoch == grant.Epoch && file.Generation > 0
+            orderby file.Generation descending
+            select new { slot.SlotId, file.VolumeId, file.FileId, file.KeyEpoch, file.Generation }).FirstAsync(ct);
+        string sharedPath = $"/volumes/{shared.VolumeId:D}/files/{shared.FileId:D}";
+        string sharedQuery = $"?epoch={shared.KeyEpoch}&generation={shared.Generation}";
+        string recipientPath = $"/api/v8/receiver-slots/{shared.SlotId:D}" + sharedPath;
+        using (var allowed = await Request(HttpMethod.Get, recipientPath + sharedQuery, recipientToken))
+            Assert.Equal(System.Net.HttpStatusCode.OK, allowed.StatusCode);
+        using (var denied = await Request(HttpMethod.Get, recipientPath + sharedQuery, outsiderToken))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, denied.StatusCode);
+            Assert.Empty(await denied.Content.ReadAsByteArrayAsync(ct));
+        }
+        using (var proofResponse = await Request(HttpMethod.Get, recipientPath + "/owner-proof" + sharedQuery, recipientToken))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.OK, proofResponse.StatusCode);
+            using var signed = JsonDocument.Parse(await proofResponse.Content.ReadAsByteArrayAsync(ct));
+            string proof = signed.RootElement.GetProperty("proof").GetRawText();
+            foreach (var (bearer, name) in new[] { (recipientToken, Recipient), (outsiderToken, outside) })
+            {
+                // An authentic owner's proof replayed by another principal is
+                // invalid before catalog lookup (owner ID mismatch).
+                using var denied = await Request(HttpMethod.Put, "/api/v8/owner" + sharedPath + "/owner-proof" + sharedQuery,
+                    bearer, new StringContent(proof, System.Text.Encoding.UTF8, "application/json"));
+                Assert.Equal(System.Net.HttpStatusCode.BadRequest, denied.StatusCode);
+                Assert.Empty(await denied.Content.ReadAsByteArrayAsync(ct));
+                // Match the authenticated principal's ID in the unsigned JSON
+                // while retaining the original owner's signature. The catalog
+                // authorization must independently deny the non-owner.
+                string accountId = await db.Users.AsNoTracking().Where(u => u.UserName == name).Select(u => u.Id).SingleAsync(ct);
+                var changed = System.Text.Json.Nodes.JsonNode.Parse(proof)!.AsObject();
+                Assert.NotEqual(accountId, changed["ownerId"]!.GetValue<string>());
+                changed["ownerId"] = accountId;
+                using var unauthorized = await Request(HttpMethod.Put, "/api/v8/owner" + sharedPath + "/owner-proof" + sharedQuery,
+                    bearer, new StringContent(changed.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
+                Assert.Equal(System.Net.HttpStatusCode.NotFound, unauthorized.StatusCode);
+                Assert.Empty(await unauthorized.Content.ReadAsByteArrayAsync(ct));
+            }
+        }
+        Console.WriteLine("V8_RISK_AUTH ID=R-176 GRANTED_RECEIVER_READ_200 OWNER_PROOF_REPLAY_400 NONOWNER_CLAIM_404 OUTSIDER_404");
+        Assert.Equal(unchanged, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+        Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(db, current.File, ct));
+        // Exercise the real IP sliding-window limiter without changing its
+        // settings or repeatedly locking any user. Earlier invalid credentials
+        // count toward the same default ten-per-minute budget. Extra valid
+        // attempts fill any remaining slots if the window crossed a segment.
+        int retrySeconds = 0;
+        for (int attempt = 0; attempt < 11; attempt++)
+        {
+            using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new { username = _owner, password = _login }, ct);
+            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                var wait = Assert.IsType<TimeSpan>(response.Headers.RetryAfter?.Delta);
+                retrySeconds = checked((int)Math.Ceiling(wait.TotalSeconds));
+                Assert.InRange(retrySeconds, 1, 60);
+                Assert.DoesNotContain("accessToken", await response.Content.ReadAsStringAsync(ct), StringComparison.OrdinalIgnoreCase);
+                break;
+            }
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        }
+        Assert.True(retrySeconds > 0, "The real auth gate did not reject after exhausting its default window.");
+        using (var again = await http.PostAsJsonAsync("/api/v1/auth/login", new { username = _owner, password = _login }, ct))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, again.StatusCode);
+            Assert.NotNull(again.Headers.RetryAfter);
+            Assert.DoesNotContain("accessToken", await again.Content.ReadAsStringAsync(ct), StringComparison.OrdinalIgnoreCase);
+        }
+        await Task.Delay(TimeSpan.FromSeconds(65), ct);
+        string recoveredToken = await api.LoginAsync(_owner, _login, ct);
+        using (var positive = await Request(HttpMethod.Get, ownerPath + q, recoveredToken))
+            Assert.Equal(System.Net.HttpStatusCode.OK, positive.StatusCode);
+        Assert.Equal(unchanged, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+        Assert.Equal(_malformedDbSha, await CaptureMalformedDbAsync(db, current.File, ct));
+        Console.WriteLine($"V8_RISK_AUTH ID=R-188 HTTP429 REPEATED_RETRY_AFTER={retrySeconds} RECOVERED_LOGIN OWNER_READ_200 EXACT_DB_UNCHANGED");
+        Console.WriteLine("V8_RISK_AUTH EXACT_DB_UNCHANGED NO_ADMISSIONS");
+        // Leave the ordinary rate gate untouched and the later profile its
+        // original full budget.
+        await Task.Delay(TimeSpan.FromSeconds(65), ct);
+    }
+
     private async Task VerifyMalformedHttpAsync(Uri origin, Func<HttpClientHandler> trust, string token,
         V8PinnedReadScope current, Guid committedSave, CancellationToken ct)
     {
@@ -2598,12 +2748,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+            mixed && AuthRiskRequested ? 8 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && RootBoundaryRequested ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && AuthRiskRequested ? 8 : mixed && RootBoundaryRequested ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(AuthRiskRequested ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
         var ct = timeout.Token;
         string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;

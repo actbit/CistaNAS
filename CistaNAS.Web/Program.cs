@@ -267,6 +267,7 @@ if (firstCommission is null && pairedOwner is null && normalRead is null && norm
 builder.Services.AddCascadingAuthenticationState();
 
 // ---- レート制限 ----
+var authRateWindow = TimeSpan.FromMinutes(1);
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -285,6 +286,17 @@ builder.Services.AddRateLimiter(options =>
                 ((long)Math.Ceiling(retryAfter.TotalSeconds))
                 .ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
+        // Sliding-window rejection leases do not always expose RetryAfter.
+        // Tell authentication clients the conservative maximum wait for this
+        // policy, without changing the limit or promising another client's slot.
+        else if (string.Equals(context.HttpContext.GetEndpoint()?.Metadata
+                     .GetMetadata<Microsoft.AspNetCore.RateLimiting.EnableRateLimitingAttribute>()?.PolicyName,
+                     "auth", StringComparison.Ordinal))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((long)Math.Ceiling(authRateWindow.TotalSeconds))
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         return ValueTask.CompletedTask;
     };
 
@@ -295,7 +307,7 @@ builder.Services.AddRateLimiter(options =>
             factory: _ => new SlidingWindowRateLimiterOptions
             {
                 PermitLimit = cista.Auth.AuthRateLimitPerMinute,
-                Window = TimeSpan.FromMinutes(1),
+                Window = authRateWindow,
                 SegmentsPerWindow = 2,
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
