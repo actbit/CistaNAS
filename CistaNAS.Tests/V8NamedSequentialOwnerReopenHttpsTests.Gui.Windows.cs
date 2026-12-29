@@ -9,6 +9,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.Views;
 using CistaNAS.Shared.Crypto.V8;
 using Xunit;
@@ -54,7 +55,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         patch.CopyTo(oracle, 0);
         patch.CopyTo(oracle, size - patch.Length);
         string user = Required("OWNER");
-        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries || riskRandom ? 15 : mixed ? 6 : 3));
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(riskBoundaries || riskRandom || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is not null ? 15 : mixed ? 6 : 3));
         try
         {
             await UseWindowsStockPgGuiAsync(new(origin, user, Required("LOGIN_PASSWORD"),
@@ -79,6 +80,29 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             .Select(c => ((char)c).ToString()).First(c => !occupied.Contains(c));
         string mount = letter + @":\";
         Assert.False(Directory.Exists(mount));
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is { } legacy)
+        {
+            for (int iteration = 0; iteration < 2; iteration++)
+            {
+                using var http = new HttpClient(CreateHandler()) { BaseAddress = fixture.Origin, Timeout = TimeSpan.FromMinutes(2) };
+                var api = new CistaNasApiClient(http);
+                api.SetToken(await api.LoginAsync(fixture.UserName, fixture.LoginPassword, fixture.Stop));
+                var service = new MountService();
+                try
+                {
+                    await service.MountE2eeAsync(LegacyNativeVolume, letter + ":", api, fixture.UserName, legacy, legacy);
+                    Assert.True(Directory.Exists(mount));
+                    ExerciseLegacyNativeBoundaryFiles(mount, iteration);
+                }
+                finally
+                {
+                    if (service.IsMounted(LegacyNativeVolume)) await service.UnmountAsync(LegacyNativeVolume);
+                }
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(fixture.Stop);
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                while (Directory.Exists(mount)) await Task.Delay(50, deadline.Token);
+            }
+        }
         using var uiDone = new CancellationTokenSource();
         MainViewModel? model = null;
         MainWindow? main = null;

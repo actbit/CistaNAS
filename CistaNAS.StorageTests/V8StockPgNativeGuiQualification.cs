@@ -14,6 +14,9 @@ internal static class V8StockPgNativeGuiQualification
     internal const string MixedFileName = "pg-mixed-windows-sparse.bin";
     internal const string MixedLinuxFileName = "pg-mixed-linux-sparse.bin";
     internal const string DenseLinuxFileName = "pg-mixed-linux-dense.bin";
+    internal static bool LegacyNativeRequested => (MixedWindowsRequested || MixedLinuxRequested)
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_NATIVE_V7_BOUNDARIES") == "1";
+    internal static string LegacyNativeName(int i) => $"v7-native-risk-{i + 1:D3}.bin";
     internal static bool NativeBoundaryRequested => (MixedLinuxRequested
         && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES") == "1")
         || (MixedWindowsRequested
@@ -164,7 +167,7 @@ internal static class V8StockPgNativeGuiQualification
 
     internal static async Task RunAsync(string project, Uri origin, string caPath, Guid deployment,
         Guid volume, V8SlotSignerPin pin, string loginPassword, byte[] communicationPassword,
-        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false)
+        byte[] volumePassword, CancellationToken ct, bool mixedWindows = false, bool mixedLinux = false, bool dense = false, string? legacyPassword = null)
     {
         bool windows = OperatingSystem.IsWindows();
         Assert.True(!mixedWindows || MixedWindowsRequested);
@@ -223,6 +226,9 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_TRUNCATE");
         if (mixed) Set("MIXED_SPARSE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_MIXED_SPARSE");
+        if (mixed && !dense && LegacyNativeRequested)
+            Set("LEGACY_NATIVE_PASSWORD", legacyPassword ?? throw new InvalidOperationException("Missing isolated legacy volume password."));
+        else start.Environment.Remove("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD");
         Set("ORIGIN", origin.AbsoluteUri);
         Set("DEPLOYMENT", deployment.ToString("D"));
         Set("VOLUME", volume.ToString("D"));
@@ -266,6 +272,10 @@ internal static class V8StockPgNativeGuiQualification
                     Assert.Contains($"V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED {i}", evidence, StringComparison.Ordinal);
                 }
             }
+            if (mixed && !dense && LegacyNativeRequested)
+                for (int i = 0; i < NativeBoundaryLengths.Length; i++)
+                    for (int iteration = 0; iteration < 2; iteration++)
+                        Assert.Contains($"V7_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={NativeBoundaryLengths[i]} SHA={Convert.ToHexString(SHA256.HashData(NativeBoundaryOracle(i)))} ITERATION={iteration} EOF", evidence, StringComparison.Ordinal);
             if (mixed && !dense && NativeBoundaryRequested)
                 for (int i = 0; i < NativeBoundaryLengths.Length; i++)
                     for (int iteration = 0; iteration < 3; iteration++)

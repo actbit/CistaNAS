@@ -5,6 +5,46 @@ namespace CistaNAS.Tests;
 
 public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
+    private const string LegacyNativeVolume = "group__qa-old-v7-mixed";
+    private static void ExerciseLegacyNativeBoundaryFiles(string mount, int iteration)
+    {
+        int[] lengths = [0, 1, 1048575, 1048576, 1048577, 2097151, 2097152, 2097153];
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            string path = Path.Combine(mount, $"v7-native-risk-{i + 1:D3}.bin");
+            byte[] expected = Enumerable.Range(0, lengths[i]).Select(n => unchecked((byte)(n * 53 + (n >> 10) * 17 + i * 23 + 3))).ToArray();
+            if (iteration == 0)
+            {
+                using var write = File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                if (expected.Length > 0) RandomAccess.Write(write, expected, 0);
+                RandomAccess.FlushToDisk(write);
+            }
+            Assert.True(File.Exists(path), $"V7 native risk R-{i + 1:D3} missing after iteration {iteration}"); Assert.False(Directory.Exists(path));
+            using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.Equal(expected.LongLength, RandomAccess.GetLength(read));
+            byte[] actual = new byte[expected.Length];
+            for (int at = 0; at < actual.Length;)
+            {
+                int count = RandomAccess.Read(read, actual.AsSpan(at), at);
+                Assert.InRange(count, 1, actual.Length - at); at += count;
+            }
+            byte[] eof = [0x7b];
+            Assert.Equal(0, RandomAccess.Read(read, eof, actual.LongLength));
+            // Native Windows may zero-fill the caller buffer on a successful EOF.
+            // The OS read count (zero) is the contract; exact file bytes are checked below.
+            if (!OperatingSystem.IsWindows()) Assert.Equal(new byte[] { 0x7b }, eof);
+            Assert.Equal(expected, actual);
+            Console.WriteLine($"V7_RISK_NATIVE_SIZE ID=R-{i + 1:D3} BYTES={actual.Length} SHA={Convert.ToHexString(SHA256.HashData(actual))} ITERATION={iteration} EOF");
+        }
+        string folder = Path.Combine(mount, "v7-native-empty-folder");
+        if (iteration == 0) Directory.CreateDirectory(folder);
+        Assert.True(Directory.Exists(folder)); Assert.False(File.Exists(folder));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(folder));
+        string absent = Path.Combine(mount, "v7-native-absent");
+        Assert.False(File.Exists(absent)); Assert.False(Directory.Exists(absent));
+        Console.WriteLine("V7_RISK_NATIVE_EMPTY_FILE_FOLDER_ABSENT_DISTINCT");
+    }
+
     // Only invoked from the explicit disposable native GUI risk profile.
     private static void ExerciseNativeRandomRisks(string mount, int iteration)
     {

@@ -21,6 +21,10 @@ public static class V7Endpoints
             .RequireAuthorization()
             .RequireRateLimiting("api");
 
+        var metadata = api.MapGroup("/v7")
+            .RequireAuthorization()
+            .RequireRateLimiting("v7-metadata-read");
+
         v7.MapGet("/group-volumes", async (
             V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ListVolumesAsync(
@@ -179,7 +183,7 @@ public static class V7Endpoints
                 return result;
             }));
 
-        v7.MapGet("/groups/{groupName}/files", async (
+        metadata.MapGet("/groups/{groupName}/files", async (
             string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
@@ -193,7 +197,7 @@ public static class V7Endpoints
                 return result;
             }));
 
-        v7.MapGet("/groups/{groupName}/entries", async (
+        metadata.MapGet("/groups/{groupName}/entries", async (
             string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
