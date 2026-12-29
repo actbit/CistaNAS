@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict' -or $env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($env:GITHUB_REF -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $env:GITHUB_REF -eq 'refs/heads/qa/v8-namespace-unrelated-read' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-random' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-truncate' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-handles' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-open-move' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save' -or $env:GITHUB_REF -eq 'refs/heads/test/v7-risk-native-boundaries' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-windows-pinned-read' -or ($env:GITHUB_REF -eq 'refs/heads/master' -and $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')) -or -not $env:RUNNER_TEMP) {
     throw 'This qualification requires a disposable GitHub-hosted Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP ('cistanas-pg-native-' + [Guid]::NewGuid().ToString('N'))
@@ -126,6 +126,12 @@ try {
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_CONFLICT = '1'
     }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_MOVE_SAVE = '1'
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save') {
+        $env:CISTANAS_QA_PG_WINDOWS_RISK_DELETE_SAVE = '1'
+    }
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-noop-overflow' -or $env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-identical') {
         $env:CISTANAS_QA_PG_WINDOWS_RISK_NOOP_OVERFLOW = '1'
     }
@@ -242,6 +248,30 @@ try {
         foreach ($marker in @('V8_RISK_OPEN_WRITER_RENAME_DIRTY_FLUSH_NEW_NAME_ONLY','V8_RISK_OPEN_WRITER_UNLINK_DENIED_ORIGINAL_PRESERVED')) {
             if (-not $mixedGui.Contains($marker)) { throw "Missing $marker" }
         }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-delete-save') {
+        foreach ($iteration in 0..2) {
+            if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-075 ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing delete-save native iteration $iteration" }
+        }
+        foreach ($generation in 1..3) {
+            if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-075 GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing delete-save restore $generation" }
+        }
+        if ([regex]::Matches($mixedGui, 'V8_RISK_NATIVE_CONCURRENT_WINDOWS_CLOSE_FAILURE_SIGNAL').Count -ne 1) { throw "Missing actual failed-close signal" }
+        if (-not $mixedGui.Contains('V8_RISK_NATIVE_DELETE_SAVE ID=R-075 PEER_DIRTY_BEFORE_UNLINK SAME_NAME_RECREATED STALE_FLUSH_IO_ERROR NEW_BYTES_ONLY FRESH_PEER_REMOUNT')) { throw "Missing delete-save native race" }
+        if (-not $report.Contains('V8_RISK_NATIVE_DELETE_SAVE_RESTORED ID=R-075 DISTINCT_FILE_IDS OLD_TOMBSTONE_EXACT_G1 NEW_EXACT_G1_G2_G3 NO_STALE_ADMISSION')) { throw "Missing delete-save independent restore" }
+        if ($report -notmatch 'V8_RISK_NATIVE_DELETE_SAVE_OLD_RESTORED ID=R-075 GENERATION=1 BYTES=2097153 SHA=[0-9A-F]{64}') { throw "Missing old terminal full SHA restore" }
+        if ($report -notmatch 'V8_RISK_RANDOM_HTTPS ID=R-075 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}') { throw "Missing delete-save fresh HTTPS" }
+    }
+    if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-move-save') {
+        foreach ($iteration in 0..2) {
+            if ($mixedGui -notmatch "V8_RISK_RANDOM_NATIVE ID=R-074 ITERATION=$iteration BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing move-save native iteration $iteration" }
+        }
+        foreach ($generation in 1..3) {
+            if ($report -notmatch "V8_RISK_RANDOM_RESTORED ID=R-074 GENERATION=$generation BYTES=[0-9]+ SHA=[0-9A-F]{64}") { throw "Missing move-save restore $generation" }
+        }
+        if (-not $mixedGui.Contains('V8_RISK_NATIVE_MOVE_SAVE ID=R-074 PEER_DIRTY_BEFORE_RENAME SAME_ID_SAVE NEW_NAME_ONLY FRESH_PEER_REMOUNT')) { throw "Missing move-save native race" }
+        if (-not $report.Contains('V8_RISK_NATIVE_MOVE_SAVE_RESTORED ID=R-074 SAME_ID EXACT_G1_G2_G3_RECEIPTS NEW_NAME_ONLY')) { throw "Missing move-save independent restore" }
+        if ($report -notmatch 'V8_RISK_RANDOM_HTTPS ID=R-074 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}') { throw "Missing move-save fresh HTTPS" }
     }
     if ($env:GITHUB_REF -eq 'refs/heads/test/v8-risk-native-conflict') {
         foreach ($risk in @('068','069')) {

@@ -401,7 +401,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         : createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA";
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
-                if (riskRandom && NativeConcurrentRiskRequested)
+                if (riskRandom && NativeDeleteSaveRiskRequested)
+                    await ExerciseNativeDeleteSaveRiskAsync(mount.FullName, iteration, (exercise, _) => WithSeparateLinuxMountAsync(fixture, exercise));
+                else if (riskRandom && NativeMoveSaveRiskRequested)
+                    await ExerciseNativeMoveSaveRiskAsync(mount.FullName, iteration, (exercise, _) => WithSeparateLinuxMountAsync(fixture, exercise));
+                else if (riskRandom && NativeConcurrentRiskRequested)
                     await ExerciseNativeConcurrentRisksAsync(mount.FullName, iteration, (exercise, _) => WithSeparateLinuxMountAsync(fixture, exercise));
                 else if (riskRandom) ExerciseNativeRandomRisks(mount.FullName, iteration);
                 if (riskBoundaries)

@@ -85,6 +85,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             if (V8StockPgNativeGuiQualification.FourGibBoundaryRequested) return 4;
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
+            if (V8StockPgNativeGuiQualification.NativeDeleteSaveRequested) return 4;
+            if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeNoopOverflowRequested) return 3;
             if (V8StockPgNativeGuiQualification.NativeHandlesRequested) return 5;
@@ -409,6 +411,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.Equal(V8StockPgNativeGuiQualification.NativeRandomIds.Length + 1, listing.Entries.Count);
                 if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
                     Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-random-041.bin");
+                if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested)
+                    Assert.DoesNotContain(listing.Entries, e => e.RelativePath == "risk-random-074.bin");
                 foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                 {
                     byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, 3);
