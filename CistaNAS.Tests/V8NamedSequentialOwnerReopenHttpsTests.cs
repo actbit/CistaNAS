@@ -242,6 +242,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long length = largeSequential ? 96L * 1024 * 1024 + 37 : 5 * 1024 * 1024 + 19;
         const long nextLength = 5 * 1024 * 1024 + 37;
         var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
+        string? finalByteMode = sqliteReplayRisk ? Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_CAPACITY_LAST_BYTE") : null;
+        V8SequentialWriteLimits? finalByteLimits = null;
+        int spareCipherByte = 0;
+        if (finalByteMode is not null)
+        {
+            Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            Assert.True(finalByteMode is "0" or "1");
+            spareCipherByte = int.Parse(finalByteMode, System.Globalization.CultureInfo.InvariantCulture);
+            long cipher = E2eeCrypto.ComputeEncryptedLength(9L * 1024 * 1024 + 37, V8SequentialSavePreparation.PlainChunkLimit);
+            finalByteLimits = new(V8SequentialSavePreparation.MaxPlainLength, checked(2 * cipher + spareCipherByte));
+        }
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
         int overlayPages = expandedChanged ? 20 : 6;
@@ -1768,6 +1780,58 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(generation + 2, listing.CatalogRevision);
                             Assert.Equal(new V8PinnedReadScope(target.File, generation),
                                 Assert.Single(listing.Entries.Where(e => e.RelativePath == streamPath)).FileScope);
+                            if (finalByteLimits is not null && generation == 1)
+                            {
+                                // A genuine authenticated normal HTTPS begin is
+                                // exactly one ciphertext byte beyond retained quota,
+                                // even though it remains well below the per-file cap.
+                                var tooLong = new V8SequentialReservation(new(target.File, 2), Guid.NewGuid(),
+                                    streamLength + spareCipherByte + 1, V8SequentialSavePreparation.PlainChunkLimit);
+                                Assert.True(tooLong.Length < finalByteLimits.MaxPlainLength);
+                                long charge = E2eeCrypto.ComputeEncryptedLength(streamLength, V8SequentialSavePreparation.PlainChunkLimit);
+                                long deniedCharge = E2eeCrypto.ComputeEncryptedLength(tooLong.Length, V8SequentialSavePreparation.PlainChunkLimit);
+                                Assert.Equal(finalByteLimits.MaxRetainedCiphertextBytes + 1, charge + deniedCharge);
+                                string priorDb, priorObjects;
+                                await using (var db = Open())
+                                {
+                                    Assert.Equal(charge, await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                        .Where(r => r.DeploymentId == deployment && r.VolumeId == volume).SumAsync(r => r.ReservedCiphertextBytes));
+                                    priorDb = await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, login.Token);
+                                    priorObjects = await CapacityObjectsSha();
+                                }
+                                using (var http = new HttpClient(TrustLoopback()) { BaseAddress = clientOrigin })
+                                {
+                                    http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginClientOriginAsync(owner));
+                                    using var denied = await http.PostAsJsonAsync(ContinuationPath(target.File) + "/begin", tooLong, login.Token);
+                                    Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+                                }
+                                await using (var db = Open())
+                                {
+                                    Assert.Equal(priorDb, await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, login.Token));
+                                    Assert.Equal(priorObjects, await CapacityObjectsSha());
+                                    Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.Equal(1L, (await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                        .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)).Generation);
+                                }
+                                Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE_HTTPS ID=R-121 REMAINING={spareCipherByte} LIMIT={finalByteLimits.MaxRetainedCiphertextBytes} REQUIRED={charge + deniedCharge} HTTP409 G1_CURRENT DB_OBJECTS_EXACT");
+                                async Task<string> CapacityObjectsSha()
+                                {
+                                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                    foreach (string objectKey in (await storage.ListAsync(null, login.Token)).Order(StringComparer.Ordinal))
+                                    {
+                                        byte[] body = Assert.IsType<byte[]>(await storage.ReadAsync(objectKey, login.Token));
+                                        try
+                                        {
+                                            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(objectKey + "\n"));
+                                            hash.AppendData(SHA256.HashData(body));
+                                        }
+                                        finally { CryptographicOperations.ZeroMemory(body); }
+                                    }
+                                    return Convert.ToHexString(hash.GetHashAndReset());
+                                }
+                            }
                             if (sqliteReplayRisk && generation == 1)
                             {
                                 replayG1 = overlayOracle!.ToArray();
@@ -1777,6 +1841,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                             if (sqliteReplayRisk && generation == 2)
                                 replayG2Save = replayObserver!.Finish();
+                            if (finalByteLimits is not null && generation == 2)
+                            {
+                                long charge = E2eeCrypto.ComputeEncryptedLength(streamLength, V8SequentialSavePreparation.PlainChunkLimit);
+                                await using var db = Open();
+                                var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                    .Where(r => r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)
+                                    .OrderBy(r => r.ExpectedGeneration).ToArrayAsync();
+                                Assert.Equal(new long[] { 0, 1 }, rows.Select(r => r.ExpectedGeneration).ToArray());
+                                Assert.All(rows, r => { Assert.Equal(charge, r.ReservedCiphertextBytes); Assert.NotNull(r.ReadyCommitSha256); });
+                                Assert.Equal((long)spareCipherByte, finalByteLimits.MaxRetainedCiphertextBytes - rows.Sum(r => r.ReservedCiphertextBytes));
+                                var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                                    r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)
+                                    .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync();
+                                Assert.Equal(new long?[] { 1, 2 }, receipts);
+                                Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE_HTTPS ID=R-121 NORMAL_FUSE_G2 EXACT_CIPHERTEXT={rows.Sum(r => r.ReservedCiphertextBytes)} REMAINING={spareCipherByte} EXACT_RECEIPTS");
+                            }
                             if (generation == 2 && resolvedStreams)
                             {
                                 var g3Cap = await client.ReadPrivateDifferentialWriteCapabilityAsync(session, volume, login.Token, target.File, resolvedScope: true);
@@ -5461,7 +5541,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
                         V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
                 app.MapNormalResolvedSequentialStreams(deployment, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
-                    writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
+                    writerDrain: sharedDrain, writeLimits: finalByteLimits, initialOverlayLimits: new V8InitialOverlayWriteLimits(
                         V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
             }
             if (volumeInitialContinuation)
