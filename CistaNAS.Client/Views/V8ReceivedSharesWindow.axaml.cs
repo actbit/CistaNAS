@@ -27,6 +27,7 @@ public partial class V8ReceivedSharesWindow : Window
     private Guid _slotId;
     private Guid _deployment;
     private bool _busy;
+    private V8CertifiedRecipientVolume? _pendingRevoke;
 
     public V8ReceivedSharesWindow()
     {
@@ -167,8 +168,41 @@ public partial class V8ReceivedSharesWindow : Window
         _certifiedVolume = verified;
         _certifiedOwner = trusted;
         FilePanel.IsVisible = true;
+        PrepareRevoke.IsVisible = model.CanRevokeReceivedVolume;
         Status.Text = "共有情報の署名を照合しました。";
         VerifiedSummary.Text = $"署名照合済み（未解錠）\nボリューム ID: {verified.VolumeId:D}\n所有者 ID: {verified.OwnerId}\n鍵の世代: {verified.KeyEpoch}";
+    });
+
+    private void PrepareRevokeClick(object? sender, RoutedEventArgs e)
+    {
+        if (_busy || !Current || _model?.CanRevokeReceivedVolume != true || _certifiedVolume is not { } volume) return;
+        _pendingRevoke = volume;
+        RevokeConfirmText.Text = $"受領ボリューム {volume.VolumeId:D}（所有者: {volume.OwnerId}）をこのスロットから解除します。所有者のファイルや他の共有先は削除されません。再取得には新しい共有が必要です。";
+        RevokeConfirmPanel.IsVisible = true;
+    }
+
+    private void CancelRevokeClick(object? sender, RoutedEventArgs e) => ClearRevoke();
+
+    private void ClearRevoke()
+    {
+        _pendingRevoke = null;
+        RevokeConfirmPanel.IsVisible = false;
+        RevokeConfirmText.Text = "";
+    }
+
+    private async void ConfirmRevokeClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
+    {
+        if (_model is not { } model || _certifiedVolume is not { } volume || _certifiedOwner is not { } owner
+            || _pendingRevoke != volume || !model.CanRevokeReceivedVolume) return;
+        ClearRevoke();
+        // Stop video, previews and transient keys before sending a removal.
+        InvalidateCertifiedFiles();
+        bool removed = await model.RevokeCertifiedVolumeAsync(volume, owner, _stop);
+        if (!Current || !ReferenceEquals(_model, model)) return;
+        await LoadAsync(model, volume.SlotId, 0);
+        if (!Current || !ReferenceEquals(_model, model)) return;
+        Status.Text = removed ? "受領共有を解除しました。所有者のファイルは削除されていません。"
+            : "解除を確認できませんでした。受信候補を更新して確認してください。";
     });
 
     private async Task RunAsync(Func<Task> action)

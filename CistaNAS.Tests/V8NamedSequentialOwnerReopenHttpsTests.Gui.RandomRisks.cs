@@ -64,17 +64,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     // with a separate ordinary authenticated login, not another handle
     // sharing the primary projection. Both bind the same G1 before either flush.
     private static async Task ExerciseNativeConcurrentRisksAsync(string primary, int iteration,
-        Func<Func<string, Task>, Task> withPeer)
+        Func<Func<string, Task>, bool, Task> withPeer)
     {
         int[] ids = [68, 69];
         if (iteration == 1)
         {
-            await withPeer(peer =>
+            foreach (int id in ids)
             {
-                foreach (int id in ids)
+                string name = $"risk-random-{id:D3}.bin";
+                string a = Path.Combine(primary, name);
+                await withPeer(peer =>
                 {
-                    string name = $"risk-random-{id:D3}.bin";
-                    string a = Path.Combine(primary, name), b = Path.Combine(peer, name);
+                    string b = Path.Combine(peer, name);
                     byte[] initial = NativeConcurrentOracle(id, 1), winning = NativeConcurrentOracle(id, 2);
                     Assert.Equal(initial, File.ReadAllBytes(a));
                     Assert.Equal(initial, File.ReadAllBytes(b));
@@ -92,11 +93,24 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (id == 68) { loser.Dispose(); winner.Dispose(); }
                     else { winner.Dispose(); loser.Dispose(); }
                     Assert.Equal(winning, File.ReadAllBytes(a));
-                    Assert.Equal(winning, File.ReadAllBytes(b));
-                    Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT ID=R-{id:D3} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA={Convert.ToHexString(SHA256.HashData(winning))}");
-                }
-                return Task.CompletedTask;
-            });
+                    // FUSE permits a fresh read after the explicit failed flush.
+                    // Windows intentionally latches a close-failure and refuses
+                    // all future opens until detached; the helper verifies that
+                    // status instead of expecting reads through the failed mount.
+                    if (!OperatingSystem.IsWindows()) Assert.Equal(winning, File.ReadAllBytes(b));
+                    return Task.CompletedTask;
+                }, true);
+                // A genuinely new login/mount must be able to read the winner
+                // after the loser has been detached. Do not reopen the failed
+                // Windows instance or bypass its close-failure latch.
+                byte[] confirmed = NativeConcurrentOracle(id, 2);
+                await withPeer(peer =>
+                {
+                    Assert.Equal(confirmed, File.ReadAllBytes(Path.Combine(peer, name)));
+                    return Task.CompletedTask;
+                }, false);
+                Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT ID=R-{id:D3} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA={Convert.ToHexString(SHA256.HashData(confirmed))} FRESH_PEER_REMOUNT");
+            }
         }
         foreach (int id in ids)
         {

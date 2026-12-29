@@ -301,6 +301,19 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     {
         if (method == HttpMethod.Put && path == Path) return true;
         if (method == HttpMethod.Post && path == ReceiverSlotsPath) return true;
+        if (method == HttpMethod.Delete && path.StartsWith(ReceiverSlotsPath + "/", StringComparison.Ordinal))
+        {
+            // Only the exact recipient attachment route and one positive epoch.
+            // This does not enable arbitrary volume, file, slot or owner deletion.
+            string[] query = path[(ReceiverSlotsPath.Length + 1)..].Split('?');
+            if (query.Length != 2 || !query[1].StartsWith("epoch=", StringComparison.Ordinal)) return false;
+            string[] target = query[0].Split('/');
+            return target.Length == 3 && target[1] == "volumes"
+                && Guid.TryParseExact(target[0], "D", out var targetSlot) && targetSlot != Guid.Empty
+                && Guid.TryParseExact(target[2], "D", out var targetVolume) && targetVolume != Guid.Empty
+                && int.TryParse(query[1][6..], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int epoch) && epoch > 0;
+        }
         if (method != HttpMethod.Put || !path.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
         string[] parts = path[OwnerVolumesPath.Length..].Split('/');
         return parts.Length == 3 && parts[1] == "recipients" && Guid.TryParseExact(parts[0], "D", out var volume) && volume != Guid.Empty

@@ -25,6 +25,14 @@
             <TextBlock x:Name="Status" TextWrapping="Wrap" />
             <SelectableTextBlock x:Name="VerifiedSummary" TextWrapping="Wrap" />
             <StackPanel x:Name="FilePanel" IsVisible="False" Spacing="8">
+                <Button x:Name="PrepareRevoke" Content="この受領共有を解除…" Click="PrepareRevokeClick" IsVisible="False" />
+                <StackPanel x:Name="RevokeConfirmPanel" IsVisible="False" Spacing="6">
+                    <TextBlock x:Name="RevokeConfirmText" TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ConfirmRevoke" Content="受領共有の解除を確定" Click="ConfirmRevokeClick" />
+                        <Button Content="キャンセル" Click="CancelRevokeClick" />
+                    </StackPanel>
+                </StackPanel>
                 <TextBlock TextWrapping="Wrap" Text="ファイル候補を選び、受け取りパスワードを入力すると、所有者署名を確認した世代を表示できます (UTF-8 64 KiB、PNG/JPEG 8 MiB まで)。動画は自己完結した MP4 (H.264/AAC) のみ対応します。書き込みやマウントはできません。" />
                 <TextBox x:Name="NamespacePassword" MaxLength="256" PasswordChar="●" IsUndoEnabled="False"
                          PlaceholderText="ファイル名を確認する受け取り専用パスワード" />

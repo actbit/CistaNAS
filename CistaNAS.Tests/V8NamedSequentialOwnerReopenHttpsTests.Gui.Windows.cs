@@ -72,7 +72,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     }
 
     private static async Task WithSeparateWindowsMountAsync(GuiMountFixture fixture, Func<HttpMessageHandler> createHandler,
-        Func<string, Task> exercise)
+        Func<string, Task> exercise, bool expectCloseFailure)
     {
         var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         string letter = Enumerable.Range('T', 'Z' - 'T' + 1).Reverse()
@@ -91,10 +91,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         string mountKey = "qa-concurrent-native-peer";
         try
         {
-            await service.MountV8OwnerWritableAsync(mountKey, letter + ":", client, identity, owner, volume,
+            var observation = await service.MountV8OwnerWritableAsync(mountKey, letter + ":", client, identity, owner, volume,
                 identity.Enrollment!.Card, fixture.VolumePassword, fixture.CommunicationPassword, login.Token);
             Assert.Equal("CistaNAS V8", new DriveInfo(letter).VolumeLabel);
             await exercise(mount);
+            if (expectCloseFailure)
+            {
+                await observation.CloseFailure.WaitAsync(TimeSpan.FromSeconds(10), fixture.Stop);
+                Assert.True(observation.CloseFailure.IsCompletedSuccessfully);
+                // The failed mount must actually surface its fail-closed state.
+                Console.WriteLine("V8_RISK_NATIVE_CONCURRENT_WINDOWS_CLOSE_FAILURE_SIGNAL");
+            }
+            else Assert.False(observation.CloseFailure.IsCompleted);
         }
         finally
         {
@@ -237,7 +245,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         : $"V8_PG_NORMAL_GUI_NATIVE_G1_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
                 if (riskRandom && NativeConcurrentRiskRequested)
-                    await ExerciseNativeConcurrentRisksAsync(mount, iteration, exercise => WithSeparateWindowsMountAsync(fixture, CreateHandler, exercise));
+                    await ExerciseNativeConcurrentRisksAsync(mount, iteration, (exercise, failed) => WithSeparateWindowsMountAsync(fixture, CreateHandler, exercise, failed));
                 else if (riskRandom) ExerciseNativeRandomRisks(mount, iteration);
                 if (riskBoundaries)
                 {

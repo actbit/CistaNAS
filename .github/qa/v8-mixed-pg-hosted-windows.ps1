@@ -257,8 +257,9 @@ try {
             $risk, $ordinals = $pair.Split(':')
             if ($report -notmatch "(?m)V8_RISK_RANDOM_CHANGED ID=R-$risk ORDINALS=$ordinals(?:&#xD;|\r)?$") { throw "Missing handle changed ordinal $risk" }
         }
+        if ([regex]::Matches($mixedGui, 'V8_RISK_NATIVE_CONCURRENT_WINDOWS_CLOSE_FAILURE_SIGNAL').Count -ne 2) { throw "Missing both actual close-failure signals" }
         foreach ($risk in @('068','069')) {
-            if ($mixedGui -notmatch "V8_RISK_NATIVE_CONCURRENT ID=R-$risk TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA=[0-9A-F]{64}") { throw "Missing native conflict $risk" }
+            if ($mixedGui -notmatch "V8_RISK_NATIVE_CONCURRENT ID=R-$risk TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA=[0-9A-F]{64} FRESH_PEER_REMOUNT") { throw "Missing native conflict $risk" }
             if (-not $report.Contains("V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-$risk EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION")) { throw "Missing restored conflict $risk" }
         }
     }

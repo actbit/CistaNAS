@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,8 @@ jobs:
       matrix:
         profile: ${{ fromJSON(github.ref == 'refs/heads/test/v8-risk-db-faults-combined' && '["sqlite-faults-combined","pg-readonly","pg-postcommit","s3-capacity"]' || '["original"]') }}
     env:
-      QA_REF: ${{ matrix.profile == 'original' && github.ref || format('refs/heads/test/v8-risk-{0}', matrix.profile) }}
+      QA_REF: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && 'refs/heads/test/v8-risk-s3-capacity' || (matrix.profile == 'original' && github.ref || format('refs/heads/test/v8-risk-{0}', matrix.profile)) }}
+      CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && '1' || '0' }}
     # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
     runs-on: ubuntu-24.04
     timeout-minutes: 200
@@ -457,6 +458,9 @@ jobs:
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-token-expiry ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_TOKEN_EXPIRY=1
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-recipient-revoke-pg ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_RECIPIENT_REVOKE=1
           fi
           df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
@@ -498,8 +502,16 @@ jobs:
             grep -E 'V8_RISK_COMMIT_CRASH_BARRIER SAVE=[0-9a-f]{32} SOURCE=1048617 STAGED=2 DB_G1 UNCOMMITTED' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_COMMIT_CRASH_ATOMIC G[12] EXACT_RECEIPT_STATE STAGED=2 REAL_PROCESS_EXIT' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_COMMIT_CRASH_INDEPENDENT G1=[0-9A-F]{64} CURRENT_G[12]=[0-9A-F]{64} PRIOR_KEYS=[0-9]+ NEW_KEYS=[0-9]+ WRITER_RETAINED' artifacts/test-results/pg-stock-gib-native.trx
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-recipient-revoke-pg ]]; then
+            grep -F 'V8_RISK_RECIPIENT_REVOKE_BROWSER CONFIRM_CANCEL_NO_DELETE CONFIRM_HTTP204 EXACT_ONE_DELETE PREVIEW_AND_NAMESPACE_CLEARED' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_RECIPIENT_REVOKE_PG ID=R-177 REAL_HTTPS_PG_S3 BROWSER_DELETE_TYPED_REPLAY_TWICE OLD_HANDLE_404 QUOTA_ONCE OBJECTS_SHA=[0-9A-F]{64} OWNER_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_RECIPIENT_REVOKE_PG INDEPENDENT_RESTORE REVOKED_SLOT_DENIED ORIGINAL_SLOT_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-capacity ]]; then
             grep -E 'V8_RISK_S3_CAPACITY ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP=[0-9]+/[0-9]+ OLD_G1 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA=[0-9A-F]{64} OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+            if [[ "$CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL" == 1 ]]; then
+              grep -E 'V8_RISK_S3_CAPACITY_INITIAL ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP=[0-9]+/[0-9]+ NO_DESCRIPTOR_NO_NAME_HTTP404 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA=[0-9A-F]{64} OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+              grep -F 'V8_RISK_S3_CAPACITY_INITIAL EXACT_CIPHERTEXT_RETRY G1_ONE_DESCRIPTOR_ONE_NAME_ONE_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
+            fi
             grep -E 'V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2_AND_CURRENT_G3' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$QA_REF" != refs/heads/test/v8-risk-native-random && "$QA_REF" != refs/heads/test/v8-risk-native-truncate && "$QA_REF" != refs/heads/test/v8-risk-native-handles && "$QA_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$QA_REF" != refs/heads/test/v8-risk-native-identical && "$QA_REF" != refs/heads/test/v8-risk-native-open-move && "$QA_REF" != refs/heads/test/v8-risk-native-conflict && "$QA_REF" != refs/heads/test/v7-risk-native-boundaries && "$QA_REF" != refs/heads/test/v8-risk-malformed-http && "$QA_REF" != refs/heads/test/v8-risk-replay-http && "$QA_REF" != refs/heads/test/v8-risk-interruption-http && "$QA_REF" != refs/heads/test/v8-risk-communication-combined && "$QA_REF" != refs/heads/test/v8-risk-concurrent-read && "$QA_REF" != refs/heads/test/v8-risk-owner-read-lease && "$QA_REF" != refs/heads/test/v8-risk-root-boundary && "$QA_REF" != refs/heads/test/v8-risk-ordinal-order && "$QA_REF" != refs/heads/test/v8-risk-ordinal-digest-pg && "$QA_REF" != refs/heads/test/v8-risk-capacity-race && "$QA_REF" != refs/heads/test/v8-risk-stock-s3 ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
@@ -623,7 +635,7 @@ jobs:
               grep -E "V8_RISK_RANDOM_CHANGED ID=R-${pair%:*} ORDINALS=${pair#*:}$" artifacts/test-results/pg-stock-gib-native.trx
             done
             for risk in 068 069; do
-              grep -E "V8_RISK_NATIVE_CONCURRENT ID=R-${risk} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA=[0-9A-F]{64}" artifacts/test-results/pg-mixed-linux-native-gui.trx
+              grep -E "V8_RISK_NATIVE_CONCURRENT ID=R-${risk} TWO_NATIVE_MOUNTS TWO_DIRTY_G1 WINNER_G2 LOSER_FLUSH_IO_ERROR FULL_SHA=[0-9A-F]{64} FRESH_PEER_REMOUNT" artifacts/test-results/pg-mixed-linux-native-gui.trx
               grep -F "V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-${risk} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION" artifacts/test-results/pg-stock-gib-native.trx
             done
           fi

@@ -2587,6 +2587,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #endif
 #if CISTANAS_PG_BROWSER_QA
                         (Guid VolumeId, Guid SlotId) browserCreation = default;
+                        Guid? revokedBrowserSlot = null;
 #endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
@@ -2757,6 +2758,93 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
                                     enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
                                     Assert.IsType<V8IdentityEnrollment>(newEnrollment).Card, newRecipientLogin, newRecipientSecret, dynamicStop);
+                                if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_REVOKE") == "1")
+                                {
+                                    // A second slot for the same verified user and existing browser file;
+                                    // retain the original browser grant to prove independent visibility.
+                                    var receiverEnrollment = Assert.IsType<V8IdentityEnrollment>(newEnrollment);
+                                    var receiverPin = new V8SlotSignerPin(newRecipient, receiverEnrollment.Card.Fingerprint);
+                                    Guid revokeSlot = Guid.NewGuid();
+                                    byte[] slotPassword = "synthetic PG revoke-only slot"u8.ToArray();
+                                    try
+                                    {
+                                        byte[] salt = V8SlotIdentity.CreateSalt();
+                                        byte[] slotPublic = V8SlotIdentity.DerivePublicKey(slotPassword, salt, 1, revokeSlot, newRecipient);
+                                        var policy = new V8SlotPolicy(deployment, revokeSlot, newRecipient, SHA256.HashData(slotPublic), salt, 1, 1, 1, [pin]);
+                                        var policyProof = V8CommunicationIdentity.SignPolicy(newRecipientSecret, receiverEnrollment.Salt,
+                                            receiverEnrollment.DerivationVersion, deployment, receiverPin, policy);
+                                        using var receiver = new CistaNasV8SigningIdentityClient(origin,
+                                            await DynamicLogin(newRecipient, newRecipientLogin), DynamicTrust());
+                                        var binding = receiver.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(dynamicStop)), deployment, receiverPin);
+                                        Assert.Equal(V8ReceiverSlotCreation.Created, await receiver.CreateReceiverSlotAsync(binding,
+                                            new V8ReceiverSlotRegistration(policy, policyProof.Signature, slotPublic, policyProof.UserSet), dynamicStop));
+                                        var slot = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(binding, revokeSlot, dynamicStop));
+                                        var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(await dynamicClient.ReadShareTargetAsync(dynamicOwner, revokeSlot, receiverPin, dynamicStop));
+                                        var ownerVolume = Assert.IsType<V8OwnOwnerVolume>(await dynamicClient.ReadOwnOwnerVolumeAsync(dynamicOwner, browserCreation.VolumeId, dynamicStop));
+                                        var delivery = dynamicClient.PreparePasswordOwnerDelivery(dynamicOwner, browserCreation.VolumeId,
+                                            ownerVolume, target, stockVolumePassword, phrase, dynamicStop);
+                                        Assert.Equal(V8OwnerDeliveryResult.Shared, await dynamicClient.SendOwnerDeliveryAsync(dynamicOwner, delivery, dynamicStop));
+                                        var share = new V8SlotGroupKeyScope(deployment, revokeSlot, browserCreation.VolumeId, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
+                                        var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await receiver.ReadReceivedKeyAsync(binding, share, slot, pin, dynamicStop));
+                                        var selected = Assert.Single(Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedFileHintPage>(
+                                            await receiver.ListReceivedFileHintsAsync(binding, received, dynamicStop, ct: dynamicStop)).Items);
+                                        var file = new V8FileDekContext(deployment, browserCreation.VolumeId, selected.FileId, 1);
+                                        var selectedScope = new V8PinnedReadScope(file, selected.ContentGeneration);
+                                        using var held = await receiver.OpenDeliveredRecipientFileAsync(binding, received, selected,
+                                            selectedScope, slotPassword, dynamicStop, dynamicStop, allowAuthenticatedRamCache: false);
+                                        Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(held, dynamicStop));
+                                        var originalKeys = (await secondWriterObjects.ListAsync(null, dynamicStop)).Order(StringComparer.Ordinal).ToArray();
+                                        async Task<string> PhysicalDigest()
+                                        {
+                                            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                            foreach (string key in originalKeys)
+                                            {
+                                                hash.AppendData(System.Text.Encoding.UTF8.GetBytes(key));
+                                                byte[] body = Assert.IsType<byte[]>(await secondWriterObjects.ReadAsync(key, dynamicStop));
+                                                hash.AppendData(SHA256.HashData(body));
+                                            }
+                                            return Convert.ToHexString(hash.GetHashAndReset());
+                                        }
+                                        string originalDigest = await PhysicalDigest();
+                                        Assert.Equal(1, await competingDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == revokeSlot).Select(x => x.VolumeCount).SingleAsync(dynamicStop));
+                                        using var other = new HttpClient(DynamicTrust()) { BaseAddress = origin };
+                                        other.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", dynamicToken);
+                                        string revokeRoute = $"/api/v8/receiver-slots/{revokeSlot:D}/volumes/{browserCreation.VolumeId:D}?epoch=1";
+                                        using (var denied = await other.DeleteAsync(revokeRoute, dynamicStop)) Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                                        await V8StockPgBrowserQualification.RevokeAsync(origin,
+                                            Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
+                                            browserCreation.VolumeId, revokeSlot, enrollment.Card, receiverEnrollment.Card,
+                                            newRecipientLogin, System.Text.Encoding.UTF8.GetString(slotPassword), dynamicStop);
+                                        // The browser performed the first user-confirmed revoke. A
+                                        // previously verified typed request remains idempotent.
+                                        Assert.True(await receiver.RevokeReceivedVolumeAsync(binding, received, dynamicStop, dynamicStop));
+                                        Assert.True(await receiver.RevokeReceivedVolumeAsync(binding, received, dynamicStop, dynamicStop));
+                                        Assert.Equal(0, await competingDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == revokeSlot).Select(x => x.VolumeCount).SingleAsync(dynamicStop));
+                                        var revoked = await competingDb.Set<V8SlotVolume>().AsNoTracking().SingleAsync(x => x.SlotId == revokeSlot && x.VolumeId == browserCreation.VolumeId, dynamicStop);
+                                        Assert.True(revoked.IsRevoked); Assert.Null(revoked.SignedEnvelope);
+                                        Assert.Null(await receiver.ReadReceivedKeyAsync(binding, share, slot, pin, dynamicStop));
+                                        byte[] untouched = Enumerable.Repeat((byte)0xA6, 64).ToArray(), deniedBytes = untouched.ToArray();
+                                        var deniedRead = await Assert.ThrowsAsync<HttpRequestException>(async () => { _ = await held.ReadAsync(0, deniedBytes, dynamicStop); });
+                                        Assert.Equal(HttpStatusCode.NotFound, deniedRead.StatusCode); Assert.Equal(untouched, deniedBytes);
+                                        Assert.Equal(originalKeys, (await secondWriterObjects.ListAsync(null, dynamicStop)).Order(StringComparer.Ordinal).ToArray());
+                                        Assert.Equal(originalDigest, await PhysicalDigest());
+                                        using var ownerOpened = V8OwnerPasswordBootstrap.Open(ownerVolume.Scope, ownerVolume.PasswordWrap, stockVolumePassword);
+                                        byte[] ownerKey = ownerOpened.Borrow().ToArray();
+                                        try
+                                        {
+                                            var revokeOwnerListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                                enrollment.Card, browserCreation.VolumeId, 1, ownerKey, dynamicStop, 1, dynamicStop));
+                                            using var ownerReader = await dynamicClient.OpenVerifiedOwnerPinnedFileAsync(dynamicOwner, selectedScope,
+                                                Assert.Single(revokeOwnerListing.Entries).VerifiedMetadata!, ownerKey, dynamicStop, dynamicStop);
+                                            Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(ownerReader, dynamicStop));
+                                        }
+                                        finally { CryptographicOperations.ZeroMemory(ownerKey); }
+                                        revokedBrowserSlot = revokeSlot;
+                                        Console.WriteLine($"V8_RISK_RECIPIENT_REVOKE_PG ID=R-177 REAL_HTTPS_PG_S3 BROWSER_DELETE_TYPED_REPLAY_TWICE OLD_HANDLE_404 QUOTA_ONCE OBJECTS_SHA={originalDigest} OWNER_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                                    }
+                                    finally { CryptographicOperations.ZeroMemory(slotPassword); }
+                                }
+
 #endif
                                 // Exercise the same normal application upload path for many
                                 // distinct files on the signed volume, not directory-only
@@ -3064,6 +3152,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }, dynamicStop);
                             Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(browserRestoredReader, dynamicStop));
                             Console.WriteLine($"V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                            if (revokedBrowserSlot is Guid removed)
+                            {
+                                var revoked = await dynamicDb.Set<V8SlotVolume>().AsNoTracking().SingleAsync(x =>
+                                    x.SlotId == removed && x.VolumeId == browserCreation.VolumeId, dynamicStop);
+                                Assert.True(revoked.IsRevoked); Assert.Null(revoked.SignedEnvelope);
+                                Assert.Equal(0, await dynamicDb.V8VolumeSlots.AsNoTracking().Where(x => x.SlotId == removed).Select(x => x.VolumeCount).SingleAsync(dynamicStop));
+                                Assert.Null(await new V8VolumeSlotRegistry(dynamicDb).ReadEnvelopeAsync(deployment,
+                                    newRecipient, removed, browserCreation.VolumeId, 1, dynamicStop));
+                                Console.WriteLine($"V8_RISK_RECIPIENT_REVOKE_PG INDEPENDENT_RESTORE REVOKED_SLOT_DENIED ORIGINAL_SLOT_FULL_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                            }
+
                         }
                         finally { CryptographicOperations.ZeroMemory(browserSlotPassword); CryptographicOperations.ZeroMemory(browserRecipientKey); }
 #endif

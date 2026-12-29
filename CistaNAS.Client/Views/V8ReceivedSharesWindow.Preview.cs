@@ -35,6 +35,8 @@ public partial class V8ReceivedSharesWindow
     private void InvalidateCertifiedFiles()
     {
         ++_fileRevision;
+        ClearRevoke();
+        PrepareRevoke.IsVisible = false;
         _certifiedVolume = null;
         _minimumNamespaceRevision = 0;
         NamespacePassword.Text = "";

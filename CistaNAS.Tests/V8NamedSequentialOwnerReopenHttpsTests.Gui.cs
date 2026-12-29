@@ -400,7 +400,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine($"{marker} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
                 if (riskRandom && NativeConcurrentRiskRequested)
-                    await ExerciseNativeConcurrentRisksAsync(mount.FullName, iteration, exercise => WithSeparateLinuxMountAsync(fixture, exercise));
+                    await ExerciseNativeConcurrentRisksAsync(mount.FullName, iteration, (exercise, _) => WithSeparateLinuxMountAsync(fixture, exercise));
                 else if (riskRandom) ExerciseNativeRandomRisks(mount.FullName, iteration);
                 if (riskBoundaries)
                 {
