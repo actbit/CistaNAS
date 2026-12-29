@@ -1334,6 +1334,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Empty((await actualV8.ListAsync(null, liveRead.Token)).Intersect(history.Keys, StringComparer.Ordinal));
                                     if (V8StockPgNativeGuiQualification.NativeOpenMoveRequested)
                                         Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-random-041.bin");
+                                    if (V8StockPgNativeGuiQualification.NativeMoveSaveRequested)
+                                        Assert.DoesNotContain(names.Entries, e => e.RelativePath == "risk-random-074.bin");
                                     foreach (int risk in V8StockPgNativeGuiQualification.NativeRandomIds)
                                     {
                                         var item = Assert.Single(names.Entries, e => e.RelativePath == V8StockPgNativeGuiQualification.NativeRandomName(risk));
@@ -1407,7 +1409,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 Assert.Equal(V8SequentialStagingService.ObjectKey(g2, retained.Ordinal), retained.Key);
                                             Console.WriteLine($"V8_RISK_SAME_BYTES_PHYSICAL_DELTA NEW_OBJECTS=1 NEW_CIPHERTEXT_BYTES={rewritten.Length} PRIOR_BODY_RETAINED");
                                         }
-                                        if (risk is 68 or 69)
+                                        if (risk is 68 or 69 or 74 or 75)
                                         {
                                             var admitted = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
@@ -1418,12 +1420,50 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                                 .Where(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == target.File.FileId)
                                                 .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync(liveRead.Token);
                                             Assert.Equal(new long?[] { 1, 2, 3 }, receipts);
-                                            Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-{risk:D3} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION");
+                                            if (risk == 75)
+                                            {
+                                                // The independent post-unlink pair must also contain the
+                                                // terminal original descriptor and every encrypted byte.
+                                                var terminal = await independent.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
+                                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume, liveRead.Token);
+                                                Assert.NotEqual(target.File.FileId, terminal.FileId);
+                                                Assert.Equal(1L, terminal.ObservedContentGeneration);
+                                                Assert.DoesNotContain(names.Entries, e => e.FileScope?.File.FileId == terminal.FileId);
+                                                var oldFile = target.File with { FileId = terminal.FileId };
+                                                var oldDescriptor = await independent.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId, liveRead.Token);
+                                                Assert.Equal(1L, oldDescriptor.Generation);
+                                                var oldReceipt = await independent.Set<V8SaveOperationReceipt>().AsNoTracking()
+                                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId, liveRead.Token);
+                                                Assert.Equal(1L, oldReceipt.CompletedGeneration);
+                                                var oldAdmission = await independent.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                                    .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId, liveRead.Token);
+                                                Assert.Equal(0L, oldAdmission.ExpectedGeneration);
+                                                Assert.NotNull(oldAdmission.ReadyCommitSha256);
+                                                Assert.Empty(await independent.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
+                                                    r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId).ToArrayAsync(liveRead.Token));
+                                                Assert.Empty(await independent.Set<V8DeltaDraftRecord>().AsNoTracking().Where(r =>
+                                                    r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId).ToArrayAsync(liveRead.Token));
+                                                Assert.Empty(await independent.Set<V8DeltaOverlayPageRecord>().AsNoTracking().Where(r =>
+                                                    r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId).ToArrayAsync(liveRead.Token));
+                                                var oldOrdinals = await independent.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
+                                                    r.DeploymentId == deployment && r.VolumeId == nativeVolume && r.FileId == terminal.FileId).ToArrayAsync(liveRead.Token);
+                                                Assert.Equal(3, oldOrdinals.Length);
+                                                Assert.All(oldOrdinals, r => Assert.Equal(oldAdmission.SaveId, r.SaveId));
+                                                var oldProof = Assert.IsType<V8SequentialCommitIntent>(await V8SequentialCommittedReadService.ValidateCommittedAsync(
+                                                    independent, oldDescriptor, oldReceipt, new(oldFile, 1), pin, enrollment.Card, liveRead.Token,
+                                                    allowNamed: true, allowTerminalUnlink: true));
+                                                await VerifyRandomSequential(oldProof.Reservation, oldProof.EncryptedMetadata, oldProof.Dek, oldProof.Objects, 75, 1, terminalOld: true);
+                                                Console.WriteLine("V8_RISK_NATIVE_DELETE_SAVE_RESTORED ID=R-075 DISTINCT_FILE_IDS OLD_TOMBSTONE_EXACT_G1 NEW_EXACT_G1_G2_G3 NO_STALE_ADMISSION");
+                                            }
+                                            else if (risk == 74)
+                                                Console.WriteLine("V8_RISK_NATIVE_MOVE_SAVE_RESTORED ID=R-074 SAME_ID EXACT_G1_G2_G3_RECEIPTS NEW_NAME_ONLY");
+                                            else Console.WriteLine($"V8_RISK_NATIVE_CONCURRENT_RESTORED ID=R-{risk:D3} EXACT_G1_G2_G3_RECEIPTS NO_LOSER_ADMISSION");
                                         }
                                         Console.WriteLine($"V8_RISK_RANDOM_CHANGED ID=R-{risk:D3} ORDINALS={string.Join(",", changed)}");
                                     }
                                     async Task VerifyRandomSequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek,
-                                        IReadOnlyList<V8SequentialObject> objects, int risk, int generation)
+                                        IReadOnlyList<V8SequentialObject> objects, int risk, int generation, bool terminalOld = false)
                                     {
                                         var layout = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, group,
                                             objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
@@ -1434,11 +1474,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                             byte[] body = Assert.IsType<byte[]>(await provider.ReadAsync(key, ct));
                                             body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                                         }, liveRead.Token);
-                                        await VerifyRandomReader(reader, risk, generation);
+                                        await VerifyRandomReader(reader, risk, generation, terminalOld);
                                     }
-                                    async Task VerifyRandomReader(V8PinnedFileReader reader, int risk, int generation)
+                                    async Task VerifyRandomReader(V8PinnedFileReader reader, int risk, int generation, bool terminalOld = false)
                                     {
-                                        byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(risk, generation);
+                                        byte[] oracle = V8StockPgNativeGuiQualification.NativeRandomOracle(terminalOld ? 175 : risk, generation);
                                         Assert.Equal(oracle.LongLength, reader.Length);
                                         if (oracle.Length == 0)
                                             Assert.True(await reader.MatchesVerifiedChunkAsync(0, ReadOnlyMemory<byte>.Empty, liveRead.Token));
@@ -1449,7 +1489,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                             Assert.InRange(n, 1, read.Length - at); at += n;
                                         }
                                         Assert.Equal(oracle, read);
-                                        Console.WriteLine($"V8_RISK_RANDOM_RESTORED ID=R-{risk:D3} GENERATION={generation} BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))}");
+                                        if (terminalOld) Console.WriteLine($"V8_RISK_NATIVE_DELETE_SAVE_OLD_RESTORED ID=R-075 GENERATION=1 BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))}");
+                                        else Console.WriteLine($"V8_RISK_RANDOM_RESTORED ID=R-{risk:D3} GENERATION={generation} BYTES={read.Length} SHA={Convert.ToHexString(SHA256.HashData(read))}");
                                     }
                                 }
                                 var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
