@@ -49,7 +49,7 @@ def main():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     require(set(manifest) == {"general", "sequential-a", "sequential-b", "multi"}, "Invalid storage shard inventory")
     expected_files = [name for reports in manifest.values() for name in reports]
-    require(len(expected_files) == len(set(expected_files)) == 32, "Expected 32 unique storage reports")
+    require(len(expected_files) == len(set(expected_files)) == 33, "Expected 33 unique storage reports")
     expected_shards = {f"storage-test-results-shard-{shard}" for shard in manifest}
     require({path.name for path in source.iterdir()} == expected_shards, "Missing or unexpected shard artifacts")
     files = []
@@ -66,7 +66,7 @@ def main():
     require(not any(target.iterdir()), "Combined report destination must be empty")
     for path in files:
         shutil.copy2(path, target / path.name)
-    print("STORAGE_ALL_SHARDS EXACT_REPORTS=32 EXECUTION_VERIFIED")
+    print("STORAGE_ALL_SHARDS EXACT_REPORTS=33 EXECUTION_VERIFIED")
 
 
 if __name__ == "__main__":
