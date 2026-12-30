@@ -62,6 +62,10 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         if (generation == 2) bytes[index == 0 ? 12345 : 1048576 + 77] ^= 0xff;
         return bytes;
     }
+    internal Guid? ChangedCapVolume { get; private set; }
+    internal static bool ChangedCapRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_CHANGED_CAP") == "1";
+    private readonly Dictionary<int, (V8PinnedReadScope G1, V8PinnedReadScope G2, V8PinnedReadScope G3, Guid G2Save)> _changedCap = [];
+
     internal static bool AuthRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_AUTHORIZATION") == "1";
     internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
     private V8FileDekContext? _malformedTarget;
@@ -314,6 +318,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             await VerifyBoundaryQualificationAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
         if (CrossVolumeRequested)
             await VerifyCrossVolumeAsync(api, origin, trust, pin, enrollment, volumePassword, phrase, ct);
+        if (ChangedCapRequested)
+            await VerifyChangedCapAsync(secondV8, secondSession, enrollment, volumePassword, phrase, ct);
         if (NamedInitialRecoveryRequested)
         {
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
@@ -2614,6 +2620,172 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private static string ChangedCapName(int count) => $"changed-cap-{count}.bin";
+    private static byte[] ChangedCapOracle(int count, int generation)
+    {
+        byte[] bytes = new byte[LargeLength];
+        PatternSource.Fill(bytes, 0, 140 + count, Math.Min(generation, 2));
+        if (generation == 3)
+            for (int ordinal = 0; ordinal < count; ordinal++) bytes[ordinal * 1048576 + 17] ^= 0xa6;
+        return bytes;
+    }
+    private async Task VerifyChangedCapAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession session,
+        V8IdentityEnrollment enrollment, byte[] password, byte[] phrase, CancellationToken ct)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        var id = Guid.NewGuid();
+        var draftVolume = client.PrepareSignedOwnerVolume(session, id, password, phrase);
+        Assert.Equal(V8OwnerVolumeCreation.Created, await client.CreateSignedOwnerVolumeAsync(session, draftVolume, ct));
+        var volume = await client.ConfirmCreatedSignedOwnerVolumeAsync(session, draftVolume, ct);
+        ChangedCapVolume = id;
+        using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, password);
+        byte[] group = unlocked.Borrow().ToArray();
+        try
+        {
+            foreach (int count in new[] { 15, 16 })
+            {
+                string name = ChangedCapName(count);
+                byte[] g1bytes = ChangedCapOracle(count, 1), g2bytes = ChangedCapOracle(count, 2), g3bytes = ChangedCapOracle(count, 3);
+                using var g1Draft = await client.PrepareNormalOwnerStreamAsync(session, volume, enrollment.Card, name, LargeLength,
+                    null, null, 0, password, phrase, ct, ct);
+                using var g1Input = new MemoryStream(g1bytes, writable: false);
+                var g1 = await g1Draft.SaveAsync(g1Input, ct);
+                using var g2Draft = await client.PrepareNormalOwnerStreamAsync(session, volume, enrollment.Card, name, LargeLength,
+                    name, g1, 0, password, phrase, ct, ct);
+                using var g2Input = new MemoryStream(g2bytes, writable: false);
+                var g2 = await g2Draft.SaveAsync(g2Input, ct);
+                Assert.Equal(g1.File, g2.File); Assert.Equal(2, g2.ContentGeneration);
+                var names = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                    enrollment.Card, id, 1, group, ct, 0, ct));
+                var entry = Assert.Single(names.Entries, e => e.RelativePath == name);
+                Assert.Equal(g2, entry.FileScope);
+                var cap = Assert.IsType<V8PrivateDifferentialWriteCapability>(await client.ReadPrivateDifferentialWriteCapabilityAsync(
+                    session, id, ct, g2.File, resolvedScope: true));
+                Assert.Equal(16, cap.MaxChangedChunks);
+                Assert.Equal(new V8PinnedReadScope(g2.File, 3), cap.Target);
+                if (count == 16)
+                {
+                    await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+                    string dbBefore = await V8PostgreSqlLogicalCut.ComputeAsync(db, ct);
+                    string objectsBefore = await CaptureReadOnlyObjectsAsync(ct);
+                    int bodyReads = 0;
+                    var rejectedOperation = Guid.NewGuid();
+                    await Assert.ThrowsAsync<InvalidDataException>(() => client.ReplacePrivateDifferentialOwnerFileAsync(session,
+                        entry, cap.Target, rejectedOperation, LargeLength, Enumerable.Range(0, 17).ToArray(),
+                        (ordinal, length, stop) => { bodyReads++; return ValueTask.FromResult(new byte[length]); },
+                        group, phrase, ct, ct, fileScoped: true, resolvedScope: true));
+                    Assert.Equal(0, bodyReads);
+                    Assert.Equal(dbBefore, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+                    Assert.Equal(objectsBefore, await CaptureReadOnlyObjectsAsync(ct));
+                    Assert.False(await db.Set<V8DeltaAdmissionRecord>().AnyAsync(r => r.SaveId == rejectedOperation, ct));
+                    var still = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                        enrollment.Card, id, 1, group, ct, 0, ct));
+                    var stillEntry = Assert.Single(still.Entries, e => e.RelativePath == name);
+                    Assert.Equal(g2, stillEntry.FileScope);
+                    using var priorReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, g2, stillEntry.VerifiedMetadata!, group, ct, ct);
+                    await VerifyChangedCapBytes(priorReader, count, 2, "REFUSED_17_G2", ct);
+                    Console.WriteLine($"V8_RISK_CHANGED_CAP ID=R-153 REQUESTED=17 CAP=16 SOURCE_0 NO_ADMISSION G2_CURRENT DB_SHA={dbBefore} OBJECTS_SHA={objectsBefore}");
+                }
+                int supplied = 0;
+                var g3 = await client.ReplacePrivateDifferentialOwnerFileAsync(session, entry, cap.Target, Guid.NewGuid(), LargeLength,
+                    Enumerable.Range(0, count).ToArray(), (ordinal, length, stop) =>
+                    {
+                        stop.ThrowIfCancellationRequested();
+                        Assert.InRange(ordinal, 0, count - 1); supplied++;
+                        return ValueTask.FromResult(g3bytes.AsSpan(ordinal * 1048576, length).ToArray());
+                    }, group, phrase, ct, ct, fileScoped: true, resolvedScope: true);
+                Assert.Equal(count, supplied); Assert.Equal(cap.Target, g3);
+                _changedCap.Add(count, (g1, g2, g3, g2Draft.Operation));
+                var current = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                    enrollment.Card, id, 1, group, ct, 0, ct));
+                var item = Assert.Single(current.Entries, e => e.RelativePath == name);
+                Assert.Equal(g3, item.FileScope);
+                using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, g3, item.VerifiedMetadata!, group, ct, ct);
+                await VerifyChangedCapBytes(reader, count, 3, "LIVE", ct);
+                Console.WriteLine($"V8_RISK_CHANGED_CAP ID=R-{count+136:D3} CAP=16 ACTUAL_CHANGED={count} G3_CONFIRMED");
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(group); }
+    }
+
+    internal async Task VerifyRetainedChangedCapAsync(AppDbContext db, IStorageProvider current, IStorageProvider history,
+        IReadOnlySet<string> historyKeys, V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] password, CancellationToken ct)
+    {
+        Guid id = ChangedCapVolume!.Value;
+        var proof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(db).ReadVerifiedCreationAsync(_deployment, id, pin, ct));
+        using var unlocked = V8OwnerPasswordBootstrap.Open(proof.Proof.Scope, proof.PasswordWrap, password);
+        byte[] group = unlocked.Borrow().ToArray();
+        try
+        {
+            var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, current).ListAsync(_deployment, id, 1, _owner, null, ct));
+            var projected = V8NamespaceProjection.Open(snapshot, _deployment, id, 1, pin, card, group);
+            Assert.Equal(2, projected.Entries.Count());
+            foreach (var (count, scopes) in _changedCap)
+            {
+                var entry = Assert.Single(projected.Entries, e => e.RelativePath == ChangedCapName(count));
+                Assert.Equal(scopes.G3, entry.FileScope);
+                var f = scopes.G3.File;
+                var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                    r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId, ct);
+                Assert.True(V8InitialNameLineage.TryRead(canonical, out var initial));
+                var g1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(db, f, initial!, pin, card, ct));
+                Assert.Equal(scopes.G1, g1.Reservation.Target);
+                var delta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(db, scopes.G3, _owner, ct));
+                Assert.Equal(Enumerable.Range(0, count).ToArray(), delta.Intent.Chunks.Where(x => x.Changed).Select(x => x.Ordinal).ToArray());
+                var anchor = Assert.Single(await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
+                    r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.Committed).ToArrayAsync(ct));
+                Assert.Equal(scopes.G2Save, anchor.BaselineSaveId);
+                var prior = Assert.Single(await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(r =>
+                    r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == scopes.G2Save).ToArrayAsync(ct));
+                Assert.Equal(1L, prior.ExpectedGeneration);
+                var rows = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
+                    r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == scopes.G2Save).OrderBy(r => r.Ordinal).ToArrayAsync(ct);
+                var g2 = new V8SequentialReservation(scopes.G2, prior.SaveId, prior.ExpectedPlaintextLength, 1048576);
+                await VerifySequential(g1.Reservation, g1.EncryptedMetadata, g1.Dek, g1.Objects, 1);
+                await VerifySequential(g2, anchor.BaselineEncryptedMetadata, delta.Intent.Dek,
+                    rows.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength, Convert.ToHexString(r.CiphertextSha256))).ToArray(), 2);
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scopes.G3, entry.VerifiedMetadata!, delta.Intent.Dek, group,
+                    delta.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                using var latest = V8PinnedFileReader.Open(scopes.G3, layout, group, async (request, destination, stop) =>
+                {
+                    byte[] body = Assert.IsType<byte[]>(await current.ReadAsync(delta.Objects[request.Ordinal].Key, stop));
+                    body.AsSpan().CopyTo(destination.Span); return new(request, body.Length);
+                }, ct);
+                await VerifyChangedCapBytes(latest, count, 3, "INDEPENDENT", ct);
+                var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                    r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId).OrderBy(r => r.CompletedGeneration)
+                    .Select(r => r.CompletedGeneration).ToArrayAsync(ct);
+                Assert.Equal(new long?[] { 1, 2, 3 }, receipts);
+                Console.WriteLine($"V8_RISK_CHANGED_CAP ID=R-{count+136:D3} EXACT_CHANGED_ORDINALS={count} EXACT_G1_G2_G3_RECEIPTS");
+                async Task VerifySequential(V8SequentialReservation reservation, byte[] metadata, V8FileDekRecord dek, IReadOnlyList<V8SequentialObject> objects, int generation)
+                {
+                    var manifest = V8ReadManifestCommitment.OpenVerifiedLayout(reservation.Target, metadata, dek, group,
+                        objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                    using var reader = V8PinnedFileReader.Open(reservation.Target, manifest, group, async (request, destination, stop) =>
+                    {
+                        string key = V8SequentialStagingService.ObjectKey(reservation, request.Ordinal);
+                        byte[] body = Assert.IsType<byte[]>(await (historyKeys.Contains(key) ? history : current).ReadAsync(key, stop));
+                        body.AsSpan().CopyTo(destination.Span); return new(request, body.Length);
+                    }, ct);
+                    await VerifyChangedCapBytes(reader, count, generation, "INDEPENDENT", ct);
+                }
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(group); }
+    }
+    private static async Task VerifyChangedCapBytes(V8PinnedFileReader reader, int count, int generation, string route, CancellationToken ct)
+    {
+        byte[] expected = ChangedCapOracle(count, generation), observed = new byte[expected.Length];
+        Assert.Equal(expected.LongLength, reader.Length);
+        for (int at = 0; at < observed.Length;)
+        {
+            int n = await reader.ReadAsync(at, observed.AsMemory(at), ct); Assert.InRange(n, 1, observed.Length-at); at += n;
+        }
+        Assert.Equal(expected, observed);
+        Console.WriteLine($"V8_RISK_CHANGED_CAP COUNT={count} ROUTE={route} GENERATION={generation} FULL_SHA={Convert.ToHexString(SHA256.HashData(observed))}");
     }
 
     private async Task<string> CaptureReadOnlyObjectsAsync(CancellationToken ct)
