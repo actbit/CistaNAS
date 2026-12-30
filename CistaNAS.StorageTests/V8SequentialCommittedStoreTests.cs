@@ -63,6 +63,8 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedUnknownLengthInitialOverlayDraft() =>
         VerifyAsync(true, named: true, seaweed: true, initialStreaming: true, initialOverlayDraft: true);
 
+    [Fact] public Task SqliteNormalDefaultFourStreamRootsBoundaryRestore() => VerifyAsync(false, named: true, initialStreaming: true, defaultStreamRoots: true);
+
     [Fact] public Task SqliteMultipleLargeInitialStreamRootsRestore() => VerifyAsync(false, named: true, initialStreaming: true, multiInitial: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore() =>
         VerifyAsync(true, named: true, seaweed: true, initialStreaming: true, multiInitial: true);
@@ -186,7 +188,7 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedExpandedDifferentialHistoryRestore() =>
         VerifyAsync(true, named: true, seaweed: true, manyDifferentialHistory: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false, bool hierarchyUnlinks = false, bool directoryMutations = false, bool atomicReplacement = false, bool initialStreaming = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlayDraft = false, bool initialOverlayPublish = false, bool initialOverlayContinuation = false, bool initialOverlayRoot = false, bool multiOverlay = false, bool manyDifferentialHistory = false, int defaultChangedCount = 0)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false, bool hierarchyUnlinks = false, bool directoryMutations = false, bool atomicReplacement = false, bool initialStreaming = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlayDraft = false, bool initialOverlayPublish = false, bool initialOverlayContinuation = false, bool initialOverlayRoot = false, bool multiOverlay = false, bool manyDifferentialHistory = false, int defaultChangedCount = 0, bool defaultStreamRoots = false)
     {
         const string owner = "qa-sequential-store-owner";
         string fixtureDb = manyDifferentialHistory ? "sequential_store_many_history" : multiOverlay ? "sequential_store_initial_overlay_multi" : initialOverlayRoot ? "sequential_store_initial_overlay_root" : initialOverlayContinuation ? "sequential_store_initial_overlay_continuation" : initialOverlayPublish ? "sequential_store_initial_overlay_publish" : initialOverlayDraft ? "sequential_store_initial_overlay" : multiInitial ? "sequential_store_initial_multi" : initialDelta ? "sequential_store_initial_delta" : initialContinuation ? "sequential_store_initial_continuation" : initialStreaming ? "sequential_store_initial_stream" : atomicReplacement ? "sequential_store_atomic_replace" : directoryMutations ? "sequential_store_directory_mutations" : hierarchyUnlinks ? "sequential_store_file_unlinks" : hierarchyMoves ? "sequential_store_file_moves" : hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
@@ -638,7 +640,7 @@ public sealed class V8SequentialCommittedStoreTests
                     finally { CryptographicOperations.ZeroMemory(tempKey); CryptographicOperations.ZeroMemory(page); }
                     return;
                 }
-                bool inspectUnstaged = !initialContinuation && !initialDelta && !multiInitial;
+                bool inspectUnstaged = !initialContinuation && !initialDelta && !multiInitial && !defaultStreamRoots;
                 var inspectionCut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 2);
                 LocalStorageProvider? inspectionObjects = null;
                 if (inspectUnstaged)
@@ -665,7 +667,7 @@ public sealed class V8SequentialCommittedStoreTests
                     await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(db, storage, owner).CreateAsync(streamRequest));
                     await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(db, storage, "different-owner",
                         enableNamedInitial: true).CreateAsync(streamRequest));
-                    var service = new V8SequentialStagingService(db, storage, owner, enableNamedInitial: true);
+                    var service = new V8SequentialStagingService(db, storage, owner, limits: defaultStreamRoots ? V8NormalWriterAdmissionLimits.Default.Sequential : null, enableNamedInitial: true);
                     await service.CreateAsync(streamRequest);
                     db.ChangeTracker.Clear();
                     await service.CreateAsync(streamRequest);
@@ -847,7 +849,8 @@ public sealed class V8SequentialCommittedStoreTests
                 }
                 Console.WriteLine("V8_INITIAL_STREAM_NAME_DURABLE_EXCLUSIVE_ORDINARY_PARENT_REBIND_DENIED");
                 var streamTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, streamFile, pin, named: true,
-                    expectedCatalogBefore: 2, expectedReceiptCountBefore: 1, enableNamedInitial: true);
+                    expectedCatalogBefore: 2, expectedReceiptCountBefore: 1, enableNamedInitial: true,
+                    limits: defaultStreamRoots ? V8NormalWriterAdmissionLimits.Default.Sequential : null);
                 using (var data = new GeneratedBytes(streamLength, 39))
                     Assert.Equal(streamRequest.Target, (await V8SequentialSavePreparation.SaveAsync(streamRequest, data, group,
                         pin, communication, enrollment.Salt, 1, streamTransport)).Published);
@@ -874,6 +877,100 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Equal(SHA256.HashData(streamExpectedData), streamFullHash);
                 Assert.Equal(10, streamOpened.Objects.Count);
                 Console.WriteLine($"V8_INITIAL_STREAM_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(streamFullHash)} BYTES={streamLength} G1");
+                if (defaultStreamRoots)
+                {
+                    Assert.False(pg);
+                    var normal = V8NormalWriterAdmissionLimits.Default;
+                    var policy = normal.Sequential;
+                    Assert.Equal(4, policy.MaxStreamedInitialRoots);
+                    var capacityScope = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.Empty, 1);
+                    var accepted = new List<(V8SequentialReservation Request, byte Seed)> { (streamRequest, 39) };
+                    V8SequentialReservation NewRoot(int index)
+                    {
+                        var file = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1);
+                        Guid operation = Guid.NewGuid();
+                        var name = V8NamespaceRecords.Seal($"default-cap-root-{index}.bin", group,
+                            new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), streamDirectory, file.FileId, 1, 1, 1, operation),
+                            pin, communication, enrollment.Salt, 1);
+                        return new(new(file, 1), operation, 1048576L + 37 + index,
+                            V8SequentialSavePreparation.PlainChunkLimit, name);
+                    }
+                    async Task CheckCapacityAsync(int count)
+                    {
+                        await using var db = Open();
+                        var roots = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().ToArrayAsync();
+                        Assert.Equal(count, roots.Length);
+                        Assert.Equal(count, roots.Select(r => r.FileId).Distinct().Count());
+                        Assert.All(roots, r => Assert.NotNull(r.ReadyCommitSha256));
+                        Assert.Equal(accepted.Sum(x => E2eeCrypto.ComputeEncryptedLength(x.Request.Length, V8SequentialSavePreparation.PlainChunkLimit)),
+                            roots.Sum(r => r.ReservedCiphertextBytes));
+                        Assert.Equal(count + 1, await db.Set<V8SaveOperationReceipt>().CountAsync());
+                        Assert.Equal(4 - count, await new V8InitialOverlayStore(db, storage, pin, normal.Overlay, policy)
+                            .ReadAvailableInitialRootsAsync(capacityScope, policy, login.Token));
+                    }
+                    await CheckCapacityAsync(1);
+                    for (int ix = 2; ix <= 4; ix++)
+                    {
+                        var next = NewRoot(ix); byte seed = (byte)(39 + ix * 17);
+                        var transport = new TestTransport(addAbort => Open(addAbort), storage, owner, next.Target.File, pin,
+                            named: true, limits: policy, expectedCatalogBefore: ix + 1, expectedReceiptCountBefore: ix,
+                            enableNamedInitial: true);
+                        using var data = new GeneratedBytes(next.Length, seed);
+                        Assert.Equal(next.Target, (await V8SequentialSavePreparation.SaveAsync(next, data, group, pin, communication,
+                            enrollment.Salt, 1, transport, login.Token)).Published);
+                        Assert.Equal(next.Length, data.Position);
+                        accepted.Add((next, seed));
+                        await CheckCapacityAsync(ix);
+                    }
+                    var fifth = NewRoot(5);
+                    var cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 6);
+                    V8PairedSnapshotReport? before = null;
+                    await using (var db = Open())
+                        before = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, storage, cut, pin, login.Token);
+                    var keys = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                    var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (string key in keys)
+                        hashes.Add(key, Convert.ToHexString(SHA256.HashData(Assert.IsType<byte[]>(await storage.ReadAsync(key, login.Token)))));
+                    var deniedTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, fifth.Target.File, pin,
+                        named: true, limits: policy, expectedCatalogBefore: 6, expectedReceiptCountBefore: 5, enableNamedInitial: true);
+                    using (var data = new GeneratedBytes(fifth.Length, 88))
+                    {
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8SequentialSavePreparation.SaveAsync(fifth, data, group, pin,
+                            communication, enrollment.Salt, 1, deniedTransport, login.Token));
+                        Assert.Equal(0, data.Position);
+                    }
+                    await CheckCapacityAsync(4);
+                    await using (var db = Open())
+                    {
+                        Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == fifth.SaveId));
+                        Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == fifth.SaveId));
+                        Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == fifth.SaveId));
+                        Assert.Null(await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(fifth.Target, pin));
+                        Assert.Equal(before, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, storage, cut, pin, login.Token));
+                    }
+                    Assert.Equal(keys, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                    foreach (string key in keys)
+                        Assert.Equal(hashes[key], Convert.ToHexString(SHA256.HashData(Assert.IsType<byte[]>(await storage.ReadAsync(key, login.Token)))));
+                    await RestoreCopyAsync("default_four_stream_roots");
+                    await using var restored = Open(phase: "default_four_stream_roots");
+                    var objects = new LocalStorageProvider(Path.Combine(root.FullName, "default-four-stream-roots-objects"), enableImmutableCreate: true);
+                    var pair = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(restored, storage, objects, cut, pin, login.Token);
+                    Assert.Equal(before, pair);
+                    Assert.Equal(pair, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restored, objects, cut, pin, login.Token));
+                    foreach (var (rootRequest, seed) in accepted)
+                    {
+                        var opened = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(restored).DescribeNamedOwnAsync(rootRequest.Target, pin));
+                        var readLayout = V8ReadManifestCommitment.OpenVerifiedLayout(rootRequest.Target, opened.EncryptedMetadata, opened.Dek, group,
+                            opened.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                        using var data = new GeneratedBytes(rootRequest.Length, seed);
+                        byte[] rootSha = await ReadShaAsync(readLayout, i => V8SequentialStagingService.ObjectKey(rootRequest, i), objects);
+                        Assert.Equal(SHA256.HashData(data), rootSha);
+                        Console.WriteLine($"V8_RISK_SQLITE_DEFAULT_ROOT RESTORED G1 SHA={Convert.ToHexString(rootSha)} BYTES={rootRequest.Length}");
+                    }
+                    Console.WriteLine("V8_RISK_SQLITE_DEFAULT_ROOT ID=R-158 ROOTS=4/4 AVAILABLE_SEQUENCE=3,2,1,0 EXACT_RECEIPTS_AND_RESTORE");
+                    Console.WriteLine("V8_RISK_SQLITE_DEFAULT_ROOT ID=R-159 FIFTH_SOURCE_0 NO_ADMISSION_NO_ORDINAL_NO_RECEIPT DB_AND_OBJECTS_EXACT");
+                    return;
+                }
                 if (multiInitial)
                 {
                     var multiPolicy = new V8SequentialWriteLimits(V8SequentialSavePreparation.MaxPlainLength,
