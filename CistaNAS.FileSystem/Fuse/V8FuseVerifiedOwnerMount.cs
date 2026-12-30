@@ -25,7 +25,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
         bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false, bool resolvedStreams = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
-            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly
+            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && (readOnly
+                || allowVolumeDifferentialReplacement && resolvedStreams
+                    && (client.IsVerifiedNormalWriterSession || client.IsVerifiedNormalLocalWriterSession))
             || platform == E2eeFusePlatform.WindowsDokan && OperatingSystem.IsWindows() && !readOnly
                 && allowVolumeDifferentialReplacement && resolvedStreams
                 && (client.IsVerifiedNormalWriterSession || client.IsVerifiedNormalLocalWriterSession);

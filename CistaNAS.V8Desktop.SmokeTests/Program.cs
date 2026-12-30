@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -14,6 +15,7 @@ using Avalonia.Themes.Fluent;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
 using CistaNAS.Client.Views;
+using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Api;
 using CistaNAS.Web.Configuration;
@@ -82,6 +84,9 @@ public sealed class OwnerSmokeApp : Application
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
         V8PinnedReadScope? seedScope = null, removedScope = null, nestedScope = null;
         V8VerifiedNamespaceEntry? deletedEntry = null;
+        V8PinnedReadScope? macScope = null;
+        const string macPath = "Archive/work/mac-managed.bin";
+        byte[]? macOracle = null;
         long revision = 0;
         byte[][] bodies = Enumerable.Range(1, 3).Select(g => Enumerable.Range(0,
             (g == 2 ? 7 : g == 1 ? 6 : 5) * 1024 * 1024 + g).Select(i => (byte)(i * 17 + g)).ToArray()).ToArray();
@@ -175,6 +180,7 @@ public sealed class OwnerSmokeApp : Application
                 try { await done.Task.WaitAsync(ct); await closed.WaitAsync(ct); }
                 finally { if (dialog.IsVisible) dialog.Close(); }
                 Require(picks == (_actualPicker ? 0 : 3), "expected source selection mode");
+                if (OperatingSystem.IsMacOS()) await VerifyMacManagedWriterAsync(client, verifier, login, vol);
                 await writing.StopAsync(ct);
             }
             string pair = Path.Combine(root.FullName, "desktop-independent-pair");
@@ -187,6 +193,8 @@ public sealed class OwnerSmokeApp : Application
                 await reopened.StartAsync(ct);
                 using var verifier = await LoginOwnerAsync(reopened);
                 await VerifyFinalAsync(verifier);
+                if (macScope is not null)
+                    Console.WriteLine($"V8_MAC_MANAGED_WRITER_INDEPENDENT_RESTORE SHA={Convert.ToHexString(SHA256.HashData(macOracle!))} BYTES={macOracle!.Length} NO_NATIVE_MOUNT");
                 Console.WriteLine($"V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA {Convert.ToHexString(SHA256.HashData(bodies[2]))} BYTES={bodies[2].Length} REMOVED_SCOPE_DENIED");
                 await reopened.StopAsync(ct);
             }
@@ -197,6 +205,7 @@ public sealed class OwnerSmokeApp : Application
         {
             CryptographicOperations.ZeroMemory(jwtKey); CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(volumePass);
             foreach (var body in bodies) CryptographicOperations.ZeroMemory(body);
+            if (macOracle is not null) CryptographicOperations.ZeroMemory(macOracle);
             root.Delete(recursive: true);
         }
 
@@ -284,6 +293,131 @@ public sealed class OwnerSmokeApp : Application
             }
         }
 
+        // Exercise the real signed normal writer on macOS without allocating a
+        // native callback table. Native macFUSE activation remains separately gated.
+        async Task VerifyMacManagedWriterAsync(CistaNasV8SigningIdentityClient client,
+            CistaNasV8SigningIdentityClient verifier, V8OwnerVolumesSession login, V8OwnOwnerVolume vol)
+        {
+            const int initialSize = 1048576 + 37;
+            string firstPath = "/mac-managed.bin";
+            var mount = root.CreateSubdirectory("mac-managed-private");
+            mount.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
+            byte[] g1 = new byte[initialSize];
+            patch.CopyTo(g1, 0); patch.CopyTo(g1, initialSize - patch.Length);
+            async Task<V8FuseVerifiedOwnerMount> OpenAsync() => await V8FuseVerifiedOwnerMount.OpenAsync(
+                mount.FullName, true, client, login, vol, enrollment.Card,
+                _ => ValueTask.FromResult(volumePass.ToArray()), _ => ValueTask.FromResult(phrase.ToArray()),
+                ct, ct, readOnly: false, platform: E2eeFusePlatform.MacFuse,
+                allowRootCreate: true, allowRootMkdir: true, allowNestedMkdir: true, allowNestedFileCreate: true,
+                allowFileMove: true, allowFileUnlink: true, allowDirectoryMutation: true, allowFileReplace: true,
+                allowBoundedRandomReplacement: true, allowPrivateDifferentialReplacement: true,
+                allowVolumeDifferentialReplacement: true, allowInitialOverlayCreate: true, resolvedStreams: true);
+            await using (var session = await OpenAsync())
+            {
+                var backend = session.Projection;
+                Require(!backend.Options.ReadOnly && !backend.Options.AllowOther && !backend.Options.CommitOnRelease
+                    && backend.Options.Platform == E2eeFusePlatform.MacFuse, "verified macOS managed writer flags");
+                var callbacks = new V8MacFuse54Callbacks(backend,
+                    _ => Task.FromResult((Total: 8UL * 1024 * 1024, Available: 7UL * 1024 * 1024)), ct);
+                await Task.Run(() =>
+                {
+                    // Only the hosted CI's exact extracted, signed vendor dylib
+                    // and linked bridge are used. Never attach a native mount.
+                    string? bridge = Environment.GetEnvironmentVariable("CISTANAS_QA_MAC54_BRIDGE");
+                    string? library = Environment.GetEnvironmentVariable("CISTANAS_QA_MAC54_VENDOR");
+                    string? framework = Environment.GetEnvironmentVariable("CISTANAS_QA_MAC54_FRAMEWORK");
+                    if (bridge is not null || library is not null || framework is not null)
+                    {
+                        Require(bridge is not null && library is not null && framework is not null, "complete native qualification set");
+                        using var native = new V8MacFuse54NativeQualification(bridge!, callbacks);
+                        native.Verify(library!, framework!);
+                        GC.Collect(); GC.WaitForPendingFinalizers();
+                        native.Verify(library!, framework!); // delegates survive collection
+                        native.Stop(); native.Stop();
+                        Require(!callbacks.Ready.IsCompleted, "qualification must not signal native mount");
+                        Console.WriteLine("V8_MACFUSE54_MANAGED_NATIVE_TABLE_RUNTIME_IDENTITY_LIFETIME NO_NATIVE_MOUNT");
+                    }
+                    nint path = Marshal.StringToCoTaskMemUTF8(firstPath);
+                    nint bytes = Marshal.AllocHGlobal(patch.Length);
+                    try
+                    {
+                        Marshal.Copy(patch, 0, bytes, patch.Length);
+                        Require(callbacks.Open(0, path, 1 | 2 | 4 | 8, out ulong h) == 0 && h != 0, "Mac callback G1 create");
+                        try
+                        {
+                            Require(callbacks.Write(0, h, bytes, (uint)patch.Length, initialSize - patch.Length) == 0, "Mac callback tail");
+                            Require(callbacks.Write(0, h, bytes, (uint)patch.Length, 0) == 0, "Mac callback head");
+                            Require(callbacks.Fsync(0, h) == 0, "Mac callback G1 fsync");
+                        }
+                        finally { Require(callbacks.Release(0, h) == 0, "Mac callback G1 release"); }
+                    }
+                    finally { Marshal.FreeHGlobal(bytes); Marshal.FreeCoTaskMem(path); }
+                }, ct);
+                var verified = await ReadAsync(verifier);
+                var scope1 = verified.Entries.Single(x => x.RelativePath == firstPath[1..]).FileScope!;
+                Require(scope1.ContentGeneration == 1, "Mac managed G1");
+                await CheckFileAsync(verifier, verified, firstPath[1..], scope1, g1);
+                await Task.Run(() =>
+                {
+                    nint from = Marshal.StringToCoTaskMemUTF8(firstPath), to = Marshal.StringToCoTaskMemUTF8("/" + macPath);
+                    try { Require(callbacks.Rename(0, from, to, 0) == 0, "Mac callback move"); }
+                    finally { Marshal.FreeCoTaskMem(from); Marshal.FreeCoTaskMem(to); }
+                }, ct);
+                macScope = scope1;
+            }
+            // A separately opened managed projection negotiates the signed G1
+            // and uses the same random differential and truncate/extend path.
+            await using (var session = await OpenAsync())
+            {
+                var backend = session.Projection;
+                Require((await backend.GetAttrAsync("/" + macPath, ct)).Length == initialSize, "Mac managed reopen G1");
+                var callbacks = new V8MacFuse54Callbacks(backend,
+                    _ => Task.FromResult((Total: 8UL * 1024 * 1024, Available: 7UL * 1024 * 1024)), ct);
+                int shrunk = initialSize - 4096, expanded = initialSize + 31;
+                macOracle = new byte[expanded];
+                g1.AsSpan(0, shrunk).CopyTo(macOracle);
+                patch.AsSpan(0, 128).CopyTo(macOracle.AsSpan(1048576 - 64));
+                await Task.Run(() =>
+                {
+                    nint path = Marshal.StringToCoTaskMemUTF8("/" + macPath);
+                    nint bytes = Marshal.AllocHGlobal(128);
+                    try
+                    {
+                        Marshal.Copy(patch, 0, bytes, 128);
+                        Require(callbacks.Open(0, path, 1 | 2, out ulong h) == 0 && h != 0, "Mac callback G2 open");
+                        try
+                        {
+                            Require(callbacks.Truncate(0, path, h, shrunk) == 0, "Mac callback shrink");
+                            Require(callbacks.Truncate(0, path, h, expanded) == 0, "Mac callback expand");
+                            Require(callbacks.Write(0, h, bytes, 128, 1048576 - 64) == 0, "Mac callback random");
+                            Require(callbacks.Flush(0, h) == 0, "Mac callback G2 flush");
+                        }
+                        finally { Require(callbacks.Release(0, h) == 0, "Mac callback G2 release"); }
+                        Require(callbacks.Open(0, path, 1, out ulong read) == 0 && read != 0, "Mac callback read reopen");
+                        try
+                        {
+                            Require(callbacks.Read(0, read, bytes, 128, 1048576 - 64, out uint count) == 0 && count == 128,
+                                "Mac callback read exact count");
+                            byte[] actual = new byte[128];
+                            Marshal.Copy(bytes, actual, 0, actual.Length);
+                            Require(actual.SequenceEqual(patch.Take(128)), "Mac callback read exact bytes");
+                        }
+                        finally { Require(callbacks.Release(0, read) == 0, "Mac callback read release"); }
+                    }
+                    finally { Marshal.FreeHGlobal(bytes); Marshal.FreeCoTaskMem(path); }
+                }, ct);
+                Console.WriteLine("V8_MAC_MANAGED_CALLBACKS_G1_G2_CREATE_WRITE_FSYNC_MOVE_TRUNCATE_FLUSH_READ NO_NATIVE_MOUNT");
+                var verified = await ReadAsync(verifier);
+                var scope2 = verified.Entries.Single(x => x.RelativePath == macPath).FileScope!;
+                Require(scope2.ContentGeneration == 2 && scope2.File == macScope!.File, "Mac managed consecutive G2");
+                macScope = scope2; revision = verified.CatalogRevision;
+                await CheckFileAsync(verifier, verified, macPath, scope2, macOracle);
+                Require(!mount.EnumerateFileSystemInfos().Any(), "managed fixture must not attach a native mount");
+                Console.WriteLine($"V8_MAC_MANAGED_WRITER_G1_G2_RANDOM_TRUNCATE_MOVE SHA={Convert.ToHexString(SHA256.HashData(macOracle))} BYTES={macOracle.Length} NO_NATIVE_MOUNT");
+            }
+        }
+
         async Task<V8VerifiedNamespace> ReadAsync(CistaNasV8SigningIdentityClient client)
         {
             var state = await client.GetOwnAsync(ct) ?? throw new InvalidDataException("verify identity");
@@ -321,7 +455,10 @@ public sealed class OwnerSmokeApp : Application
         {
             var snapshot = await ReadAsync(client);
             Require(snapshot.CatalogRevision == revision, "restored revision differs");
-            Require(snapshot.Entries.Select(e => e.RelativePath).ToHashSet(StringComparer.Ordinal).SetEquals(new[] { "Archive", "Archive/work", "Archive/work/Renamed.bin", name }), "final namespace differs");
+            var expectedPaths = new List<string> { "Archive", "Archive/work", "Archive/work/Renamed.bin", name };
+            if (macScope is not null) expectedPaths.Add(macPath);
+            Require(snapshot.Entries.Select(e => e.RelativePath).ToHashSet(StringComparer.Ordinal).SetEquals(expectedPaths), "final namespace differs");
+            if (macScope is not null) await CheckFileAsync(client, snapshot, macPath, macScope, macOracle!);
             await CheckFileAsync(client, snapshot, name, seedScope!, original);
             await CheckFileAsync(client, snapshot, "Archive/work/Renamed.bin", nestedScope!, bodies[2]);
             var login = client.BindOwnerVolumes((await client.GetOwnAsync(ct))!, deployment, ownerPin);
