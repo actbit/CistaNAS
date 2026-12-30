@@ -51,6 +51,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     internal Guid? RecoveryVolume { get; private set; }
     internal static bool AuthRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_AUTHORIZATION") == "1";
     internal static bool MalformedRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_MALFORMED") == "1";
+    internal static bool NameRejectRiskRequested => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RISK_NAME_REJECT") == "1";
     private V8FileDekContext? _malformedTarget;
     private string? _malformedDbSha;
     private Guid _malformedG1Save;
@@ -251,6 +252,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             Assert.Equal(1, saved.ContentGeneration);
             if (MalformedRiskRequested)
                 await VerifyMalformedHttpAsync(origin, trust, token, saved, firstSave.Operation, ct);
+            if (NameRejectRiskRequested)
+                await VerifyRejectedNamePreparationAsync(v8, session, created, enrollment.Card, key, volumePassword, phrase, saved, observed, ct);
             if (AuthRiskRequested)
                 await VerifyAuthHttpAsync(origin, trust, token, saved, firstSave.Operation, ct);
             // Interleave an ordinary V7 write on the exact same JWT, host and shared Identity.
@@ -1199,6 +1202,61 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         // Leave the ordinary rate gate untouched and the later profile its
         // original full budget.
         await Task.Delay(TimeSpan.FromSeconds(65), ct);
+    }
+
+    private async Task VerifyRejectedNamePreparationAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession session,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, byte[] key, byte[] password, byte[] phrase, V8PinnedReadScope saved,
+        MixedWriterObserver wire, CancellationToken ct)
+    {
+        Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+            && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_connection).Options);
+        string beforeDb = await V8PostgreSqlLogicalCut.ComputeAsync(db, ct);
+        string beforeObjects = await CaptureReadOnlyObjectsAsync(ct);
+        var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, card,
+            volume.Scope.VolumeId, 1, key, ct, 0, ct));
+        var entry = Assert.Single(before.Entries);
+        Assert.Equal(saved, entry.FileScope);
+        int writes = wire.Writes, stages = wire.Stages;
+        foreach (var (risk, label, invalidName) in new[] {
+            ("R-055", "NUL", "bad\0name.bin"), ("R-055", "LF", "bad\nname.bin"),
+            ("R-055", "CR", "bad\rname.bin"), ("R-055", "TAB", "bad\tname.bin"),
+            ("R-054", "TRAILING_DOT", "bad.bin."), ("R-054", "TRAILING_SPACE", "bad.bin "),
+            ("R-056", "DOT", "."), ("R-056", "DOT_DOT", ".."),
+            ("R-056", "SLASH", "parent/escape.bin"), ("R-056", "BACKSLASH", "parent\\escape.bin")
+        })
+        {
+            // Real normal HTTPS client's prepare entry point. Names are
+            // end-to-end encrypted; a plaintext-invalid name must not be
+            // signed or sent to the server, which must not learn it.
+            var rejection = await Record.ExceptionAsync(async () =>
+            {
+                using var impossible = await client.PrepareNormalOwnerStreamAsync(session, volume, card, invalidName,
+                    1, null, null, before.CatalogRevision, password, phrase, ct, ct);
+            });
+            Assert.IsAssignableFrom<ArgumentException>(rejection);
+            if (risk == "R-055")
+                Assert.DoesNotContain(invalidName, rejection!.Message, StringComparison.Ordinal);
+            Assert.Equal(writes, wire.Writes); Assert.Equal(stages, wire.Stages);
+            Assert.Equal(beforeDb, await V8PostgreSqlLogicalCut.ComputeAsync(db, ct));
+            Assert.Equal(beforeObjects, await CaptureReadOnlyObjectsAsync(ct));
+            var current = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, card,
+                volume.Scope.VolumeId, 1, key, ct, before.CatalogRevision, ct));
+            Assert.Equal(before.CatalogRevision, current.CatalogRevision);
+            Assert.Equal(saved, Assert.Single(current.Entries).FileScope);
+            // Never print the raw invalid name (especially CR/LF/NUL).
+            Console.WriteLine($"V8_RISK_NAME_PREPARE ID={risk} VARIANT={label} REFUSED NO_MUTATION DB_AND_OBJECTS_EXACT");
+        }
+        using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, key, ct, ct);
+        byte[] read = new byte[NewV8Bytes.Length];
+        int offset = 0;
+        while (offset < read.Length)
+        {
+            int count = await reader.ReadAsync(offset, read.AsMemory(offset), ct);
+            Assert.InRange(count, 1, read.Length - offset); offset += count;
+        }
+        Assert.Equal(NewV8Bytes, read);
+        Console.WriteLine($"V8_RISK_NAME_PREPARE ORIGINAL_EXACT_SHA={Convert.ToHexString(SHA256.HashData(read))}");
     }
 
     private async Task VerifyMalformedHttpAsync(Uri origin, Func<HttpClientHandler> trust, string token,
@@ -3271,12 +3329,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && AuthRiskRequested ? 8 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
+            mixed && (AuthRiskRequested || NameRejectRiskRequested) ? 8 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && AuthRiskRequested ? 8 : mixed && ExpandedRootBoundaryRequested ? 35 : mixed && (RootBoundaryRequested || StockS3FaultRequested || S3CapacityRequested) ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && (AuthRiskRequested || NameRejectRiskRequested) ? 8 : mixed && ExpandedRootBoundaryRequested ? 35 : mixed && (RootBoundaryRequested || StockS3FaultRequested || S3CapacityRequested) ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(AuthRiskRequested ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes((AuthRiskRequested || NameRejectRiskRequested) ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
         var ct = timeout.Token;
         string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;
