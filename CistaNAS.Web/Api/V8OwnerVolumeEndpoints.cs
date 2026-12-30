@@ -18,12 +18,15 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null, bool useMetadataReadRateLimit = false, V8FirstOwnerCommissionServing? firstCommission = null)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null, bool useMetadataReadRateLimit = false, V8FirstOwnerCommissionServing? firstCommission = null, V8StandardLocalServing? standardWriter = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
         if (firstCommission is not null && (!readOnly || dynamicWriter is not null || writerDrain != firstCommission.Drain || deploymentId != firstCommission.DeploymentId))
             throw new InvalidOperationException("First-owner commissioning requires its isolated signed-only route and drain.");
+        if (standardWriter is not null && (!readOnly || dynamicWriter is not null || firstCommission is not null
+            || writerDrain != standardWriter.Drain || deploymentId != standardWriter.DeploymentId))
+            throw new InvalidOperationException("The standard local owner mode requires the exact admitted, signed-only read route.");
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
@@ -42,6 +45,7 @@ internal static class V8OwnerVolumeEndpoints
                 return Results.NotFound();
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
             if (firstCommission is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8FirstOwnerCommissionServing.OwnerMode;
+            else if (standardWriter is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8StandardLocalServing.OwnerMode;
             else if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             else if (dynamicWriter?.VaultOwnerMode is { } vaultMode) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = vaultMode;
@@ -115,6 +119,9 @@ internal static class V8OwnerVolumeEndpoints
                     _ => Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" }),
                 };
             }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
+        }
+        if (dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null || standardWriter is not null)
+        {
             routes.MapGet("/{volumeId:guid}/signed-creation", async (Guid volumeId,
                 UserManager<ApplicationUser> accounts, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
             {
@@ -122,7 +129,8 @@ internal static class V8OwnerVolumeEndpoints
                 if (!ctx.Request.IsHttps) return Results.BadRequest();
                 var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
                 if (owner is null) return Results.Unauthorized();
-                var pin = firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id);
+                var pin = firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id)
+                    ?? standardWriter?.FindPinnedOwner(owner.Id);
                 if (pin is null) return Results.NotFound();
                 var signed = await bootstrap.ReadVerifiedCreationAsync(deploymentId, volumeId, pin, ctx.RequestAborted);
                 return signed is null ? Results.NotFound() : Results.Ok(signed);

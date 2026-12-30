@@ -80,6 +80,8 @@ public sealed class V8Options
     public bool PasswordVaultEnabled { get; set; }
     /// <summary>Stable operator-assigned deployment ID, shared by every node and preserved on recovery.</summary>
     public Guid DeploymentId { get; set; }
+    /// <summary>Ordinary local V8 configuration for an existing standard bound deployment.</summary>
+    public V8StandardLocalOptions StandardLocal { get; set; } = new();
     /// <summary>Explicitly verify a stopped local V8 pair for stock read-only serving.</summary>
     public V8NormalReadServingOptions NormalReadServing { get; set; } = new();
     /// <summary>Explicit, prepared local writer qualification. Never enables legacy or remote writer routes.</summary>
@@ -90,6 +92,22 @@ public sealed class V8Options
     public V8NormalLocalWriteServingOptions NormalPostgreSqlWriteServing { get; set; } = new();
     // Isolated first-volume registration only. No file writer claim.
     public V8FirstOwnerCommissionServingOptions FirstOwnerCommissionServing { get; set; } = new();
+}
+
+public sealed class V8StandardLocalOptions
+{
+    // Independent pins are authority input, not a test-mode flag. They must
+    // cover every existing standard V8 volume before ordinary writes start.
+    public List<V8StandardLocalOwnerPin> VolumePins { get; set; } = [];
+    public string? BackupRoot { get; set; }
+    public long? VerificationMaxCiphertextBytes { get; set; }
+    public int VerificationTimeoutSeconds { get; set; } = 60;
+}
+public sealed class V8StandardLocalOwnerPin
+{
+    public Guid VolumeId { get; set; }
+    public string OwnerId { get; set; } = "";
+    public string OwnerFingerprint { get; set; } = "";
 }
 
 public sealed class V8FirstOwnerCommissionServingOptions

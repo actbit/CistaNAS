@@ -61,9 +61,10 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     // a successful legacy list request or the presence of V8 endpoints.
     private const string MixedSignedOwnerMode = "verified-normal-writer-mixed-strict-signed-volume-control-v1";
     private const string MixedSignedVaultMode = "verified-normal-writer-mixed-strict-signed-volume-vault-control-v1";
-    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13;
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
-    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13;
+    private const string StandardMixedExistingSignedMode = "verified-normal-writer-mixed-existing-signed-v1";
+    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13 or 14;
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14;
+    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13 or 14;
     private const string FirstOwnerCommissionMode = "verified-first-owner-commission-v1";
     internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) == 9;
     public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13;
@@ -238,6 +239,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             else if (values.SequenceEqual([StrictSignedVaultMode], StringComparer.Ordinal)) mode = 11;
             else if (values.SequenceEqual([MixedSignedOwnerMode], StringComparer.Ordinal)) mode = 12;
             else if (values.SequenceEqual([MixedSignedVaultMode], StringComparer.Ordinal)) mode = 13;
+            else if (values.SequenceEqual([StandardMixedExistingSignedMode], StringComparer.Ordinal)) mode = 14;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -266,11 +268,11 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         // Apply the identical explicit scoped wire to every normal writer,
         // including strict and mixed modes. Use the one captured mode so a
         // concurrent invalidation cannot accidentally loosen an authorization.
-        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
+        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14;
         if (normalWriter && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
             throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
         if ((servingMode == 3 || normalWriter) && method != HttpMethod.Get && method != HttpMethod.Head
-            && !IsScopedWriterFileMutation(path, normalWriter)
+            && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode == 14)
             && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13) && IsScopedExistingControlMutation(method, path))
             && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13) && IsScopedSignedVolumeCreation(method, path))
             && !((servingMode is 7 or 8 or 11 or 13) && IsScopedVaultMutation(method, path)))
@@ -331,7 +333,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             && Guid.TryParseExact(parts[2], "D", out var slot) && slot != Guid.Empty;
     }
 
-    private static bool IsScopedWriterFileMutation(string path, bool normal)
+    private static bool IsScopedWriterFileMutation(string path, bool normal, bool streamOnly = false)
     {
         // The explicitly limited local writer has no enrollment, volume create,
         // receiver-slot/delivery, vault or old unsigned/fixed-file fallback.
@@ -346,7 +348,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         if (parts[1] == "namespace") return parts.Length == 3 && parts[2] is "root-directories" or "root-child-directories"
             or "nested-directories" or "root-renames" or "root-unlinks" or "file-moves" or "file-unlinks"
             or "file-replacements" or "directory-moves" or "directory-unlinks";
-        return parts.Length >= 4 && parts[1] == "files" && Guid.TryParseExact(parts[2], "D", out var file) && file != Guid.Empty
+        return !streamOnly && parts.Length >= 4 && parts[1] == "files" && Guid.TryParseExact(parts[2], "D", out var file) && file != Guid.Empty
             && parts[3] is "owner-proof" or "signed-saves" or "named-saves" or "named-child-saves" or "named-deeper-saves" or "named-nested-saves";
     }
 

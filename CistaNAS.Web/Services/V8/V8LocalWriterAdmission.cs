@@ -282,8 +282,10 @@ internal static class V8LocalWriterAdmission
     private static LocalStorageProvider Storage(string root)
         => new(V8NormalReadAdmission.RequireDirectory(Path.Combine(root, V8QuiescedLocalPair.ObjectsDirectory)), enableImmutableCreate: true);
     internal static AppDbContext Open(string root, bool readOnly)
+        => OpenDatabase(Path.Combine(root, V8QuiescedLocalPair.DatabaseFile), readOnly);
+
+    internal static AppDbContext OpenDatabase(string path, bool readOnly)
     {
-        string path = Path.Combine(root, V8QuiescedLocalPair.DatabaseFile);
         V8NormalReadAdmission.RejectLink(path);
         if (!File.Exists(path)) throw new InvalidDataException("The stopped V8 database is missing.");
         return new(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(ConnectionString(path, readOnly),
@@ -347,20 +349,91 @@ internal static class V8LocalWriterAdmission
         }));
         return new(ownerSet, cut);
     }
-    private static async Task<string> LogicalV8RowsDigestAsync(string root, CancellationToken ct)
+    private static Task<string> LogicalV8RowsDigestAsync(string root, CancellationToken ct)
+        => LogicalV8RowsDigestForDatabaseAsync(Path.Combine(root, V8QuiescedLocalPair.DatabaseFile), ct);
+
+    internal static Task<string> LogicalV8RowsDigestForDatabaseAsync(string path, CancellationToken ct)
+        => LogicalRowsDigestForDatabaseAsync(path, includeLegacy: false, ct);
+
+    internal static Task<string> LogicalMixedRowsDigestForDatabaseAsync(string path, CancellationToken ct)
+        => LogicalRowsDigestForDatabaseAsync(path, includeLegacy: true, ct);
+
+    private static async Task<string> LogicalRowsDigestForDatabaseAsync(string path, bool includeLegacy, CancellationToken ct)
     {
-        string path = Path.Combine(root, V8QuiescedLocalPair.DatabaseFile);
         V8NormalReadAdmission.RejectLink(path); V8NormalReadAdmission.RejectLink(path + "-wal");
         long bytes = new FileInfo(path).Length, wal = File.Exists(path + "-wal") ? new FileInfo(path + "-wal").Length : 0;
         if (bytes <= 0 || bytes > MaxDatabaseBytes || wal > MaxDatabaseBytes - bytes)
             throw new InvalidDataException("The stopped V8 database exceeds the bounded digest limit.");
-        await using var modelDb = Open(root, readOnly: true);
+        await using var modelDb = OpenDatabase(path, readOnly: true);
         await using var connection = new SqliteConnection(ConnectionString(path, readOnly: true));
         await connection.OpenAsync(ct);
         // One consistent read-only SQLite snapshot for every logical table.
         await using var transaction = connection.BeginTransaction(deferred: true);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long total = 0;
+        if (includeLegacy)
+        {
+            // Every ordinary SQLite table, including legacy data, account
+            // state, migration metadata and autoincrement state, is part of
+            // this independent mixed cut. Only the changing writer claim row
+            // is omitted, and its exact markers are checked separately.
+            var tables = new List<(string Name, string Schema)>();
+            await using (var schema = connection.CreateCommand())
+            {
+                schema.Transaction = transaction;
+                schema.CommandText = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name <> 'V8LocalWriterAdmissions' ORDER BY name COLLATE BINARY";
+                await using var rows = await schema.ExecuteReaderAsync(ct);
+                while (await rows.ReadAsync(ct))
+                {
+                    if (rows.IsDBNull(1) || rows.GetString(1).StartsWith("CREATE VIRTUAL TABLE", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Unsupported table in the stopped mixed database.");
+                    tables.Add((rows.GetString(0), rows.GetString(1)));
+                }
+            }
+            foreach (var table in tables)
+            {
+                var columns = new List<(string Name, int KeyOrder)>();
+                await using (var info = connection.CreateCommand())
+                {
+                    info.Transaction = transaction;
+                    info.CommandText = $"PRAGMA table_info({Quote(table.Name)})";
+                    await using var rows = await info.ExecuteReaderAsync(ct);
+                    while (await rows.ReadAsync(ct)) columns.Add((rows.GetString(1), rows.GetInt32(5)));
+                }
+                if (columns.Count == 0) throw new InvalidDataException("A stopped mixed table has no columns.");
+                string[] names = columns.Select(c => c.Name).Order(StringComparer.Ordinal).ToArray();
+                string[] keys = columns.Where(c => c.KeyOrder > 0).OrderBy(c => c.KeyOrder).Select(c => c.Name).ToArray();
+                if (keys.Length == 0) keys = names;
+                Field(1, Encoding.UTF8.GetBytes(table.Name));
+                Field(10, Encoding.UTF8.GetBytes(table.Schema));
+                foreach (string name in names) Field(2, Encoding.UTF8.GetBytes(name));
+                await using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = $"SELECT {string.Join(',', names.Select(Quote))} FROM {Quote(table.Name)} ORDER BY {string.Join(',', keys.Select(k => Quote(k) + " COLLATE BINARY"))}";
+                await using var reader = await command.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    Field(3, []);
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        if (reader.IsDBNull(i)) Field(4, []);
+                        else if (reader.GetValue(i) is byte[] blob) Field(5, blob);
+                        else if (reader.GetValue(i) is string value) Field(6, new UTF8Encoding(false, true).GetBytes(value));
+                        else if (reader.GetValue(i) is long number)
+                        {
+                            byte[] encoded = new byte[8]; BinaryPrimitives.WriteInt64BigEndian(encoded, number); Field(7, encoded);
+                        }
+                        else if (reader.GetValue(i) is double real)
+                        {
+                            byte[] encoded = new byte[8]; BinaryPrimitives.WriteInt64BigEndian(encoded, BitConverter.DoubleToInt64Bits(real)); Field(9, encoded);
+                        }
+                        else throw new InvalidDataException("An unsupported logical mixed database field was encountered.");
+                    }
+                }
+                Field(8, []);
+            }
+            return Convert.ToHexString(digest.GetHashAndReset());
+        }
         foreach (var entity in modelDb.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n
             && n.StartsWith("V8", StringComparison.Ordinal) && n != "V8LocalWriterAdmissions")
             .OrderBy(e => e.GetTableName(), StringComparer.Ordinal))

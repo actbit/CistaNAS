@@ -117,7 +117,7 @@ internal static class V8StandardLocalEmptyLifecycle
         return identities.Length == 1 && identities[0].DeploymentId == expected.DeploymentId && identities[0].UserId == ownerId;
     }
 
-    private static IQueryable<V8LocalWriterAdmissionRecord> Rows(AppDbContext db) =>
+    internal static IQueryable<V8LocalWriterAdmissionRecord> Rows(AppDbContext db) =>
         db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking();
 
     private static V8LocalWriterAdmissionRecord Next(V8LocalWriterAdmissionRecord old, Guid? writer) => new()
@@ -129,12 +129,15 @@ internal static class V8StandardLocalEmptyLifecycle
 
     private static void RequireEmptyBinding(V8LocalWriterAdmissionRecord row, string location)
     {
-        if (row.StorageIdentitySha256 != location || row.VerifiedOwnerSetSha256 != EmptyOwners
-            || row.VerifiedCutSha256 != EmptyCut(row.DeploymentId, location))
+        if (!IsEmptyBinding(row, location))
             throw new InvalidDataException("A nonempty or foreign binding requires signed cut verification.");
     }
 
-    private static async Task<string> RequireContextAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider legacy,
+    internal static bool IsEmptyBinding(V8LocalWriterAdmissionRecord row, string location)
+        => row.StorageIdentitySha256 == location && row.VerifiedOwnerSetSha256 == EmptyOwners
+            && row.VerifiedCutSha256 == EmptyCut(row.DeploymentId, location);
+
+    internal static async Task<string> RequireContextAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider legacy,
         LocalStorageProvider objects, AppDbContext db, CancellationToken ct)
     {
         string location = V8StandardLocalBindingGate.LocationDigest(layout, legacy, objects, db);
@@ -166,7 +169,7 @@ internal static class V8StandardLocalEmptyLifecycle
         await PublishAsync(legacy, objects, db, previous, desired, ct);
     }
 
-    private static async Task PublishAsync(LocalStorageProvider legacy, LocalStorageProvider objects, AppDbContext db,
+    internal static async Task PublishAsync(LocalStorageProvider legacy, LocalStorageProvider objects, AppDbContext db,
         byte[]? previous, byte[] desired, CancellationToken ct)
     {
         if (!await V8WriterStorageAdmission.CompareExchangeAsync(legacy, previous, desired, ct)
@@ -178,7 +181,7 @@ internal static class V8StandardLocalEmptyLifecycle
             throw new InvalidDataException("Incomplete standard binding remains blocked; stopped recovery is required.");
     }
 
-    private static async Task<bool> MarkersMatchAsync(LocalStorageProvider legacy, LocalStorageProvider objects,
+    internal static async Task<bool> MarkersMatchAsync(LocalStorageProvider legacy, LocalStorageProvider objects,
         byte[] expected, CancellationToken ct) =>
         (await V8WriterStorageAdmission.ReadAsync(legacy, ct)) is { } a && a.AsSpan().SequenceEqual(expected)
         && (await V8WriterStorageAdmission.ReadAsync(objects, ct)) is { } b && b.AsSpan().SequenceEqual(expected);

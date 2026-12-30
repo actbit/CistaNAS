@@ -527,7 +527,7 @@ else
             Nav.NavigateTo("/v8-owner", replace: true);
             return;
         }
-        _v8DefaultCreation = await Profile.IsMixedAsync();
+        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasExistingVolumeControlAsync();
         _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
         try { _sharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
         await LoadVolumesAsync();
@@ -542,7 +542,7 @@ else
             Nav.NavigateTo("/v8-owner", replace: true);
             return;
         }
-        _v8DefaultCreation = await Profile.IsMixedAsync();
+        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasExistingVolumeControlAsync();
         _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
     }
 
