@@ -45,6 +45,8 @@ public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav
             { _observedPrepared = true; return (true, existing, false, true); }
             if (values.SequenceEqual(["prepared-mixed-strict-v1"], StringComparer.Ordinal) && existing)
             { _observedPrepared = true; return (true, true, true, true); }
+            if (values.SequenceEqual(["standard-mixed-existing-v1"], StringComparer.Ordinal) && !existing)
+            { _observedPrepared = true; return (true, false, true, true); }
             return default;
         }
         catch (Exception) { return default; }

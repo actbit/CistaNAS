@@ -112,12 +112,20 @@ if (canonicalServing)
 // the explicitly qualified isolated local writer profile can acquire it.
 await using var firstCommission = await V8FirstOwnerCommissionServing.TryPrepareAsync(builder.Configuration, cista);
 await using var normalWriter = firstCommission is null ? await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista) : null;
+// A standard local bound deployment is recognized through ordinary startup,
+// not the prepared writer flags or a special listener. It must first acquire
+// the exact closed signed claim and its two matching storage markers.
+var standardWriter = firstCommission is null && normalWriter is null && !cista.V8.NormalReadServing.Enabled
+    && !canonicalCandidate && !canonicalServing && !builder.Configuration.GetSection("PrivateV8OwnerPair").Exists()
+    ? await V8StandardLocalServing.TryPrepareBoundAsync(builder.Configuration, cista) : null;
+if (standardWriter is null && cista.V8.StandardLocal.VolumePins.Count != 0)
+    throw new InvalidOperationException("Standard local owner pins cannot be used by another profile or an unbound deployment.");
 // Explicit verified read serving may consume a detached backup copy with a
 // historical writer DB record, never the actual marked writer root. All other
 // ordinary profiles still refuse either durable marker or DB record.
-if (firstCommission is null && normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
-await using var normalRead = firstCommission is null && normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
-await using var pairedOwner = firstCommission is null && normalWriter is null && normalRead is null
+if (firstCommission is null && normalWriter is null && standardWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
+await using var normalRead = firstCommission is null && normalWriter is null && standardWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
+await using var pairedOwner = firstCommission is null && normalWriter is null && standardWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
 if (firstCommission is not null)
     builder.WebHost.ConfigureKestrel(k => k.Listen(firstCommission.Address, firstCommission.Port,
@@ -434,8 +442,9 @@ else if (normalRead is not null)
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalRead.Storage);
 else if (pairedOwner is null)
 {
-    builder.Services.AddCistaNasServices(cista);
-    builder.Services.AddSingleton(new V8SequentialWriterDrain());
+    if (standardWriter is null) builder.Services.AddCistaNasServices(cista);
+    else builder.Services.AddCistaNasServices(cista, standardWriter.Legacy).AddMixedV8ControlServices();
+    builder.Services.AddSingleton(standardWriter?.Drain ?? new V8SequentialWriterDrain());
     if (canonicalServing)
     {
         // Only stock Program can select the canonical constructor, and no
@@ -647,12 +656,15 @@ if (pairedOwner is not null)
 if (!canonicalCandidate && !canonicalServing)
     await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
         app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
-// Refuse a V8 storage claim even on an otherwise ordinary/canonical DB.
-await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(
-    app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
-// The existing storage-side guard takes precedence: rejected misbound DBs
-// must remain untouched, including their SQLite WAL coordination files.
-V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
+// Only a successful standard-local admission can use its exact marked root.
+// Other ordinary/canonical profiles still refuse that root and database.
+if (standardWriter is null)
+{
+    await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(
+        app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
+    // Storage-side guard takes precedence over any database initialization.
+    V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
+}
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
@@ -722,6 +734,16 @@ using (var initScope = app.Services.CreateAsyncScope())
             ?? throw new InvalidOperationException("Canonical writer admission is refused.");
         canonicalAdmitted = true;
         app.Logger.LogInformation("CANONICAL_WRAP_RUNTIME_ADMITTED");
+    }
+    else if (standardWriter is not null)
+    {
+        // Current exact schema was verified before admission. No migrations,
+        // initialization or connection changes while the V8 pair is claimed.
+        if (!db.Database.IsSqlite() || !Path.GetFullPath(db.Database.GetDbConnection().DataSource).Equals(
+                standardWriter.DatabasePath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            || !(await db.Database.GetAppliedMigrationsAsync()).SequenceEqual(db.Database.GetMigrations()))
+            throw new InvalidOperationException("Ordinary standard V8 database differs from the admitted pair.");
+        await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(db, CancellationToken.None);
     }
     else
     {
@@ -886,12 +908,13 @@ using (var initScope = app.Services.CreateAsyncScope())
 
 // Every ordinary HTTP request (including auth, files, WebDAV, and
 // streaming) holds an in-process lease until its handler returns.
-if (canonicalRequests is not null)
+var ordinaryRequests = canonicalRequests ?? standardWriter?.Drain;
+if (ordinaryRequests is not null)
 {
-    app.Lifetime.ApplicationStopping.Register(canonicalRequests.StopAccepting);
+    app.Lifetime.ApplicationStopping.Register(ordinaryRequests.StopAccepting);
     app.Use(async (context, next) =>
     {
-        using var lease = canonicalRequests.TryEnter();
+        using var lease = ordinaryRequests.TryEnter();
         if (lease is null) { context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable; return; }
         await next();
     });
@@ -924,6 +947,19 @@ else
 // リバースプロキシ（nginx / Caddy / Traefik）背後で正しい IP とスキームを取得
 // X-Forwarded-For / X-Forwarded-Proto ヘッダーを信用する
 app.UseForwardedHeaders();
+if (standardWriter is not null)
+{
+    // Standard-local V8 requires the ordinary real TLS connection, not an
+    // asserted forwarded scheme or unrelated host. Keep V7 routes separate.
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Path.StartsWithSegments("/api/v8")
+            && (!ctx.Request.IsHttps || ctx.Features.Get<Microsoft.AspNetCore.Http.Features.ITlsConnectionFeature>() is null
+                || !standardWriter.HostAllowed(ctx.Request.Host.Host)))
+        { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+        await next(ctx);
+    });
+}
 
 // レスポンス圧縮（WASM アセットの brotli/gzip 配信）
 app.UseResponseCompression();
@@ -966,6 +1002,7 @@ app.Use(async (context, next) =>
     }
     await next();
 });
+if (standardWriter is not null) V8MixedLegacyRuntime.UseLegacyGuards(app);
 app.UseAuthorization();
 
 app.UseStaticFiles(new StaticFileOptions
@@ -990,11 +1027,19 @@ app.MapGroup("/api").MapV7Api();
 // Owner volume/namespace/file writes and delivery are still not registered
 // in ordinary startup; paired recovery and all writer gates remain required.
 var v8WriterDrain = app.Services.GetRequiredService<V8SequentialWriterDrain>();
-if (cista.V8.EnrollmentEnabled)
-    app.MapV8SigningIdentity(cista.V8.DeploymentId, writerDrain: v8WriterDrain);
-if (cista.V8.ReceiverSlotManagementEnabled)
-    app.MapV8ReceiverSlots(cista.V8.DeploymentId, v8WriterDrain);
-app.MapConfiguredV8PasswordVault(cista.V8, v8WriterDrain);
+if (standardWriter is not null)
+{
+    app.MapStandardLocalV8Serving(standardWriter);
+    app.MapFallback("/api/v8/{**path}", ctx => { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return Task.CompletedTask; });
+}
+else
+{
+    if (cista.V8.EnrollmentEnabled)
+        app.MapV8SigningIdentity(cista.V8.DeploymentId, writerDrain: v8WriterDrain);
+    if (cista.V8.ReceiverSlotManagementEnabled)
+        app.MapV8ReceiverSlots(cista.V8.DeploymentId, v8WriterDrain);
+    app.MapConfiguredV8PasswordVault(cista.V8, v8WriterDrain);
+}
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")
@@ -1018,7 +1063,18 @@ dav.MapMethods("{*path}", ["MKCOL"],
 
 app.MapDefaultEndpoints();
 
-if (!canonicalServing)
+if (standardWriter is not null)
+{
+    try
+    {
+        await app.StartAsync();
+        await app.WaitForShutdownAsync();
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        await standardWriter.StopAfterHostAsync(app, stop.Token);
+    }
+    finally { await app.DisposeAsync(); }
+}
+else if (!canonicalServing)
 {
     app.Run();
 }

@@ -1,3 +1,4 @@
+using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 
@@ -34,37 +35,71 @@ internal static class V8VerifiedServingEndpoints
         app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
         if (normalWriter is null)
             app.MapV8PinnedFileReads(deployment, objects, readOnly: true, useMetadataReadRateLimit: true);
+        else MapVerifiedWritableRoutes(app, deployment, objects, normalWriter.Drain, normalWriter.Open,
+            normalWriter.IsNormalHttps, normalWriter.AdmissionLimits);
+    }
+
+    // Already-admitted standard local serving uses the ordinary app's HTTPS,
+    // account and V7 routes. The unkeyed provider remains the legacy provider.
+    internal static void MapStandardLocalV8Serving(this IEndpointRouteBuilder app, V8StandardLocalServing writer)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        Guid deployment = writer.DeploymentId;
+        IStorageProvider objects = writer.Storage;
+        var drain = writer.Drain;
+        app.MapV8SigningIdentity(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
+            useMetadataReadRateLimit: true, normalSignedOwnerMode: V8StandardLocalServing.OwnerMode);
+        app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
+            useMetadataReadRateLimit: true, standardWriter: writer);
+        // A navigation hint only; no signed creation/control capability is
+        // advertised until those ordinary paths have been separately admitted.
+        app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-mixed-existing-v1";
+            return Results.NoContent();
+        });
+        app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: true, useMetadataReadRateLimit: true);
+        app.MapV8SlotDelivery(deployment, writerDrain: drain, readOnly: true, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
+        MapVerifiedWritableRoutes(app, deployment, objects, drain, writer.Open, true, writer.AdmissionLimits, allowInline: false);
+    }
+
+    private static void MapVerifiedWritableRoutes(IEndpointRouteBuilder app, Guid deployment, IStorageProvider objects,
+        V8SequentialWriterDrain drain, Func<AppDbContext> open, bool normalHttps, V8NormalWriterAdmissionLimits limits, bool allowInline = true)
+    {
+        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true, useMetadataReadRateLimit: true);
+        // The ordinary standard path must keep restorable streamed-initial
+        // history. Previously qualified isolated modes retain their old routes.
+        if (allowInline)
+        {
+            app.MapV8SignedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: limits.Inline);
+            app.MapV8NamedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: limits.Inline);
+            app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: limits.Inline);
+            app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: limits.Inline);
+            app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: limits.Inline);
+        }
+        app.MapV8NamespaceDirectories(deployment, drain);
+        app.MapV8NamespaceChildDirectories(deployment, drain);
+        app.MapV8NamespaceNestedDirectories(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceRenames(deployment, drain);
+        app.MapV8NamespaceUnlinks(deployment, drain);
+        app.MapV8NamespaceFileMoves(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceFileUnlinks(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceFileReplacements(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8DirectoryMutations(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapNormalWriterInitialCapacity(deployment, open, objects, drain, normalHttps, limits);
+        if (normalHttps)
+        {
+            app.MapNormalResolvedSequentialStreams(deployment, open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: limits.Sequential, initialOverlayLimits: limits.Overlay);
+            app.MapNormalResolvedDifferentialReplacement(deployment, open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: limits.Delta);
+        }
         else
         {
-            var drain = normalWriter.Drain;
-            app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true, useMetadataReadRateLimit: true);
-            app.MapV8SignedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
-            app.MapV8NamedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
-            app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
-            app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
-            app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
-            app.MapV8NamespaceDirectories(deployment, drain);
-            app.MapV8NamespaceChildDirectories(deployment, drain);
-            app.MapV8NamespaceNestedDirectories(deployment, drain, useMetadataReadRateLimit: true);
-            app.MapV8NamespaceRenames(deployment, drain);
-            app.MapV8NamespaceUnlinks(deployment, drain);
-            app.MapV8NamespaceFileMoves(deployment, drain, useMetadataReadRateLimit: true);
-            app.MapV8NamespaceFileUnlinks(deployment, drain, useMetadataReadRateLimit: true);
-            app.MapV8NamespaceFileReplacements(deployment, drain, useMetadataReadRateLimit: true);
-            app.MapV8DirectoryMutations(deployment, drain, useMetadataReadRateLimit: true);
-            app.MapNormalWriterInitialCapacity(deployment, normalWriter.Open, objects, drain, normalWriter.IsNormalHttps, normalWriter.AdmissionLimits);
-            if (normalWriter.IsNormalHttps)
-            {
-                app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
-                    writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
-                app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: normalWriter.AdmissionLimits.Delta);
-            }
-            else
-            {
-                app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
-                    writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
-                app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: normalWriter.AdmissionLimits.Delta);
-            }
+            app.MapPrivateResolvedSequentialStreams(deployment, open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: limits.Sequential, initialOverlayLimits: limits.Overlay);
+            app.MapPrivateResolvedDifferentialReplacement(deployment, open, objects, explicitlyEnabled: true, writerDrain: drain, writeLimits: limits.Delta);
         }
     }
 }

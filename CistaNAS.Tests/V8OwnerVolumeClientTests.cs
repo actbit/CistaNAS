@@ -102,6 +102,7 @@ public sealed class V8OwnerVolumeClientTests
     [InlineData("verified-normal-writer-strict-signed-volume-vault-control-v1", true)]
     [InlineData("verified-normal-writer-mixed-strict-signed-volume-control-v1", false)]
     [InlineData("verified-normal-writer-mixed-strict-signed-volume-vault-control-v1", true)]
+    [InlineData("verified-normal-writer-mixed-existing-signed-v1", false)]
     public async Task StrictNormalReadRequiresMatchingIndependentSignedProof(string mode, bool vault)
     {
         V8SignedOwnerVolumeBootstrap? signed = null;
@@ -131,7 +132,9 @@ public sealed class V8OwnerVolumeClientTests
             return Task.FromResult(Json(signed!));
         }, servingMode: mode));
         var own = (await client.GetOwnAsync())!;
-        Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof && client.CanCreateSignedOwnerVolume);
+        Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof);
+        bool existingOnly = mode == "verified-normal-writer-mixed-existing-signed-v1";
+        Assert.Equal(!existingOnly, client.CanCreateSignedOwnerVolume);
         bool mixed = mode.Contains("-mixed-", StringComparison.Ordinal);
         Assert.Equal(mixed, client.IsVerifiedMixedV8WriterSession);
         Assert.Equal(!mixed, client.IsExclusiveV8VolumeHome);
@@ -139,9 +142,23 @@ public sealed class V8OwnerVolumeClientTests
         Assert.Equal(vault, client.CanUsePasswordVault);
         Assert.True(await client.IsOwnerVolumeManagementAvailableAsync(own));
         var session = client.BindOwnerVolumes(own, Deployment, Pin);
-        var draft = client.PrepareSignedOwnerVolume(session, Volume, "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8);
-        using (var body = draft.CreateContent())
+        if (existingOnly)
+        {
+            Assert.False(client.CanWriteExistingVolumeControlPlane);
+            Assert.Throws<NotSupportedException>(() => client.PrepareSignedOwnerVolume(session, Volume,
+                "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8));
+            // This volume was already signed during registration; reading it
+            // verifies that proof but does not advertise a creation mutation.
+            using var material = V8OwnerPasswordBootstrap.Create(Expected, "synthetic strict volume phrase"u8);
+            signed = V8CommunicationIdentity.SignOwnerVolumeCreation("synthetic enrollment phrase"u8,
+                own.Enrollment!.Salt, 1, Expected, Pin, material.PasswordWrap);
+        }
+        else
+        {
+            var draft = client.PrepareSignedOwnerVolume(session, Volume, "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8);
+            using var body = draft.CreateContent();
             signed = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await body.ReadFromJsonAsync<V8SignedOwnerVolumeBootstrap>());
+        }
         var opened = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, Volume));
         Assert.Equal(V8OwnerVolumeCreationVerification.WrapDigest(signed.PasswordWrap), V8OwnerVolumeCreationVerification.WrapDigest(opened.PasswordWrap));
         for (fault = 1; fault <= 3; fault++)
