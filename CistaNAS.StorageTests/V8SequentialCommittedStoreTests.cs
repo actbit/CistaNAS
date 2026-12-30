@@ -2755,8 +2755,24 @@ public sealed class V8SequentialCommittedStoreTests
                         .Where(r => r.FileId == scope.FileId).OrderBy(r => r.CompletedGeneration).ToArrayAsync();
                     Assert.Equal(Enumerable.Range(1, maximum + 2).Select(n => (long?)n), allHistoryReceipts.Select(r => r.CompletedGeneration));
                     Assert.Equal(maximum + 2, allHistoryReceipts.Select(r => r.SaveId).Distinct().Count());
-                    Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout, i => retainedOld.Key(scope, i),
-                        restoreObjects, historyObjects, verifiedHistorical.Keys));
+                    // The original inline G1 predecessor has its own retained
+                    // independent pair (beforePair/beforeObjects). The final
+                    // differential pair and supplement cover G2 onward; do not
+                    // pretend they contain the old inline predecessor.
+                    var priorRecord = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(beforePair)
+                        .ReadCommittedOwnAsync(scope, owner, 1));
+                    Assert.Equal(retainedOld.SaveId, priorRecord.Manifest!.SaveId);
+                    Assert.Equal(allHistoryReceipts[0].SaveId, retainedOld.SaveId);
+                    foreach (var item in retainedOld.Chunks)
+                    {
+                        string key = retainedOld.Key(scope, item.Ordinal);
+                        byte[] original = Assert.IsType<byte[]>(await storage.ReadAsync(key, login.Token));
+                        byte[] previous = Assert.IsType<byte[]>(await beforeObjects.ReadAsync(key, login.Token));
+                        Assert.Equal(item.Sha256, SHA256.HashData(original));
+                        Assert.Equal(item.Sha256, SHA256.HashData(previous));
+                    }
+                    Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout, i => retainedOld.Key(scope, i), beforeObjects));
+                    Console.WriteLine($"V8_RISK_RETAINED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")} ID=R-148 G1_SEPARATE_PRIOR_PAIR_RETAINED SOURCE_OBJECTS_EXACT FULL_SHA={Convert.ToHexString(SHA256.HashData(old))}");
                     Assert.Equal(sha, await ReadShaAsync(layout, i => V8SequentialStagingService.ObjectKey(request, i),
                         restoreObjects, historyObjects, verifiedHistorical.Keys));
                     using var restoredHashes = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
