@@ -1,0 +1,39 @@
+name: V8 SQLite default root boundary qualification
+on:
+  push:
+    branches: [test/v8-risk-sqlite-default-roots]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v8-sqlite-default-roots-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  sqlite-default-roots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Verify SQLite default root count and independent restores
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj \
+            --filter 'FullyQualifiedName~SqliteNormalDefaultFourStreamRootsBoundaryRestore' \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=sqlite-default-roots.trx' \
+            --results-directory artifacts/test-results
+          report=artifacts/test-results/sqlite-default-roots.trx
+          test "$(grep -Ec 'V8_RISK_SQLITE_DEFAULT_ROOT RESTORED G1 SHA=[0-9A-F]{64} BYTES=[0-9]+' "$report")" = 4
+          grep -E 'V8_RISK_SQLITE_DEFAULT_ROOT ID=R-158 ROOTS=4/4 AVAILABLE_SEQUENCE=3,2,1,0 EXACT_RECEIPTS_AND_RESTORE' "$report"
+          grep -E 'V8_RISK_SQLITE_DEFAULT_ROOT ID=R-159 FIFTH_SOURCE_0 NO_ADMISSION_NO_ORDINAL_NO_RECEIPT DB_AND_OBJECTS_EXACT' "$report"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: sqlite-default-roots-qualification-results
+          path: artifacts/test-results/*.trx
+          retention-days: 14
