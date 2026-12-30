@@ -1,7 +1,7 @@
 name: V8 native GiB qualification
 on:
   push:
-    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial, test/v8-risk-four-gib, test/v8-risk-four-gib-optimized, test/v8-risk-capacity-last-byte, test/v8-risk-capacity-last-byte-https, test/v8-risk-sqlite-db-full, test/v8-risk-pg-diskfull, test/v8-risk-recipient-two-sessions, test/v8-risk-recipient-two-browser, test/v8-risk-s3-key-collision, test/v8-risk-verified-fixtures]
+    branches: [feat/v8-gib-initial-overlay, test/v8-risk-two-gib, test/v8-risk-native-boundaries, test/v8-risk-token-expiry, test/v8-risk-native-random, test/v8-risk-native-truncate, test/v8-risk-native-handles, test/v8-risk-native-noop-overflow, test/v8-risk-native-identical, test/v8-risk-native-open-move, test/v7-risk-native-boundaries, test/v8-risk-malformed-http, test/v8-risk-replay-http, test/v8-risk-interruption-http, test/v8-risk-replay-sqlite, test/v8-risk-communication-combined, test/v8-risk-concurrent-read, test/v8-risk-owner-read-lease, test/v8-risk-commit-crash, test/v8-risk-root-boundary, test/v8-risk-ordinal-order, test/v8-risk-root-128, test/v8-risk-authorization, test/v8-risk-ordinal-sqlite, test/v8-risk-ordinal-digest-pg, test/v8-risk-ordinal-digest-sqlite, test/v8-risk-pinned-sqlite, test/v8-risk-capacity-race, test/v8-risk-native-pinned-read, test/v8-risk-s3-errors, test/v8-risk-sqlite-local-faults, test/v8-risk-db-disconnect, test/v8-risk-stock-s3, test/v8-risk-sqlite-db-disconnect, test/v8-risk-sqlite-readonly, test/v8-risk-sqlite-lock, test/v8-risk-sqlite-postcommit, test/v8-risk-sqlite-diskfull, test/v8-risk-pg-readonly, test/v8-risk-pg-postcommit, test/v8-risk-db-faults-combined, test/v8-risk-s3-capacity, test/v8-risk-native-conflict, test/v8-risk-native-move-save, test/v8-risk-native-delete-save, test/v8-risk-writer-page-profile, test/v8-risk-recipient-revoke-pg, test/v8-risk-s3-capacity-initial, test/v8-risk-four-gib, test/v8-risk-four-gib-optimized, test/v8-risk-capacity-last-byte, test/v8-risk-capacity-last-byte-https, test/v8-risk-sqlite-db-full, test/v8-risk-pg-diskfull, test/v8-risk-recipient-two-sessions, test/v8-risk-recipient-two-browser, test/v8-risk-s3-key-collision, test/v8-risk-verified-fixtures, test/v8-risk-native-folder-create, test/v8-risk-cross-volume, test/v8-risk-s3-delay, test/v8-risk-native-verified]
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: ${{ fromJSON(github.ref == 'refs/heads/test/v8-risk-verified-fixtures' && '["capacity-last-byte","capacity-last-byte-https","sqlite-db-full","pg-diskfull","recipient-two-sessions","recipient-two-browser","s3-key-collision"]' || github.ref == 'refs/heads/test/v8-risk-db-faults-combined' && '["sqlite-faults-combined","pg-readonly","pg-postcommit","s3-capacity"]' || '["original"]') }}
+        profile: ${{ fromJSON(github.ref == 'refs/heads/test/v8-risk-native-verified' && '["native-folder-create","cross-volume","s3-delay"]' || github.ref == 'refs/heads/test/v8-risk-verified-fixtures' && '["capacity-last-byte","capacity-last-byte-https","sqlite-db-full","pg-diskfull","recipient-two-sessions","recipient-two-browser","s3-key-collision"]' || github.ref == 'refs/heads/test/v8-risk-db-faults-combined' && '["sqlite-faults-combined","pg-readonly","pg-postcommit","s3-capacity"]' || '["original"]') }}
     env:
       QA_REF: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && 'refs/heads/test/v8-risk-s3-capacity' || (matrix.profile == 'original' && github.ref || format('refs/heads/test/v8-risk-{0}', matrix.profile)) }}
       CISTANAS_QA_PG_RISK_S3_CAPACITY_INITIAL: ${{ github.ref == 'refs/heads/test/v8-risk-s3-capacity-initial' && '1' || '0' }}
@@ -437,7 +437,7 @@ jobs:
           fi
           export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
           export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
-          if [[ "$QA_REF" == refs/heads/test/v8-risk-stock-s3 ]]; then
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-stock-s3 || "$QA_REF" == refs/heads/test/v8-risk-s3-delay ]]; then
             export CISTANAS_QA_PG_S3_FAULT_CONTROL="$RUNNER_TEMP/v8-s3-fault-control.json"
             export CISTANAS_QA_PG_S3_FAULT_TRACE="$RUNNER_TEMP/v8-s3-fault-trace.jsonl"
             python3 .github/qa/v8-stock-s3-fault-relay.py --upstream-port "$s3_port" \
@@ -478,7 +478,7 @@ jobs:
             unset CISTANAS_QA_PG_LINUX_GIB
             export CISTANAS_QA_PG_LINUX_RISK_BOUNDARIES=1
             pages=96 bytes=100663296 candidates=128
-          elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-random || "$QA_REF" == refs/heads/test/v8-risk-native-truncate || "$QA_REF" == refs/heads/test/v8-risk-native-handles || "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical || "$QA_REF" == refs/heads/test/v8-risk-native-open-move || "$QA_REF" == refs/heads/test/v8-risk-native-conflict || "$QA_REF" == refs/heads/test/v8-risk-native-move-save || "$QA_REF" == refs/heads/test/v8-risk-native-delete-save ]]; then
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-random || "$QA_REF" == refs/heads/test/v8-risk-native-truncate || "$QA_REF" == refs/heads/test/v8-risk-native-handles || "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical || "$QA_REF" == refs/heads/test/v8-risk-native-open-move || "$QA_REF" == refs/heads/test/v8-risk-native-conflict || "$QA_REF" == refs/heads/test/v8-risk-native-move-save || "$QA_REF" == refs/heads/test/v8-risk-native-delete-save || "$QA_REF" == refs/heads/test/v8-risk-native-folder-create ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             if [[ "$QA_REF" == refs/heads/test/v8-risk-native-truncate ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_TRUNCATE=1
@@ -490,6 +490,8 @@ jobs:
               export CISTANAS_QA_PG_LINUX_RISK_MOVE_SAVE=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-delete-save ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_DELETE_SAVE=1
+            elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-folder-create ]]; then
+              export CISTANAS_QA_PG_LINUX_RISK_FOLDER_CREATE=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-open-move ]]; then
               export CISTANAS_QA_PG_LINUX_RISK_OPEN_MOVE=1
             elif [[ "$QA_REF" == refs/heads/test/v8-risk-native-noop-overflow || "$QA_REF" == refs/heads/test/v8-risk-native-identical ]]; then
@@ -552,6 +554,12 @@ jobs:
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-key-collision ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_S3_KEY_COLLISION=1
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-cross-volume ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_RISK_CROSS_VOLUME=1 CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE=1
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-delay ]]; then
+            unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
+            export CISTANAS_QA_PG_RISK_S3_DELAY=1
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-pg-readonly ]]; then
             unset CISTANAS_QA_PG_LINUX_GIB CISTANAS_QA_PG_LINUX_DENSE
             export CISTANAS_QA_PG_RISK_DB_READ_ONLY=1
@@ -606,6 +614,10 @@ jobs:
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-key-collision ]]; then
             grep -E 'V8_RISK_S3_KEY_COLLISION ID=R-110 REAL_CONDITIONAL_PUTS=(409|412),(409|412) G1_CURRENT NO_READY_NO_RECEIPT CIPHER_SHA=[0-9A-F]{64} DB_SHA=[0-9A-F]{64} OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2_AND_CURRENT_G3' artifacts/test-results/pg-stock-gib-native.trx
+          elif [[ "$QA_REF" == refs/heads/test/v8-risk-s3-delay ]]; then
+            grep -F 'V8_RISK_S3_DELAY ID=R-111 ACTUAL_GET_DELAY CLIENT_DEADLINE DESTINATION_UNCHANGED' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_S3_DELAY ID=R-111 ACTUAL_PUT_DELAY CLIENT_DEADLINE EXACT_STORED_CIPHER_SHA=[0-9A-F]{64} G1_CURRENT NO_READY_NO_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2_AND_CURRENT_G3' artifacts/test-results/pg-stock-gib-native.trx
           elif [[ "$QA_REF" == refs/heads/test/v8-risk-pg-readonly ]]; then
             grep -E 'V8_RISK_PG_READ_ONLY ID=R-114 ACTUAL_DB_READ_ONLY HTTP=[0-9]+ G1_CURRENT NO_RECEIPT STAGED=[0-9]+ OBJECTS_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
             grep -F 'V8_RISK_PG_READ_ONLY EXACT_FINAL_RETRY HTTP200' artifacts/test-results/pg-stock-gib-native.trx
@@ -633,7 +645,7 @@ jobs:
               grep -F 'V8_RISK_S3_CAPACITY_INITIAL EXACT_CIPHERTEXT_RETRY G1_ONE_DESCRIPTOR_ONE_NAME_ONE_RECEIPT' artifacts/test-results/pg-stock-gib-native.trx
             fi
             grep -E 'V8_RISK_REPLAY_RESTORED EXACT_G2_RECEIPT=1 EXACT_G2_OBJECTS=[0-9]+ RETAINED_G1_G2_AND_CURRENT_G3' artifacts/test-results/pg-stock-gib-native.trx
-          elif [[ "$QA_REF" != refs/heads/test/v8-risk-native-random && "$QA_REF" != refs/heads/test/v8-risk-native-truncate && "$QA_REF" != refs/heads/test/v8-risk-native-handles && "$QA_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$QA_REF" != refs/heads/test/v8-risk-native-identical && "$QA_REF" != refs/heads/test/v8-risk-native-open-move && "$QA_REF" != refs/heads/test/v8-risk-native-conflict && "$QA_REF" != refs/heads/test/v8-risk-native-move-save && "$QA_REF" != refs/heads/test/v8-risk-native-delete-save && "$QA_REF" != refs/heads/test/v7-risk-native-boundaries && "$QA_REF" != refs/heads/test/v8-risk-malformed-http && "$QA_REF" != refs/heads/test/v8-risk-replay-http && "$QA_REF" != refs/heads/test/v8-risk-interruption-http && "$QA_REF" != refs/heads/test/v8-risk-communication-combined && "$QA_REF" != refs/heads/test/v8-risk-concurrent-read && "$QA_REF" != refs/heads/test/v8-risk-owner-read-lease && "$QA_REF" != refs/heads/test/v8-risk-root-boundary && "$QA_REF" != refs/heads/test/v8-risk-ordinal-order && "$QA_REF" != refs/heads/test/v8-risk-ordinal-digest-pg && "$QA_REF" != refs/heads/test/v8-risk-capacity-race && "$QA_REF" != refs/heads/test/v8-risk-stock-s3 ]]; then
+          elif [[ "$QA_REF" != refs/heads/test/v8-risk-native-random && "$QA_REF" != refs/heads/test/v8-risk-native-truncate && "$QA_REF" != refs/heads/test/v8-risk-native-handles && "$QA_REF" != refs/heads/test/v8-risk-native-noop-overflow && "$QA_REF" != refs/heads/test/v8-risk-native-identical && "$QA_REF" != refs/heads/test/v8-risk-native-open-move && "$QA_REF" != refs/heads/test/v8-risk-native-conflict && "$QA_REF" != refs/heads/test/v8-risk-native-move-save && "$QA_REF" != refs/heads/test/v8-risk-native-delete-save && "$QA_REF" != refs/heads/test/v7-risk-native-boundaries && "$QA_REF" != refs/heads/test/v8-risk-malformed-http && "$QA_REF" != refs/heads/test/v8-risk-replay-http && "$QA_REF" != refs/heads/test/v8-risk-interruption-http && "$QA_REF" != refs/heads/test/v8-risk-communication-combined && "$QA_REF" != refs/heads/test/v8-risk-concurrent-read && "$QA_REF" != refs/heads/test/v8-risk-owner-read-lease && "$QA_REF" != refs/heads/test/v8-risk-root-boundary && "$QA_REF" != refs/heads/test/v8-risk-ordinal-order && "$QA_REF" != refs/heads/test/v8-risk-ordinal-digest-pg && "$QA_REF" != refs/heads/test/v8-risk-capacity-race && "$QA_REF" != refs/heads/test/v8-risk-stock-s3 && "$QA_REF" != refs/heads/test/v8-risk-native-folder-create && "$QA_REF" != refs/heads/test/v8-risk-cross-volume ]]; then
             grep -F "V8_DENSE_NATIVE_WRITE PAGES=${pages} PAGE_BYTES=1048576" artifacts/test-results/pg-mixed-linux-dense-native-gui.trx
             grep -E "V8_DENSE_RESTORED_OVERLAY_CANDIDATES=[0-9]+ LIMIT=${candidates}" artifacts/test-results/pg-stock-gib-native.trx
             grep -E 'V8_DENSE_HISTORY_SUPPLEMENT_INDEPENDENT VERIFIED_OBJECTS=[1-9][0-9]* BYTES=[1-9][0-9]* SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
@@ -654,6 +666,33 @@ jobs:
             grep -F 'V8_RISK_ORDINAL ID=R-095 EXACT_MISSING_1_LATE_ACK ALL_ORDINALS G1_CURRENT' artifacts/test-results/pg-stock-gib-native.trx
             for risk in R-310 R-311; do
               grep -E "V8_RISK_ORDINAL ID=$risk DB_AND_OBJECTS_EXACT DB_SHA=[0-9A-Fa-f]{64} OBJECT_SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+            done
+          fi
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-native-folder-create ]]; then
+            for iteration in 0 1 2; do
+              grep -E "V8_RISK_RANDOM_NATIVE ID=R-076 ITERATION=${iteration} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-mixed-linux-native-gui.trx
+            done
+            for generation in 1 2 3; do
+              grep -E "V8_RISK_RANDOM_RESTORED ID=R-076 GENERATION=${generation} BYTES=[0-9]+ SHA=[0-9A-F]{64}" artifacts/test-results/pg-stock-gib-native.trx
+            done
+            grep -F 'V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 DIRTY_CHILD_FIRST PARENT_MOVE_EXPLICIT_CONFLICT CHILD_G1_CONFIRMED' artifacts/test-results/pg-mixed-linux-native-gui.trx
+            grep -F 'V8_RISK_NATIVE_FOLDER_CREATE ID=R-076 PARENT_MOVE_FIRST STALE_CHILD_CREATE_EXPLICIT_ERROR' artifacts/test-results/pg-mixed-linux-native-gui.trx
+            grep -F 'V8_RISK_NATIVE_FOLDER_CREATE_RESTORED ID=R-076 STABLE_PARENT NEW_PATH_ONLY EXACT_G1_G2_G3_RECEIPTS NO_STALE_CHILD' artifacts/test-results/pg-stock-gib-native.trx
+            grep -E 'V8_RISK_RANDOM_HTTPS ID=R-076 GENERATION=3 BYTES=[0-9]+ SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-gib-native.trx
+          fi
+          if [[ "$QA_REF" == refs/heads/test/v8-risk-cross-volume ]]; then
+            report=artifacts/test-results/pg-stock-gib-native.trx
+            grep -F 'V8_RISK_CROSS_VOLUME ID=R-080 SAME_OWNER_TWO_LOGINS SAME_NAME DISTINCT_VOLUME_FILE_AND_GROUP_KEYS PARALLEL_G1_G2 RELOGIN' "$report"
+            grep -F 'V8_RISK_CROSS_VOLUME ID=R-080 DISTINCT_IDS BOTH_VOLUMES_INDEPENDENT_G1_G2 EXACT_RECEIPTS' "$report"
+            for generation in 1 2; do
+              grep -F "V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM=LINUX PARALLEL_GENERATION=${generation} TWO_MOUNTS_DETACHED" "$report"
+            done
+            for volume in 0 1; do
+              for generation in 1 2; do
+                grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=NATIVE_PARALLEL VOLUME_INDEX=${volume} GENERATION=${generation} SHA=[0-9A-F]{64}" "$report"
+                grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=INDEPENDENT VOLUME_INDEX=${volume} GENERATION=${generation} SHA=[0-9A-F]{64}" "$report"
+              done
+              grep -E "V8_RISK_CROSS_VOLUME ID=R-080 ROUTE=HTTPS_RELOGIN VOLUME_INDEX=${volume} GENERATION=2 SHA=[0-9A-F]{64}" "$report"
             done
           fi
           if [[ "$QA_REF" == refs/heads/test/v8-risk-capacity-race ]]; then

@@ -5,6 +5,7 @@ import http.client
 import http.server
 import json
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -82,7 +83,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
             except FileNotFoundError:
                 control = None
             # Fault only the exact scoped ciphertext PUT selected by the test.
-            if self.command == "PUT" and control and urlsplit(self.path).path == control["path"]:
+            if self.command == "PUT" and control and "status" in control and urlsplit(self.path).path == control["path"]:
                 status = control["status"]
                 if status not in (403, 503):
                     raise ValueError("fault status")
@@ -110,6 +111,19 @@ class Relay(http.server.BaseHTTPRequestHandler):
             payload = reply.read(MAX_BODY + 1)
             if len(payload) > MAX_BODY:
                 raise ValueError("response bound")
+            # Relay the genuine store response only after a bounded delay.
+            # The test sets a real client deadline after seeing this marker.
+            # The PUT may already be committed by S3, even if its response is
+            # lost; exact replay must reconcile the immutable bytes.
+            if control and control.get("delay") == 8 and self.command == control.get("method") and urlsplit(self.path).path == control["path"]:
+                record = {"event": "upstream_complete", "method": self.command, "status": reply.status,
+                          "pathSha": hashlib.sha256(control["path"].encode()).hexdigest().upper()}
+                with args.trace.open("a") as trace:
+                    trace.write(json.dumps(record) + "\n")
+                time.sleep(8)
+                record["event"] = "delay_elapsed"
+                with args.trace.open("a") as trace:
+                    trace.write(json.dumps(record) + "\n")
             self.send_response(reply.status, reply.reason)
             for name, value in reply.getheaders():
                 if name.lower() not in HOP | {"content-length", "transfer-encoding", "server", "date"}:

@@ -205,7 +205,12 @@ internal static class V8MixedStockBrowserQualification
         await page.Locator("form input").Nth(0).PressAsync("Tab");
         await page.Locator("form input[type=password]").FillAsync(login);
         await page.Locator("form input[type=password]").PressAsync("Tab");
-        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        var authResponse = await page.RunAndWaitForResponseAsync(
+            () => page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync(),
+            response => response.Request.Method == "POST" && new Uri(response.Url).AbsolutePath == "/api/v1/auth/login",
+            new() { Timeout = timeout });
+        Console.WriteLine($"V8_MIXED_BROWSER_LOGIN_HTTP={authResponse.Status}");
+        Assert.Equal(200, authResponse.Status);
         await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
         Assert.Equal(origin.GetLeftPart(UriPartial.Authority), new Uri(page.Url).GetLeftPart(UriPartial.Authority));
         await page.GetByRole(AriaRole.Link, new() { Name = "Home", Exact = true }).ClickAsync();
@@ -346,7 +351,12 @@ internal static class V8MixedStockBrowserQualification
         await page.Locator("form input").Nth(0).PressAsync("Tab");
         await page.Locator("form input[type=password]").FillAsync(login);
         await page.Locator("form input[type=password]").PressAsync("Tab");
-        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        var reAuthResponse = await page.RunAndWaitForResponseAsync(
+            () => page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync(),
+            response => response.Request.Method == "POST" && new Uri(response.Url).AbsolutePath == "/api/v1/auth/login",
+            new() { Timeout = timeout });
+        Console.WriteLine($"V8_MIXED_BROWSER_RELOGIN_HTTP={reAuthResponse.Status}");
+        Assert.Equal(200, reAuthResponse.Status);
         await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
         await page.Locator("#v8-owner-fingerprint").WaitForAsync(new() { Timeout = timeout });
         Assert.True(string.IsNullOrEmpty(await page.Locator("#v8-owner-fingerprint").InputValueAsync()), "The independent fingerprint must be re-entered.");
