@@ -1714,6 +1714,9 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-history-pg.trx" \
             --results-directory artifacts/test-results
           grep -oE 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
+          grep -oE 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-148 G1_SEPARATE_PRIOR_PAIR_RETAINED SOURCE_OBJECTS_EXACT FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
+          grep -oE 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-148 ALL_GENERATIONS=36 DELTA_SAVES=34 EXACT_RECEIPTS_CHARGES_PHYSICAL_REFS INDEPENDENT_FULL_SHA_SET=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
+          [[ "$(grep -oE 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-148 GENERATION=[0-9]+ FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx | sort -u | wc -l)" -eq 34 ]]
           grep -F 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/expanded-history-pg.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
@@ -2037,6 +2040,9 @@ jobs:
           grep -oE 'V8_DELTA_HISTORY_SQLITE_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
           grep -F 'V8_DELTA_HISTORY_SQLITE_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_EXPANDED_HISTORY_SQLITE_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -oE 'V8_RISK_RETAINED_HISTORY_SQLITE ID=R-148 G1_SEPARATE_PRIOR_PAIR_RETAINED SOURCE_OBJECTS_EXACT FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -oE 'V8_RISK_RETAINED_HISTORY_SQLITE ID=R-148 ALL_GENERATIONS=36 DELTA_SAVES=34 EXACT_RECEIPTS_CHARGES_PHYSICAL_REFS INDEPENDENT_FULL_SHA_SET=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          [[ "$(grep -oE 'V8_RISK_RETAINED_HISTORY_SQLITE ID=R-148 GENERATION=[0-9]+ FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx | sort -u | wc -l)" -eq 34 ]]
           grep -F 'V8_DELTA_EXPANDED_HISTORY_SQLITE_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx

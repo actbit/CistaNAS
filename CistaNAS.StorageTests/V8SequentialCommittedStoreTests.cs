@@ -2737,6 +2737,70 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(SHA256.HashData(Expected(maximum)), finalHash);
                         Console.WriteLine($"V8_DELTA_EXPANDED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA={Convert.ToHexString(finalHash)}");
                     }
+                    // Reconstruct each old signed generation from the independent
+                    // final database, not a live cached descriptor. The history
+                    // supplement carries every exact overwritten reference.
+                    var historyObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-history36-retained"), enableImmutableCreate: true);
+                    V8QuiescedLocalPair.VolumeCut[] allHistoryCuts = [new(cut, pin)];
+                    var historical = await V8RetainedDeltaHistorySupplement.CopyAsync(historyPair, storage,
+                        restoreObjects, historyObjects, allHistoryCuts, [new(cut, copy)], V8PairVerificationBudget.Default, login.Token);
+                    var verifiedHistorical = await V8RetainedDeltaHistorySupplement.VerifyAsync(historyPair,
+                        restoreObjects, historyObjects, allHistoryCuts, V8PairVerificationBudget.Default, login.Token);
+                    Assert.Equal(historical, verifiedHistorical.Report);
+                    var finalHistoryRow = await historyPair.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == scope.FileId);
+                    var allHistoryRows = await historyPair.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+                        .Where(r => r.FileId == scope.FileId).OrderBy(r => r.ExpectedGeneration).ToArrayAsync();
+                    Assert.Equal(maximum, allHistoryRows.Length);
+                    var allHistoryReceipts = await historyPair.Set<V8SaveOperationReceipt>().AsNoTracking()
+                        .Where(r => r.FileId == scope.FileId).OrderBy(r => r.CompletedGeneration).ToArrayAsync();
+                    Assert.Equal(Enumerable.Range(1, maximum + 2).Select(n => (long?)n), allHistoryReceipts.Select(r => r.CompletedGeneration));
+                    Assert.Equal(maximum + 2, allHistoryReceipts.Select(r => r.SaveId).Distinct().Count());
+                    // The original inline G1 predecessor has its own retained
+                    // independent pair (beforePair/beforeObjects). The final
+                    // differential pair and supplement cover G2 onward; do not
+                    // pretend they contain the old inline predecessor.
+                    var priorRecord = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(beforePair)
+                        .ReadCommittedOwnAsync(scope, owner, 1));
+                    Assert.Equal(retainedOld.SaveId, priorRecord.Manifest!.SaveId);
+                    Assert.Equal(allHistoryReceipts[0].SaveId, retainedOld.SaveId);
+                    foreach (var item in retainedOld.Chunks)
+                    {
+                        string key = retainedOld.Key(scope, item.Ordinal);
+                        byte[] original = Assert.IsType<byte[]>(await storage.ReadAsync(key, login.Token));
+                        byte[] previous = Assert.IsType<byte[]>(await beforeObjects.ReadAsync(key, login.Token));
+                        Assert.Equal(item.Sha256, SHA256.HashData(original));
+                        Assert.Equal(item.Sha256, SHA256.HashData(previous));
+                    }
+                    Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout, i => retainedOld.Key(scope, i), beforeObjects));
+                    Console.WriteLine($"V8_RISK_RETAINED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")} ID=R-148 G1_SEPARATE_PRIOR_PAIR_RETAINED SOURCE_OBJECTS_EXACT FULL_SHA={Convert.ToHexString(SHA256.HashData(old))}");
+                    Assert.Equal(sha, await ReadShaAsync(layout, i => V8SequentialStagingService.ObjectKey(request, i),
+                        restoreObjects, historyObjects, verifiedHistorical.Keys));
+                    using var restoredHashes = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    restoredHashes.AppendData(SHA256.HashData(old)); restoredHashes.AppendData(sha);
+                    for (int n = 1; n <= maximum; n++)
+                    {
+                        V8DeltaIntent? retainedIntent = null;
+                        V8DeltaObject[]? retainedObjects = null;
+                        Assert.NotNull(await V8DeltaCommittedStore.ValidateCommittedAsync(historyPair, finalHistoryRow,
+                            current.Scope, pin, login.Token, captureGeneration: n + 2,
+                            capture: (intent, refs) => { retainedIntent = intent; retainedObjects = refs; }));
+                        Assert.NotNull(retainedIntent); Assert.NotNull(retainedObjects);
+                        Assert.Equal(scope, retainedIntent.Target.File);
+                        Assert.Equal(n + 2L, retainedIntent.Target.ContentGeneration);
+                        Assert.Equal(allHistoryRows[n - 1].SaveId, retainedIntent.SaveId);
+                        Assert.Equal(allHistoryReceipts[n + 1].SaveId, retainedIntent.SaveId);
+                        Assert.Equal((long)V8DeltaSavePreparation.BodyLength(smallLength, 0), allHistoryRows[n - 1].ReservedCiphertextBytes);
+                        Assert.Equal(n, Assert.Single(retainedObjects).Revision);
+                        Assert.Equal(2, retainedObjects[0].OriginKind);
+                        Assert.Equal(retainedIntent.SaveId, retainedObjects[0].OriginSaveId);
+                        var retainedLayout = OpenHistoryLayout(new(retainedIntent, retainedObjects, []));
+                        byte[] fullSha = await ReadShaAsync(retainedLayout, i => retainedObjects[i].Key, restoreObjects,
+                            historyObjects, verifiedHistorical.Keys);
+                        Assert.Equal(SHA256.HashData(Expected(n)), fullSha);
+                        restoredHashes.AppendData(fullSha);
+                        Console.WriteLine($"V8_RISK_RETAINED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")} ID=R-148 GENERATION={n + 2} FULL_SHA={Convert.ToHexString(fullSha)}");
+                    }
+                    Console.WriteLine($"V8_RISK_RETAINED_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")} ID=R-148 ALL_GENERATIONS=36 DELTA_SAVES=34 EXACT_RECEIPTS_CHARGES_PHYSICAL_REFS INDEPENDENT_FULL_SHA_SET={Convert.ToHexString(restoredHashes.GetHashAndReset())}");
                     var oldMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
                     string expandedHistoryMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
                     string namedTerminalMigration = pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment";
