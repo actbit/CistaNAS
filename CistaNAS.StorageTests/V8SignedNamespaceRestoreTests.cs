@@ -943,6 +943,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         if (V8StockPgNativeGuiQualification.NativeRandomRequested)
                             budget = new V8PairVerificationBudget(512L * 1024 * 1024, TimeSpan.FromMinutes(8));
 #endif
+                        // Apply this explicit synthetic fixture floor AFTER the native
+                        // profile selection, which otherwise overwrites it with 128MiB.
+                        // Two additional 17MiB files with retained G1/G2/G3 require
+                        // the complete aggregate verification, not a product change.
+                        if (V8MixedStockProtocolQualification.ChangedCapRequested)
+                        {
+                            budget = new V8PairVerificationBudget(Math.Max(budget.MaxCiphertextBytes, 256L * 1024 * 1024),
+                                budget.PerVerificationTimeout < TimeSpan.FromMinutes(5) ? TimeSpan.FromMinutes(5) : budget.PerVerificationTimeout);
+                            Console.WriteLine($"V8_RISK_CHANGED_CAP_RESTORE_BUDGET_BYTES={budget.MaxCiphertextBytes}");
+                        }
                         using var protocol = new V8MixedStockProtocolQualification(
                             Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, root.FullName, candidate, deployment,
                             "paired-multi/" + deployment.ToString("N") + "-mixed", oldBucket, v8Bucket, owner, stockLoginPassword);
@@ -1057,7 +1067,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, mixedStartCuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
-                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount + protocol.CrossVolumeCount, actualCuts.Length);
+                        Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount + protocol.CrossVolumeCount + (protocol.ChangedCapVolume.HasValue ? 1 : 0), actualCuts.Length);
                         async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
@@ -1163,7 +1173,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using (var output = File.Create(actualDump))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("mixed_candidate"));
                         string actualPair = Path.Combine(root.FullName, "mixed-actual-retained-pair");
-                        bool includeRetainedDeltaHistory = V8MixedStockProtocolQualification.ReplayRiskRequested;
+                        bool includeRetainedDeltaHistory = V8MixedStockProtocolQualification.ReplayRiskRequested || V8MixedStockProtocolQualification.ChangedCapRequested;
 #if CISTANAS_PG_BROWSER_QA
                         includeRetainedDeltaHistory |= V8StockPgNativeGuiQualification.DenseLinuxRequested;
 #endif
@@ -1185,6 +1195,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await protocol.VerifyRetainedBoundariesAsync(independent, actualV8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
                         if (V8MixedStockProtocolQualification.CrossVolumeRequested)
                             await protocol.VerifyRetainedCrossVolumeAsync(independent, actualV8, pin, enrollment.Card, stockVolumePassword, liveRead.Token);
+                        if (V8MixedStockProtocolQualification.ChangedCapRequested)
+                        {
+                            var historyObjects = new LocalStorageProvider(Path.Combine(actualPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
+                            var history = await V8RetainedDeltaHistorySupplement.VerifyAsync(independent, actualV8, historyObjects, actualCuts, budget, liveRead.Token);
+                            await protocol.VerifyRetainedChangedCapAsync(independent, actualV8, historyObjects,
+                                history.Keys.ToHashSet(StringComparer.Ordinal), pin, enrollment.Card, stockVolumePassword, liveRead.Token);
+                        }
                         var actualProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(independent)
                             .ReadVerifiedCreationAsync(deployment, protocol.NewVolume, pin, default));
                         using var actualKey = V8OwnerPasswordBootstrap.Open(actualProof.Proof.Scope, actualProof.PasswordWrap, stockVolumePassword);
