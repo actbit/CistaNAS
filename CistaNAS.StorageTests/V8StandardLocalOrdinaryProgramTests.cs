@@ -28,7 +28,14 @@ public sealed class V8StandardLocalOrdinaryProgramFactAttribute : FactAttribute
 public sealed class V8StandardLocalOrdinaryProgramTests
 {
     [V8StandardLocalOrdinaryProgramFact]
-    public async Task OrdinaryProgramReopensSignedVolumeAndWritesThreeGenerationsWithIndependentBackups()
+    public Task OrdinaryProgramReopensSignedVolumeAndWritesThreeGenerationsWithIndependentBackups()
+        => VerifyAsync(namespaceMutations: false);
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryProgramMovesRenamesAndRemovesWithIndependentRetainedBackups()
+        => VerifyAsync(namespaceMutations: true);
+
+    private static async Task VerifyAsync(bool namespaceMutations)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -97,9 +104,12 @@ public sealed class V8StandardLocalOrdinaryProgramTests
 
             byte[] oracle = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 19 + 7)).ToArray();
             V8PinnedReadScope? previous = null;
-            for (int phase = 1; phase <= 3; phase++)
+            long catalog = 0;
+            string? retainedCiphertextSet = null;
+            int retainedObjects = 0;
+            for (int phase = 1; phase <= (namespaceMutations ? 5 : 3); phase++)
             {
-                if (phase > 1) oracle[^phase] ^= (byte)(0x20 + phase);
+                if (phase is 2 or 3) oracle[^phase] ^= (byte)(0x20 + phase);
                 var before = Directory.GetDirectories(backups).ToHashSet(StringComparer.Ordinal);
                 var config = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
                     RedirectStandardError = true, RedirectStandardInput = OperatingSystem.IsWindows(),
@@ -171,19 +181,84 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.False(client.CanCreateSignedOwnerVolume);
                     var session = client.BindOwnerVolumes(own, deployment, pin);
                     var ownVolume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, ct));
-                    using var draft = await client.PrepareNormalOwnerStreamAsync(session, ownVolume, enrollment.Card, name,
-                        oracle.Length, previous is null ? null : name, previous, phase - 1L, password, phrase, ct, ct);
-                    using var contents = new MemoryStream(oracle, writable: false);
-                    var saved = await draft.SaveAsync(contents, ct);
-                    Assert.Equal(phase, saved.ContentGeneration);
-                    if (previous is not null) Assert.Equal(previous.File, saved.File);
-                    var ns = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
-                        enrollment.Card, volume, 1, group!, ct));
-                    var entry = Assert.Single(ns.Entries.Where(e => e.RelativePath == name));
-                    Assert.Equal(saved, entry.FileScope);
-                    using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct))
-                        Assert.Equal(SHA256.HashData(oracle), await HashAsync(reader, ct));
-                    previous = saved;
+                    async Task<V8VerifiedNamespace> ListAsync()
+                        => Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                            enrollment.Card, volume, 1, group!, ct));
+                    CistaNasV8SigningIdentityClient.NormalNamespaceSelection Select(V8VerifiedNamespace listed, string path)
+                    {
+                        var node = Assert.Single(listed.Entries.Where(e => e.RelativePath == path));
+                        var mutation = Assert.IsType<V8AuthenticatedNamespaceRecord>(node.AuthenticatedName).Mutation;
+                        return new(path, mutation.NodeId, mutation.NodeRevision, node.FileScope, listed.CatalogRevision);
+                    }
+                    async Task ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction action,
+                        V8VerifiedNamespace current, string? source, string? destination)
+                    {
+                        var selection = source is null ? null : Select(current, source);
+                        var prepared = await client.PrepareNormalNamespaceActionAsync(session, ownVolume, enrollment.Card,
+                            action, selection, destination, password, phrase, ct, ct);
+                        Assert.True(await prepared.ConfirmAsync(ct));
+                        catalog++;
+                    }
+                    if (phase <= 3)
+                    {
+                        using var draft = await client.PrepareNormalOwnerStreamAsync(session, ownVolume, enrollment.Card, name,
+                            oracle.Length, previous is null ? null : name, previous, catalog, password, phrase, ct, ct);
+                        using var contents = new MemoryStream(oracle, writable: false);
+                        var saved = await draft.SaveAsync(contents, ct);
+                        Assert.Equal(phase, saved.ContentGeneration);
+                        if (previous is not null) Assert.Equal(previous.File, saved.File);
+                        previous = saved;
+                        catalog++;
+                        var ns = await ListAsync();
+                        Assert.Equal(catalog, ns.CatalogRevision);
+                        var entry = Assert.Single(ns.Entries.Where(e => e.RelativePath == name));
+                        Assert.Equal(saved, entry.FileScope);
+                        using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct))
+                            Assert.Equal(SHA256.HashData(oracle), await HashAsync(reader, ct));
+                        if (namespaceMutations && phase == 3)
+                        {
+                            await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.CreateDirectory, ns, null, "folder");
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            var dirBefore = Select(ns, "folder");
+                            await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Move, ns, name, "folder/" + name);
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            Assert.DoesNotContain(ns.Entries, e => e.RelativePath == name);
+                            Assert.Equal(saved, Select(ns, "folder/" + name).FileScope);
+                            await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Move, ns, "folder", "renamed");
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            Assert.Equal(dirBefore.NodeId, Select(ns, "renamed").NodeId);
+                            Assert.DoesNotContain(ns.Entries, e => e.RelativePath == "folder" || e.RelativePath.StartsWith("folder/"));
+                            var moved = Assert.Single(ns.Entries.Where(e => e.RelativePath == "renamed/" + name));
+                            Assert.Equal(saved, moved.FileScope);
+                            using var movedReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, moved.VerifiedMetadata!, group!, ct);
+                            Assert.Equal(SHA256.HashData(oracle), await HashAsync(movedReader, ct));
+                            Console.WriteLine($"V8_STANDARD_ORDINARY_NAMESPACE_MOVE_FILE_AND_DIRECTORY CATALOG={catalog} GENERATION={saved.ContentGeneration} FULL_SHA={Convert.ToHexString(SHA256.HashData(oracle))}");
+                        }
+                    }
+                    else
+                    {
+                        Assert.NotNull(previous);
+                        var ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                        if (phase == 4)
+                        {
+                            var moved = Assert.Single(ns.Entries.Where(e => e.RelativePath == "renamed/" + name));
+                            Assert.Equal(previous, moved.FileScope);
+                            using (var reopened = await client.OpenVerifiedOwnerPinnedFileAsync(session, previous!, moved.VerifiedMetadata!, group!, ct))
+                                Assert.Equal(SHA256.HashData(oracle), await HashAsync(reopened, ct));
+                            var nonempty = Select(ns, "renamed");
+                            await Assert.ThrowsAsync<InvalidDataException>(() => client.PrepareNormalNamespaceActionAsync(session,
+                                ownVolume, enrollment.Card, CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove,
+                                nonempty, null, password, phrase, ct, ct));
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove, ns, "renamed/" + name, null);
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            Assert.Single(ns.Entries); Assert.Equal("renamed", ns.Entries[0].RelativePath);
+                            await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove, ns, "renamed", null);
+                            ns = await ListAsync(); Assert.Equal(catalog, ns.CatalogRevision);
+                            Console.WriteLine($"V8_STANDARD_ORDINARY_NAMESPACE_REMOVE_NONEMPTY_REFUSED_FILE_AND_EMPTY_DIRECTORY_REMOVED CATALOG={catalog}");
+                        }
+                        Assert.Empty(ns.Entries);
+                    }
                     Assert.Equal(oldLegacy, await api.DownloadFileAsync(legacyName, "preserved.bin"));
                     if (OperatingSystem.IsWindows())
                     {
@@ -221,6 +296,28 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     .ReadVerifiedCreationAsync(deployment, volume, pin, ct));
                 using var localKey = V8OwnerPasswordBootstrap.Open(verifiedVolume.Proof.Scope, verifiedVolume.PasswordWrap, password);
                 Assert.True(localKey.Borrow().SequenceEqual(group!));
+                var restoredReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restored, copyStorage,
+                    new(deployment, volume, 1, catalog), pin, ct);
+                Assert.Equal(catalog, restoredReport.CatalogRevision);
+                if (namespaceMutations && phase == 3)
+                {
+                    retainedCiphertextSet = restoredReport.ReferencedCiphertextSetSha256;
+                    Assert.NotNull(retainedCiphertextSet);
+                    retainedObjects = restoredReport.Objects;
+                    Assert.True(retainedObjects > 0);
+                }
+                if (phase > 3)
+                {
+                    Assert.Empty(await restored.Set<V8NamespaceNodeRecord>().AsNoTracking().ToArrayAsync(ct));
+                    Assert.Single(await restored.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().ToArrayAsync(ct));
+                    Assert.Equal(retainedCiphertextSet, restoredReport.ReferencedCiphertextSetSha256);
+                    Assert.Equal(retainedObjects, restoredReport.Objects);
+                    Assert.Equal(new long?[] { 1, 2, 3 }, await restored.Set<V8SaveOperationReceipt>()
+                        .AsNoTracking().Where(r => r.FileId == previous!.File.FileId).OrderBy(r => r.CompletedGeneration)
+                        .Select(r => r.CompletedGeneration).ToArrayAsync(ct));
+                    Console.WriteLine($"V8_STANDARD_ORDINARY_NAMESPACE_TERMINAL_INDEPENDENT_PAIR PHASE={phase} CATALOG={catalog} OBJECTS={retainedObjects} RETAINED_SET_SHA={retainedCiphertextSet} HIDDEN=1");
+                    continue;
+                }
                 // The independently captured pair is opened read-only. The
                 // ordinary live descriptor API takes a catalog writer fence,
                 // so use the same exact offline validators used by paired
@@ -231,9 +328,6 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 var restoredReceipt = await restored.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(r =>
                     r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == previous!.File.FileId
                     && r.CompletedGeneration == phase, ct);
-                var restoredReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restored, copyStorage,
-                    new(deployment, volume, 1, phase), pin, ct);
-                Assert.Equal(phase, restoredReport.CatalogRevision);
                 V8AuthenticatedFileReadDescriptor descriptor;
                 Func<int, string> key;
                 if (phase < 3)
@@ -268,7 +362,9 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     .Select(r => r.CompletedGeneration).ToArrayAsync(ct));
                 Console.WriteLine($"V8_STANDARD_ORDINARY_PROGRAM_INDEPENDENT_SHA GENERATION={phase} BYTES={oracle.Length} FULL_SHA={Convert.ToHexString(actual)}");
             }
-            Console.WriteLine("V8_STANDARD_ORDINARY_PROGRAM_HTTPS_LOGIN_THREE_SAVES_THREE_RESTARTS_LEGACY_FILE_RETAINED");
+            Console.WriteLine(namespaceMutations
+                ? "V8_STANDARD_ORDINARY_NAMESPACE_HTTPS_MOVE_RENAME_REMOVE_RESTART_INDEPENDENT_RETAINED_PAIR_LEGACY_FILE_PRESERVED"
+                : "V8_STANDARD_ORDINARY_PROGRAM_HTTPS_LOGIN_THREE_SAVES_THREE_RESTARTS_LEGACY_FILE_RETAINED");
         }
         finally
         {
