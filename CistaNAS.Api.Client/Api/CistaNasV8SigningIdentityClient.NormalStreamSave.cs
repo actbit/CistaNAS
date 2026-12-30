@@ -411,7 +411,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             message.Headers.Authorization = authorized.Headers.Authorization;
             message.Headers.CacheControl = authorized.Headers.CacheControl;
             foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
-            return await client._http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            return await client.SendSequentialHttpAsync(message, Length, ct).ConfigureAwait(false);
         }
 
         public void Dispose()

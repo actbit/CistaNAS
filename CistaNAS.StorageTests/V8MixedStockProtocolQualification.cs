@@ -82,6 +82,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         get
         {
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
+            if (V8StockPgNativeGuiQualification.FourGibBoundaryRequested) return 4;
             // Eight size boundary files plus the existing sparse file in one
             // isolated native volume. No product setting or ordinary coverage changes.
             if (V8StockPgNativeGuiQualification.NativeDeleteSaveRequested) return 4;
@@ -150,7 +151,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
             // Dedicated >2GiB qualification may run beyond the usual one-hour
             // ephemeral certificate. Only this isolated loopback test changes lifetime.
-            TimeSpan leafLife = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? TimeSpan.FromHours(4) : TimeSpan.FromHours(1);
+            TimeSpan leafLife = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? TimeSpan.FromHours(6)
+                : V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? TimeSpan.FromHours(4) : TimeSpan.FromHours(1);
             using var ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.Add(leafLife).AddHours(1));
             req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
             req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
@@ -3274,7 +3276,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             mixed && AuthRiskRequested ? 8 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && (V8StockPgNativeGuiQualification.NativeBoundaryRequested || V8StockPgNativeGuiQualification.LegacyNativeRequested) ? 18 : mixed && (V8StockPgNativeAndroidQualification.MixedSparseRequested || V8StockPgNativeGuiQualification.MixedWindowsRequested) ? 12 : 4));
 #elif CISTANAS_PG_BROWSER_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
-            mixed && AuthRiskRequested ? 8 : mixed && ExpandedRootBoundaryRequested ? 35 : mixed && (RootBoundaryRequested || StockS3FaultRequested || S3CapacityRequested) ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
+            mixed && AuthRiskRequested ? 8 : mixed && ExpandedRootBoundaryRequested ? 35 : mixed && (RootBoundaryRequested || StockS3FaultRequested || S3CapacityRequested) ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? 200 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(AuthRiskRequested ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
@@ -3330,13 +3332,14 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         // 2GiB+1 fixture. Qualify size independently from expiry. No product
         // default or validation changes: the dedicated disposable server alone
         // uses its supported explicit duration and still requires normal login.
-        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
+        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested || V8StockPgNativeGuiQualification.FourGibBoundaryRequested)
         {
             Assert.Null(tokenMinutes);
             Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
-            env["CistaNas__Jwt__AccessTokenMinutes"] = "180";
-            Console.WriteLine("V8_RISK_GIB_ISOLATED_JWT_MINUTES=180");
+            string minutes = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? "360" : "180";
+            env["CistaNas__Jwt__AccessTokenMinutes"] = minutes;
+            Console.WriteLine($"V8_RISK_GIB_ISOLATED_JWT_MINUTES={minutes}");
         }
 #endif
         env["CistaNas__V7__Enabled"] = "true";
@@ -3383,8 +3386,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             {
                 // The strict profile must cover its maximum future eight signed volumes,
                 // not only the single GiB file in this disposable qualification.
-                env[mode + "VerificationMaxCiphertextBytes"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "1099511627776" : "549755813888";
-                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
+                env[mode + "VerificationMaxCiphertextBytes"] = (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested || V8StockPgNativeGuiQualification.FourGibBoundaryRequested) ? "1099511627776" : "549755813888";
+                env[mode + "VerificationTimeoutSeconds"] = V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? "7200" : V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? "3600" : "1800";
             }
 #endif
             env[mode + "MixedLegacy__V8BucketOrContainer"] = _v8Bucket;
@@ -3451,7 +3454,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         else if (parts.Contains("chunks"))
                             route = uri.Query.Contains("generation=1", StringComparison.Ordinal) ? "G1_READ_CHUNK" : "OTHER_READ_CHUNK";
                         else if (parts.Contains("files") && m.Groups["method"].Value == "GET") route = "FILE_CONTROL";
-                        if (route.Length > 0 && requestMetrics.Count < 10000) requestMetrics.Enqueue((volume, route, status, milliseconds));
+                        if (route.Length > 0 && requestMetrics.Count < 50000) requestMetrics.Enqueue((volume, route, status, milliseconds));
                     }
                 }
                 return;
@@ -3491,10 +3494,11 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     int final = Array.FindLastIndex(entries, a => a.Route == "G2_FINAL");
                     Assert.True(begin >= 0 && final > begin, "The actual G2 HTTP timing span was not observed.");
                     var span = entries[begin..(final + 1)];
-                    Assert.True(span.Count(a => a.Route == "G2_STAGE" && a.Status == 200) >= 96, "Missing successful G2 stage request timings.");
+                    int expectedPages = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_LINUX_FOUR_GIB_BOUNDARY") == "1" ? 4097 : 96;
+                    Assert.True(span.Count(a => a.Route == "G2_STAGE" && a.Status == 200) >= expectedPages, "Missing successful G2 stage request timings.");
                     Assert.Contains(span, a => a.Route == "G2_FINAL" && a.Status == 200);
                     int baselineGets = span.Count(a => a.Route == "G1_READ_CHUNK" && a.Status == 200);
-                    Assert.Equal(95, baselineGets); // 96 pages, one dirty page already authenticated before begin
+                    Assert.Equal(expectedPages - 1, baselineGets); // one dirty page authenticated before begin
                     Console.WriteLine($"V8_RISK_DENSE_HTTP_PROFILE PAGE_ALIGNED_BASELINE_FETCH_COUNT={baselineGets}");
                     foreach (var category in span.GroupBy(a => (a.Route, a.Status)).OrderBy(a => a.Key.Route))
                     {

@@ -868,6 +868,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(wire.DraftCompactFinalBodies[0], wire.DraftCompactFinalBodies[1]);
                             Assert.All(wire.DraftCompactFinalBodies, b => Assert.InRange(b.Length, 1, 8 * 1024));
                             Console.WriteLine($"V8_DELTA_COMPACT_FINAL_HEADER NO_CHUNK_ARRAY EXACT_RETRY MAX_BYTES={wire.DraftCompactFinalBodies.Max(b => b.Length)}");
+                            Console.WriteLine("V8_DELTA_FINAL_TIMEOUT_EXACT_REPLAY");
                             Console.WriteLine($"V8_DELTA_STREAMING_HTTPS_PRE_ADMISSION BEGIN={wire.DraftBegins} STAGES={wire.DraftStages} FINAL={wire.DraftFinals} EXACT_STAGE_RETRY BEGIN_STAGE_FINAL_LOSS=1");
                         }
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
@@ -1551,7 +1552,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
-                var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux());
+                var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux(), timeoutFinal: normalResolvedWire);
                 Uri clientOrigin = normalResolvedWire ? new UriBuilder(Origin(writing)) { Host = "localhost" }.Uri : Origin(writing);
                 async Task<string> LoginClientOriginAsync(string account)
                 {
@@ -2147,6 +2148,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(1, wire.DroppedFinal);
                     Assert.Equal(initialMultiOverlay ? 3 : 2, wire.FinalBodies.Count);
                     Assert.Equal(wire.FinalBodies[0], wire.FinalBodies[1]);
+                    if (normalResolvedWire) Console.WriteLine("V8_SEQUENTIAL_FINAL_TIMEOUT_EXACT_REPLAY");
                     Assert.InRange(wire.MaxStageBytes, V8SequentialSavePreparation.PlainChunkLimit,
                         V8SequentialSavePreparation.PlainChunkLimit + 44);
                     var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
@@ -6433,7 +6435,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private sealed class ObserveInitialStream(HttpMessageHandler inner, string initialPrefix, bool observeOverlayCreate = false) : DelegatingHandler(inner)
+    private sealed class ObserveInitialStream(HttpMessageHandler inner, string initialPrefix, bool observeOverlayCreate = false, bool timeoutFinal = false) : DelegatingHandler(inner)
     {
         private string prefix = initialPrefix;
         internal Func<Task>? AfterBegin;
@@ -6492,6 +6494,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 DroppedFinal++;
                 response.Dispose();
+                if (timeoutFinal)
+                    throw new TaskCanceledException("Synthetic final response timeout after server commit.", new TimeoutException());
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost initial-stream final response.");
             }
             return response;
@@ -6636,7 +6640,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     DraftFinalDropped++;
                     response.Dispose();
-                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost draft final response.");
+                    throw new TaskCanceledException("Synthetic compact differential final response timeout.", new TimeoutException());
                 }
             }
             if (path?.StartsWith(V8PrivateDifferentialHttp.Route + "/stage/", StringComparison.Ordinal) == true)

@@ -928,7 +928,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             budget = new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(2));
 #endif
 #if CISTANAS_PG_BROWSER_QA
-                        if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
+                        if (V8StockPgNativeGuiQualification.FourGibBoundaryRequested)
+                            budget = new V8PairVerificationBudget(32L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(100));
+                        else if (V8StockPgNativeGuiQualification.TwoGibBoundaryRequested)
                             budget = new V8PairVerificationBudget(16L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(50));
                         else if (V8StockPgNativeGuiQualification.GigabyteLinuxRequested)
                             budget = new V8PairVerificationBudget(8L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(25));

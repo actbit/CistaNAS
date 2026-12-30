@@ -39,6 +39,9 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private readonly object _session = new();
     private readonly Uri _origin;
     private readonly HttpClient _http;
+    // Only exact sequential finalization uses the longer bounded client;
+    // every ordinary request retains the original 30-second transport limit.
+    private readonly HttpClient _sequentialFinalHttp;
     private AuthenticationHeaderValue? _authorization;
     // One client is one authenticated origin/login. A changed or unknown
     // advertised mode must never silently become a legacy mutable session.
@@ -103,10 +106,18 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
 
         _origin = origin;
         _authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        _http = new HttpClient(handler ?? CreateWireHandler())
+        var wire = handler ?? CreateWireHandler();
+        _http = new HttpClient(wire)
         {
             MaxResponseContentBufferSize = MaxBodyBytes,
             Timeout = TimeSpan.FromSeconds(30),
+        };
+        // Both share the same exact origin/auth request construction and
+        // wire handler. The regular client owns the handler.
+        _sequentialFinalHttp = new HttpClient(wire, disposeHandler: false)
+        {
+            MaxResponseContentBufferSize = MaxBodyBytes,
+            Timeout = TimeSpan.FromMinutes(15),
         };
     }
 
@@ -353,6 +364,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     public void Dispose()
     {
         Interlocked.Exchange(ref _authorization, null);
+        _sequentialFinalHttp.Dispose();
         _http.Dispose();
     }
 
