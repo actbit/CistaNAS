@@ -1,0 +1,39 @@
+name: V8 SQLite changed-chunk boundary qualification
+on:
+  push:
+    branches: [test/v8-risk-sqlite-changed-cap]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v8-sqlite-changed-cap-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  sqlite-changed-cap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Verify SQLite changed-chunk limits and independent restores
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj \
+            --filter 'FullyQualifiedName~SqliteDefaultChangedCountBoundaryRestoresThreeGenerations' \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=sqlite-changed-cap.trx' \
+            --results-directory artifacts/test-results
+          report=artifacts/test-results/sqlite-changed-cap.trx
+          grep -E 'V8_RISK_SQLITE_CHANGED_CAP ID=R-151 CAP=16 ACTUAL_CHANGED=15 EXACT_G1_G2_G3_RECEIPTS G1_SHA=[0-9A-F]{64} G2_SHA=[0-9A-F]{64} G3_SHA=[0-9A-F]{64}' "$report"
+          grep -E 'V8_RISK_SQLITE_CHANGED_CAP ID=R-152 CAP=16 ACTUAL_CHANGED=16 EXACT_G1_G2_G3_RECEIPTS G1_SHA=[0-9A-F]{64} G2_SHA=[0-9A-F]{64} G3_SHA=[0-9A-F]{64}' "$report"
+          grep -E 'V8_RISK_SQLITE_CHANGED_CAP ID=R-153 REQUESTED=17 CAP=16 SOURCE_0 STAGE_0 NO_ADMISSION G2_SHA=[0-9A-F]{64} RECEIPTS_AND_CIPHERTEXT_EXACT' "$report"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: sqlite-changed-cap-qualification-results
+          path: artifacts/test-results/*.trx
+          retention-days: 14
