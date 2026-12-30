@@ -79,6 +79,8 @@
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteDraftAbandonmentRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteExpandedChangedRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteExpandedDifferentialHistoryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteMaximumDifferentialHistoryBoundaryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteShrinkRegrowAppendIndependentHistoryRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteFourInitialNamedRootsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedDifferentialRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamContinuationRestore",
@@ -203,6 +205,8 @@
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedDraftAbandonmentRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMaximumDifferentialHistoryBoundaryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedShrinkRegrowAppendIndependentHistoryRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore",
@@ -387,6 +391,13 @@
     "multi-initial-pg.trx": {
       "passed": [
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMultipleLargeInitialStreamRootsRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "risk-history-boundaries-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedShrinkRegrowAppendIndependentHistoryRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMaximumDifferentialHistoryBoundaryRestore"
       ],
       "allowed_skipped": []
     }
