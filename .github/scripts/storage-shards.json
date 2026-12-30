@@ -82,6 +82,7 @@
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteFourInitialNamedRootsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedDifferentialRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamContinuationRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteInitialStreamBoundaryThreeGenerationsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamDeltaRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedInitialStreamingRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.SqliteLargeNamedSequentialRestore",
@@ -188,6 +189,7 @@
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedFourInitialNamedRootsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore",
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedInitialStreamBoundaryThreeGenerationsRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamDeltaRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamingRestore",
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedSequentialRestore",
@@ -319,6 +321,12 @@
     "initial-continuation-pg.trx": {
       "passed": [
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedInitialStreamContinuationRestore"
+      ],
+      "allowed_skipped": []
+    },
+    "initial-boundary-pg.trx": {
+      "passed": [
+        "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedInitialStreamBoundaryThreeGenerationsRestore"
       ],
       "allowed_skipped": []
     },
