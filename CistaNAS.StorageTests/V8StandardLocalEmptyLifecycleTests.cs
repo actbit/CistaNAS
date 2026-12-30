@@ -1,3 +1,4 @@
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
@@ -106,6 +107,69 @@ public sealed class V8StandardLocalEmptyLifecycleTests
         Assert.Equal(retained, await fixture.Objects.ReadAsync("retained"));
         await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalEmptyLifecycle.AcquireEmptyClosedAsync(
             fixture.Layout, fixture.Legacy, fixture.Objects, db, true));
+    }
+
+    [Fact]
+    public async Task FirstSignedVolumeRequiresLiveExactBindingAndIndependentOwnerPin()
+    {
+        using var fixture = new Fixture();
+        await using var db = fixture.Open();
+        await db.Database.MigrateAsync();
+        var claim = await V8StandardLocalEmptyLifecycle.CreateFreshAsync(fixture.Layout, fixture.Legacy, fixture.Objects, db, true);
+        var context = new V8StandardLocalEmptyLifecycle.FirstOwnerContext(claim, fixture.Layout, fixture.Legacy, fixture.Objects);
+        Guid deployment = claim.Active.DeploymentId, volume = Guid.NewGuid();
+        const string owner = "qa-standard-first-owner";
+        db.Users.Add(new ApplicationUser { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+        await db.SaveChangesAsync();
+        byte[] phrase = "synthetic first owner communication password"u8.ToArray();
+        byte[] password = "synthetic volume unlock password"u8.ToArray();
+        try
+        {
+            var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
+            var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
+            Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(db).RegisterOwnAsync(deployment, owner, enrollment, default));
+            var scope = new V8OwnerBootstrapScope(deployment, volume, owner, 8, 1);
+            using var material = V8OwnerPasswordBootstrap.Create(scope, password);
+            var signed = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, scope, pin, material.PasswordWrap);
+            var bootstrap = new V8VolumeBootstrap(db);
+            var foreign = new V8SlotSignerPin(owner, new string('A', 64));
+            Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, foreign, signed));
+            Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateFirstSignedUnderStandardLocalClaimAsync(context, "other-owner", volume, pin, signed));
+            byte[] invalid = signed.Proof.Signature.ToArray(); invalid[0] ^= 1;
+            Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, pin,
+                signed with { Proof = signed.Proof with { Signature = invalid } }));
+            Assert.Empty(await db.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+            Assert.Empty(await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().ToArrayAsync());
+            Assert.Equal(V8BootstrapResult.Created, await bootstrap.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, pin, signed));
+            await using var independent = fixture.Open();
+            var reader = new V8VolumeBootstrap(independent);
+            var verified = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await reader.ReadVerifiedCreationAsync(deployment, volume, pin, default));
+            using var unlocked = V8OwnerPasswordBootstrap.Open(scope, verified.PasswordWrap, password);
+            Assert.True(material.GroupKey.Borrow().SequenceEqual(unlocked.Borrow()));
+            Assert.Equal(V8BootstrapResult.AlreadyCreated, await reader.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, pin, signed));
+            var other = scope with { VolumeId = Guid.NewGuid() };
+            using var second = V8OwnerPasswordBootstrap.Create(other, password);
+            var secondSigned = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, other, pin, second.PasswordWrap);
+            Assert.Equal(V8BootstrapResult.Conflict, await reader.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, other.VolumeId, pin, secondSigned));
+            await fixture.AssertMarkersAsync(independent, claim.Active);
+            var retained = (await independent.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleAsync()).Proof;
+            byte[] exact = V8StandardLocalBindingGate.Encode(claim.Active);
+            Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(fixture.Objects, exact, new byte[] { 42 }, default));
+            Assert.Equal(V8BootstrapResult.Conflict, await reader.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, pin, signed));
+            Assert.Equal(retained, (await independent.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleAsync()).Proof);
+            Assert.Equal(volume, (await independent.V8VolumeAuthorities.AsNoTracking().SingleAsync()).VolumeId);
+            Assert.Equal(new byte[] { 42 }, await V8WriterStorageAdmission.ReadAsync(fixture.Objects, default));
+            // No automatic recovery or empty close after authority publication.
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalEmptyLifecycle.CloseEmptyAsync(
+                claim, fixture.Layout, fixture.Legacy, fixture.Objects, independent));
+            Assert.False(claim.Drain.IsAccepting);
+            Assert.Equal(V8BootstrapResult.Conflict, await reader.CreateFirstSignedUnderStandardLocalClaimAsync(context, owner, volume, pin, signed));
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(phrase);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(password);
+        }
     }
 
     private sealed class Fixture : IDisposable

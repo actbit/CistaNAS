@@ -84,6 +84,39 @@ internal static class V8StandardLocalEmptyLifecycle
         await TransitionAsync(layout, legacy, objects, db, claim.Active, Next(claim.Active, null), ct);
     }
 
+    // Only a live, exact empty claim may commission the first signed owner.
+    // The pin is supplied independently by the trusted provisioning path, not
+    // obtained from an enrollment row or claimed by an unauthenticated client.
+    internal sealed record FirstOwnerContext(Claim Claim, V8StandardLocalStorageLayout Layout,
+        LocalStorageProvider Legacy, LocalStorageProvider Objects);
+
+    internal static async Task<bool> CheckFirstOwnerContextAsync(FirstOwnerContext context, AppDbContext db,
+        CancellationToken ct)
+    {
+        string location = await RequireContextAsync(context.Layout, context.Legacy, context.Objects, db, ct);
+        RequireEmptyBinding(context.Claim.Active, location);
+        return context.Claim.Active.WriterId is not null;
+    }
+
+    internal static async Task<bool> ConfirmFirstOwnerClaimInTransactionAsync(FirstOwnerContext context,
+        AppDbContext db, string ownerId, CancellationToken ct)
+    {
+        // Reconcile the durable claim inside the same SQLite transaction as
+        // publication, under the live drain lease held by the caller.
+        if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Transaction required.");
+        var expected = context.Claim.Active;
+        var row = await Rows(db).SingleOrDefaultAsync(ct);
+        if (row is null || expected.WriterId is null) return false;
+        byte[] exact = V8StandardLocalBindingGate.Encode(expected);
+        if (!exact.AsSpan().SequenceEqual(V8StandardLocalBindingGate.Encode(row))
+            || !await MarkersMatchAsync(context.Legacy, context.Objects, exact, ct))
+            return false;
+        await RequireEmptyAsync(context.Layout, context.Legacy, context.Objects, db, bound: true, ct,
+            firstOwnerControlPlane: true);
+        var identities = await db.V8SigningIdentities.AsNoTracking().Select(i => new { i.DeploymentId, i.UserId }).Take(2).ToArrayAsync(ct);
+        return identities.Length == 1 && identities[0].DeploymentId == expected.DeploymentId && identities[0].UserId == ownerId;
+    }
+
     private static IQueryable<V8LocalWriterAdmissionRecord> Rows(AppDbContext db) =>
         db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking();
 
@@ -151,7 +184,7 @@ internal static class V8StandardLocalEmptyLifecycle
         && (await V8WriterStorageAdmission.ReadAsync(objects, ct)) is { } b && b.AsSpan().SequenceEqual(expected);
 
     private static async Task RequireEmptyAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider legacy,
-        LocalStorageProvider objects, AppDbContext db, bool bound, CancellationToken ct)
+        LocalStorageProvider objects, AppDbContext db, bool bound, CancellationToken ct, bool firstOwnerControlPlane = false)
     {
         if (await db.Set<ServerVolumeCanonicalDeploymentRecord>().AnyAsync(ct)
             || await legacy.ExistsAsync(CanonicalStorageAdmission.Key, ct) || await objects.ExistsAsync(CanonicalStorageAdmission.Key, ct))
@@ -176,6 +209,7 @@ internal static class V8StandardLocalEmptyLifecycle
             throw new InvalidDataException("Unknown or missing V8 authority tables require stopped verification.");
         foreach (string table in tables)
         {
+            if (firstOwnerControlPlane && (table is "V8SigningIdentities" or "V8VolumeAuthorities" or "V8OwnerVolumeCreationProofs")) continue;
             await using var command = db.Database.GetDbConnection().CreateCommand();
             command.Transaction = current.GetDbTransaction();
             command.CommandText = "SELECT EXISTS(SELECT 1 FROM \"" + table.Replace("\"", "\"\"", StringComparison.Ordinal) + "\")";
