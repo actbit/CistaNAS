@@ -1719,7 +1719,7 @@ jobs:
           [[ "$(grep -oE 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-148 GENERATION=[0-9]+ FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx | sort -u | wc -l)" -eq 34 ]]
           grep -F 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/expanded-history-pg.trx
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedShrinkRegrowAppendIndependentHistoryRestore|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMaximumDifferentialHistoryBoundaryRestore" \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedShrinkRegrowAppendIndependentHistoryRestore|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMaximumDifferentialHistoryBoundaryRestore|FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedMaximumChangedCountBoundaryRestore" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=risk-history-boundaries-pg.trx" \
             --results-directory artifacts/test-results
           grep -F 'V8_RISK_RESIZE_HISTORY_PG_SEAWEED ID=R-147 GENERATION=3 BYTES=1048593 CHARGE=45 FULL_SHA=FED6286E21E12D47F3502FC757F4985E94B3ABB77F73D2037C9201875A9A305D' artifacts/test-results/risk-history-boundaries-pg.trx
@@ -1731,6 +1731,12 @@ jobs:
           grep -F 'V8_RISK_MAX_HISTORY_PG_SEAWEED ID=R-150 ADMISSION=257 REFUSED_CLIENT_AND_STORE BEFORE_BODY DB_RECEIPTS_CHARGES_OBJECTS_EXACT' artifacts/test-results/risk-history-boundaries-pg.trx
           grep -F 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-150 ALL_GENERATIONS=258 DELTA_SAVES=256 EXACT_RECEIPTS_CHARGES_PHYSICAL_REFS INDEPENDENT_FULL_SHA_SET=AE97394DACA4113CDE3616E0B73092A377CD93154D7198D038A71FE6A01F9C64' artifacts/test-results/risk-history-boundaries-pg.trx
           [[ "$(grep -oE 'V8_RISK_RETAINED_HISTORY_PG_SEAWEED ID=R-150 GENERATION=[0-9]+ FULL_SHA=[0-9A-F]{64}' artifacts/test-results/risk-history-boundaries-pg.trx | sort -u | wc -l)" -eq 256 ]]
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 CAP=128 CHANGED=127 GENERATION=3 CHARGE=133172724 FULL_SHA=BC22C466E6E5BBA316374D8496C3A2023ADA7F9026475B4F062D63992F05BB85' artifacts/test-results/risk-history-boundaries-pg.trx
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 CAP=128 CHANGED=128 GENERATION=4 CHARGE=133172773 FULL_SHA=789855D531B8541A3D19B139D5D3297A1E0E3BE42B56248A0D1C5DCA433F6EA3' artifacts/test-results/risk-history-boundaries-pg.trx
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 CAP=128 CHANGED=129 REFUSED_CLIENT_AND_STORE BEFORE_BODY DB_RECEIPTS_CHARGES_OBJECTS_EXACT' artifacts/test-results/risk-history-boundaries-pg.trx
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 INDEPENDENT_GENERATION=3 BYTES=134217765 FULL_SHA=BC22C466E6E5BBA316374D8496C3A2023ADA7F9026475B4F062D63992F05BB85' artifacts/test-results/risk-history-boundaries-pg.trx
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 INDEPENDENT_GENERATION=4 BYTES=134217765 FULL_SHA=789855D531B8541A3D19B139D5D3297A1E0E3BE42B56248A0D1C5DCA433F6EA3' artifacts/test-results/risk-history-boundaries-pg.trx
+          grep -F 'V8_RISK_CHANGED_128_PG_SEAWEED ID=R-154 EXACT_G1_G2_G3_G4_RECEIPTS_REFS_CHARGES_INDEPENDENT_SHA' artifacts/test-results/risk-history-boundaries-pg.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/delta-pg-seaweed.trx
@@ -2072,6 +2078,12 @@ jobs:
           grep -F 'V8_RISK_MAX_HISTORY_SQLITE ID=R-150 ADMISSION=257 REFUSED_CLIENT_AND_STORE BEFORE_BODY DB_RECEIPTS_CHARGES_OBJECTS_EXACT' artifacts/test-results/storage.trx
           grep -F 'V8_RISK_RETAINED_HISTORY_SQLITE ID=R-150 ALL_GENERATIONS=258 DELTA_SAVES=256 EXACT_RECEIPTS_CHARGES_PHYSICAL_REFS INDEPENDENT_FULL_SHA_SET=AE97394DACA4113CDE3616E0B73092A377CD93154D7198D038A71FE6A01F9C64' artifacts/test-results/storage.trx
           [[ "$(grep -oE 'V8_RISK_RETAINED_HISTORY_SQLITE ID=R-150 GENERATION=[0-9]+ FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx | sort -u | wc -l)" -eq 256 ]]
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 CAP=128 CHANGED=127 GENERATION=3 CHARGE=133172724 FULL_SHA=BC22C466E6E5BBA316374D8496C3A2023ADA7F9026475B4F062D63992F05BB85' artifacts/test-results/storage.trx
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 CAP=128 CHANGED=128 GENERATION=4 CHARGE=133172773 FULL_SHA=789855D531B8541A3D19B139D5D3297A1E0E3BE42B56248A0D1C5DCA433F6EA3' artifacts/test-results/storage.trx
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 CAP=128 CHANGED=129 REFUSED_CLIENT_AND_STORE BEFORE_BODY DB_RECEIPTS_CHARGES_OBJECTS_EXACT' artifacts/test-results/storage.trx
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 INDEPENDENT_GENERATION=3 BYTES=134217765 FULL_SHA=BC22C466E6E5BBA316374D8496C3A2023ADA7F9026475B4F062D63992F05BB85' artifacts/test-results/storage.trx
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 INDEPENDENT_GENERATION=4 BYTES=134217765 FULL_SHA=789855D531B8541A3D19B139D5D3297A1E0E3BE42B56248A0D1C5DCA433F6EA3' artifacts/test-results/storage.trx
+          grep -F 'V8_RISK_CHANGED_128_SQLITE ID=R-154 EXACT_G1_G2_G3_G4_RECEIPTS_REFS_CHARGES_INDEPENDENT_SHA' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_SQLITE_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/storage.trx
