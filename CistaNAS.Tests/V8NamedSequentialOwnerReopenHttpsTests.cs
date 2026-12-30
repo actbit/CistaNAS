@@ -242,6 +242,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long length = largeSequential ? 96L * 1024 * 1024 + 37 : 5 * 1024 * 1024 + 19;
         const long nextLength = 5 * 1024 * 1024 + 37;
         var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
+        string? finalByteMode = sqliteReplayRisk ? Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_CAPACITY_LAST_BYTE") : null;
+        V8SequentialWriteLimits? finalByteLimits = null;
+        int spareCipherByte = 0;
+        if (finalByteMode is not null)
+        {
+            Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            Assert.True(finalByteMode is "0" or "1");
+            spareCipherByte = int.Parse(finalByteMode, System.Globalization.CultureInfo.InvariantCulture);
+            long cipher = E2eeCrypto.ComputeEncryptedLength(9L * 1024 * 1024 + 37, V8SequentialSavePreparation.PlainChunkLimit);
+            finalByteLimits = new(V8SequentialSavePreparation.MaxPlainLength, checked(2 * cipher + spareCipherByte));
+        }
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
         int overlayPages = expandedChanged ? 20 : 6;
@@ -251,6 +263,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
+        string? dbFullRoot = sqliteReplayRisk ? Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_FULL_ROOT") : null;
+        var dbFullFault = dbFullRoot is null ? null : new SqliteDbFullFault(dbFullRoot);
+        string sourceDatabasePath = dbFullFault is null ? Path.Combine(root.FullName, "src.sqlite") : dbFullFault.DatabasePath;
         bool sqlitePostCommitDisconnect = sqliteReplayRisk && Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_POSTCOMMIT") == "1";
         var sqliteCommitDisconnect = sqliteReplayRisk && (sqlitePostCommitDisconnect || Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_DB_DISCONNECT") == "1")
             ? new SqliteCommitConnectionDisconnect(sqlitePostCommitDisconnect) : null;
@@ -1134,7 +1149,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 restoredReadObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory),
                     enableImmutableCreate: true);
                 Assert.NotEqual(storage.RecoveryIdentity, restoredReadObjects.RecoveryIdentity);
-                Assert.NotEqual(Path.Combine(root.FullName, "src.sqlite"), restoredDatabase);
+                Assert.NotEqual(sourceDatabasePath, restoredDatabase);
                 if (second)
                 {
                 // Independently retained G2 remains verifiable after publishing G3.
@@ -1549,7 +1564,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 volumeDifferential: initialSameMount, volumeInitialContinuation: initialSameMount && !resolvedStreams, resolveStreams: resolvedStreams, normalResolvedWire: normalResolvedWire))
             {
                 await writing.StartAsync();
-                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault) : null;
+                var replayObserver = sqliteReplayRisk ? new SqliteReplayRiskObserver(TrustLoopback(), Open, storage, Path.Combine(root.FullName, "objects"), sqliteCommitDisconnect, sqliteReadOnlyFault, sqliteLockFault, dbFullFault) : null;
                 if (sqliteReplayRisk)
                     Assert.True(native && normalResolvedWire && initialSameMount && initialOverlay);
                 var wire = new ObserveInitialStream(replayObserver is null ? TrustLoopback() : replayObserver, InitialPath(target.File), initialOverlay && OperatingSystem.IsLinux(), timeoutFinal: normalResolvedWire);
@@ -1769,6 +1784,61 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(generation + 2, listing.CatalogRevision);
                             Assert.Equal(new V8PinnedReadScope(target.File, generation),
                                 Assert.Single(listing.Entries.Where(e => e.RelativePath == streamPath)).FileScope);
+                            if (finalByteLimits is not null && generation == 1)
+                            {
+                                // A genuine authenticated normal HTTPS begin is
+                                // exactly one ciphertext byte beyond retained quota,
+                                // even though it remains well below the per-file cap.
+                                var tooLong = new V8SequentialReservation(new(target.File, 2), Guid.NewGuid(),
+                                    streamLength + spareCipherByte + 1, V8SequentialSavePreparation.PlainChunkLimit);
+                                Assert.True(tooLong.Length < finalByteLimits.MaxPlainLength);
+                                long charge = E2eeCrypto.ComputeEncryptedLength(streamLength, V8SequentialSavePreparation.PlainChunkLimit);
+                                long deniedCharge = E2eeCrypto.ComputeEncryptedLength(tooLong.Length, V8SequentialSavePreparation.PlainChunkLimit);
+                                Assert.Equal(finalByteLimits.MaxRetainedCiphertextBytes + 1, charge + deniedCharge);
+                                string priorDb, priorObjects;
+                                await using (var db = Open())
+                                {
+                                    Assert.Equal(charge, await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                        .Where(r => r.DeploymentId == deployment && r.VolumeId == volume).SumAsync(r => r.ReservedCiphertextBytes));
+                                    priorDb = await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, login.Token);
+                                    priorObjects = await CapacityObjectsSha();
+                                }
+                                using (var capacityProbe = new HttpClient(TrustLoopback()) { BaseAddress = clientOrigin })
+                                {
+                                    capacityProbe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginClientOriginAsync(owner));
+                                    using var capacityBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(tooLong,
+                                        new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                                    capacityBody.Headers.ContentType = new("application/json");
+                                    using var capacityDenied = await capacityProbe.PostAsync(ContinuationPath(target.File) + "/begin", capacityBody, login.Token);
+                                    Assert.Equal(HttpStatusCode.Conflict, capacityDenied.StatusCode);
+                                }
+                                await using (var db = Open())
+                                {
+                                    Assert.Equal(priorDb, await V8StoppedNamedInitialLogicalCut.ComputeAsync(db, null, login.Token));
+                                    Assert.Equal(priorObjects, await CapacityObjectsSha());
+                                    Assert.False(await db.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.False(await db.Set<V8SequentialOrdinalRecord>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == tooLong.SaveId));
+                                    Assert.Equal(1L, (await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                        .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)).Generation);
+                                }
+                                Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE_HTTPS ID=R-121 REMAINING={spareCipherByte} LIMIT={finalByteLimits.MaxRetainedCiphertextBytes} REQUIRED={charge + deniedCharge} HTTP409 G1_CURRENT DB_OBJECTS_EXACT");
+                                async Task<string> CapacityObjectsSha()
+                                {
+                                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                    foreach (string objectKey in (await storage.ListAsync(null, login.Token)).Order(StringComparer.Ordinal))
+                                    {
+                                        byte[] body = Assert.IsType<byte[]>(await storage.ReadAsync(objectKey, login.Token));
+                                        try
+                                        {
+                                            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(objectKey + "\n"));
+                                            hash.AppendData(SHA256.HashData(body));
+                                        }
+                                        finally { CryptographicOperations.ZeroMemory(body); }
+                                    }
+                                    return Convert.ToHexString(hash.GetHashAndReset());
+                                }
+                            }
                             if (sqliteReplayRisk && generation == 1)
                             {
                                 replayG1 = overlayOracle!.ToArray();
@@ -1778,6 +1848,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                             if (sqliteReplayRisk && generation == 2)
                                 replayG2Save = replayObserver!.Finish();
+                            if (finalByteLimits is not null && generation == 2)
+                            {
+                                long charge = E2eeCrypto.ComputeEncryptedLength(streamLength, V8SequentialSavePreparation.PlainChunkLimit);
+                                await using var db = Open();
+                                var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                                    .Where(r => r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)
+                                    .OrderBy(r => r.ExpectedGeneration).ToArrayAsync();
+                                Assert.Equal(new long[] { 0, 1 }, rows.Select(r => r.ExpectedGeneration).ToArray());
+                                Assert.All(rows, r => { Assert.Equal(charge, r.ReservedCiphertextBytes); Assert.NotNull(r.ReadyCommitSha256); });
+                                Assert.Equal((long)spareCipherByte, finalByteLimits.MaxRetainedCiphertextBytes - rows.Sum(r => r.ReservedCiphertextBytes));
+                                var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                                    r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == target.File.FileId)
+                                    .OrderBy(r => r.CompletedGeneration).Select(r => r.CompletedGeneration).ToArrayAsync();
+                                Assert.Equal(new long?[] { 1, 2 }, receipts);
+                                Console.WriteLine($"V8_RISK_CAPACITY_LAST_BYTE_HTTPS ID=R-121 NORMAL_FUSE_G2 EXACT_CIPHERTEXT={rows.Sum(r => r.ReservedCiphertextBytes)} REMAINING={spareCipherByte} EXACT_RECEIPTS");
+                            }
                             if (generation == 2 && resolvedStreams)
                             {
                                 var g3Cap = await client.ReadPrivateDifferentialWriteCapabilityAsync(session, volume, login.Token, target.File, resolvedScope: true);
@@ -1857,6 +1943,69 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             file.Dispose();
                                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                             await VerifySameMountGeneration(1);
+                                            if (Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_RECIPIENT_TWO_SESSIONS") == "1")
+                                            {
+                                                Assert.True(native && normalResolvedWire && sqliteReplayRisk);
+                                                // Two actual authenticated clients, independent receiver key
+                                                // unlock, HTTP transport, reader/cache and login lifetime.
+                                                using var deviceALife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                                using var deviceBLife = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                                                using var deviceA = new CistaNasV8SigningIdentityClient(clientOrigin,
+                                                    await LoginClientOriginAsync(receiver), TrustLoopback());
+                                                using var deviceB = new CistaNasV8SigningIdentityClient(clientOrigin,
+                                                    await LoginClientOriginAsync(receiver), TrustLoopback());
+                                                async Task<V8PinnedFileReader> OpenDevice(CistaNasV8SigningIdentityClient device, CancellationToken life)
+                                                {
+                                                    var receiverSession = device.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(
+                                                        await device.GetOwnAsync(life)), deployment, recipientPin);
+                                                    var receiverSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                                                        await device.ReadReceiverSlotAsync(receiverSession, slot, life));
+                                                    var deviceKey = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                                                        await device.ReadReceivedKeyAsync(receiverSession, expectedKey, receiverSlot, ownerPin));
+                                                    var deviceCatalog = Assert.IsType<V8VerifiedNamespace>(await device.ListVerifiedReceiverNamespaceAsync(
+                                                        receiverSession, deviceKey, slotPass, life));
+                                                    var deviceEntry = Assert.Single(deviceCatalog.Entries, e => e.RelativePath == streamPath);
+                                                    Assert.Equal(new V8PinnedReadScope(target.File, 1), deviceEntry.FileScope);
+                                                    return await device.OpenRecipientPinnedFileAsync(receiverSession, deviceKey, deviceEntry.FileScope!,
+                                                        deviceEntry.VerifiedMetadata!, slotPass, life, allowAuthenticatedRamCache: true);
+                                                }
+                                                async Task<string> DeviceSha(V8PinnedFileReader deviceReader, CancellationToken life)
+                                                {
+                                                    using var deviceHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                                    byte[] deviceBuffer = new byte[V8PinnedFileReader.MaxReadBytes];
+                                                    try
+                                                    {
+                                                        Assert.Equal(streamLength, deviceReader.Length);
+                                                        for (long at = 0; at < deviceReader.Length;)
+                                                        {
+                                                            int count = await deviceReader.ReadAsync(at, deviceBuffer, life);
+                                                            Assert.Equal((int)Math.Min(deviceBuffer.Length, deviceReader.Length - at), count);
+                                                            deviceHash.AppendData(deviceBuffer.AsSpan(0, count)); at += count;
+                                                        }
+                                                        return Convert.ToHexString(deviceHash.GetHashAndReset());
+                                                    }
+                                                    finally { CryptographicOperations.ZeroMemory(deviceBuffer); }
+                                                }
+                                                using var deviceAReader = await OpenDevice(deviceA, deviceALife.Token);
+                                                using var deviceBReader = await OpenDevice(deviceB, deviceBLife.Token);
+                                                string expectedDeviceSha = Convert.ToHexString(SHA256.HashData(overlayOracle!));
+                                                var simultaneous = await Task.WhenAll(DeviceSha(deviceAReader, deviceALife.Token),
+                                                    DeviceSha(deviceBReader, deviceBLife.Token));
+                                                Assert.All(simultaneous, actual => Assert.Equal(expectedDeviceSha, actual));
+                                                // Same cancellation and client disposal contract as logout.
+                                                // It invalidates only this login and its authenticated RAM.
+                                                deviceALife.Cancel();
+                                                Assert.True(deviceAReader.Cancellation.IsCancellationRequested);
+                                                byte[] untouched = Enumerable.Repeat((byte)0xA6, 64).ToArray(), attempt = untouched.ToArray();
+                                                Exception? stopped = await Record.ExceptionAsync(async () =>
+                                                    { _ = await deviceAReader.ReadAsync(0, attempt, login.Token); });
+                                                Assert.True(stopped is OperationCanceledException or ObjectDisposedException, stopped?.ToString());
+                                                Assert.Equal(untouched, attempt);
+                                                deviceA.Dispose();
+                                                Assert.False(deviceBReader.Cancellation.IsCancellationRequested);
+                                                Assert.Equal(expectedDeviceSha, await DeviceSha(deviceBReader, deviceBLife.Token));
+                                                Console.WriteLine($"V8_RISK_RECIPIENT_TWO_SESSIONS ID=R-079 PARALLEL_AUTHENTICATED_G1 SHA={expectedDeviceSha} FIRST_LOGOUT_READER_DENIED_BUFFER_UNCHANGED SECOND_FULL_REREAD");
+                                            }
                                             bool pinnedRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_SQLITE_PINNED_READ") == "1";
                                             Assert.False(pinnedRisk && !normalResolvedWire);
                                             // Separate authenticated sessions, with the ordinary bounded
@@ -2411,7 +2560,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 var cuts = new[] { new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, finalCut), ownerPin),
                     new V8QuiescedLocalPair.VolumeCut(new(deployment, otherResolvedVolume, 1, 0), otherPin!) };
-                var reports = await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(root.FullName, "src.sqlite"),
+                var reports = await V8QuiescedLocalPair.CopyManyAsync(sourceDatabasePath,
                     Path.Combine(root.FullName, "objects"), pair, cuts, login.Token, includeRetainedDeltaHistory: sqliteReplayRisk);
                 Assert.Equal(reports, await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, cuts, login.Token));
@@ -5200,7 +5349,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         Task<V8PairedSnapshotReport> CaptureStoppedPairAsync(string directory, long revision)
-            => V8QuiescedLocalPair.CopyAsync(Path.Combine(root.FullName, "src.sqlite"), Path.Combine(root.FullName, "objects"),
+            => V8QuiescedLocalPair.CopyAsync(sourceDatabasePath, Path.Combine(root.FullName, "objects"),
                 directory, new(deployment, volume, 1, revision), ownerPin, login.Token, backupBudget);
 
         async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
@@ -5358,7 +5507,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
                 o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert!));
             });
-            string path = restoredDatabase ?? Path.Combine(root.FullName, "src.sqlite");
+            string path = restoredDatabase ?? sourceDatabasePath;
             var options = new CistaNasOptions
             {
                 DataRoot = root.FullName,
@@ -5384,6 +5533,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
                 if (sqliteCommitDisconnect is not null && restoredDatabase is null)
                     o.AddInterceptors(sqliteCommitDisconnect);
+                if (dbFullFault is not null && restoredDatabase is null)
+                    o.AddInterceptors(dbFullFault, dbFullFault.TransactionObserver);
             });
             builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
@@ -5463,7 +5614,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
                         V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
                 app.MapNormalResolvedSequentialStreams(deployment, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
-                    writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
+                    writerDrain: sharedDrain, writeLimits: finalByteLimits, initialOverlayLimits: new V8InitialOverlayWriteLimits(
                         V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
             }
             if (volumeInitialContinuation)
@@ -5522,7 +5673,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             var sqliteConnection = new SqliteConnectionStringBuilder
             {
-                DataSource = Path.Combine(root.FullName, "src.sqlite"), Pooling = false,
+                DataSource = sourceDatabasePath, Pooling = false,
                 Mode = sqliteReadOnlyFault?.Active == true ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
                 // Only the disposable lock-fault profile shortens the actual provider's busy timeout.
                 DefaultTimeout = sqliteLockFault?.Active == true ? 1 : 30
@@ -5531,6 +5682,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite(sqliteConnection.ToString(), sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             // Normal resolved writer endpoints use this explicit database factory, not DI.
             if (sqliteCommitDisconnect is not null) options.AddInterceptors(sqliteCommitDisconnect);
+            if (dbFullFault is not null) options.AddInterceptors(dbFullFault, dbFullFault.TransactionObserver);
             return new AppDbContext(options.Options);
         }
 
@@ -5818,6 +5970,81 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
+    // Fill only the dedicated, hosted-only bounded SQLite filesystem. The
+    // immutable ciphertext body provider remains on a separate filesystem.
+    private sealed class SqliteDbFullFault : DbCommandInterceptor
+    {
+        private readonly string root;
+        private readonly string filler;
+        private int active, errors;
+        internal string DatabasePath => Path.Combine(root, "src.sqlite");
+        internal int Errors => Volatile.Read(ref errors);
+        internal DbTransactionInterceptor TransactionObserver { get; }
+
+        internal SqliteDbFullFault(string directory)
+        {
+            TransactionObserver = new ObserveTransactionFailure(this);
+            Assert.True(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            string temp = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!);
+            root = Path.GetFullPath(directory);
+            Assert.StartsWith(temp.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, root, StringComparison.Ordinal);
+            Assert.StartsWith("cista-db-full-", Path.GetFileName(root), StringComparison.Ordinal);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+            var mounted = Assert.Single(DriveInfo.GetDrives(), d => d.Name.TrimEnd(Path.DirectorySeparatorChar) == root.TrimEnd(Path.DirectorySeparatorChar));
+            Assert.Equal("tmpfs", mounted.DriveFormat);
+            Assert.InRange(mounted.TotalSize, 8L * 1024 * 1024, 64L * 1024 * 1024);
+            filler = Path.Combine(root, "isolated-enospc-probe");
+        }
+
+        internal void Fill()
+        {
+            Assert.False(File.Exists(filler));
+            Assert.True(File.Exists(DatabasePath));
+            Assert.Equal(0, Interlocked.Exchange(ref active, 1));
+            using var stream = new FileStream(filler, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.WriteThrough);
+            byte[] page = new byte[4096];
+            var actual = Assert.ThrowsAny<IOException>(() =>
+            {
+                // The bounded 32MiB tmpfs cannot consume more than 64MiB.
+                for (long n = 0; n < 64L * 1024 * 1024; n += page.Length) stream.Write(page);
+                stream.Flush(flushToDisk: true);
+            });
+            Assert.True(actual.Message.Contains("space", StringComparison.OrdinalIgnoreCase)
+                || (actual.HResult & 0xffff) is 28 or 112, "Expected actual isolated database filesystem ENOSPC.");
+        }
+
+        internal void Release()
+        {
+            Interlocked.Exchange(ref active, 0);
+            if (File.Exists(filler)) File.Delete(filler);
+        }
+
+        private void Observe(Exception error)
+        {
+            if (Volatile.Read(ref active) == 0) return;
+            for (Exception? current = error; current is not null; current = current.InnerException)
+                if (current is SqliteException { SqliteErrorCode: 13 })
+                { Interlocked.Increment(ref errors); return; }
+        }
+
+        public override void CommandFailed(DbCommand command, CommandErrorEventData eventData) => Observe(eventData.Exception);
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData, CancellationToken cancellationToken = default)
+        { Observe(eventData.Exception); return Task.CompletedTask; }
+
+        // SQLite's actual SQLITE_FULL was raised by provider CommitAsync in
+        // the readiness transaction, not by an EF SQL command. Observe both
+        // paths without altering the failing operation or its result.
+        private sealed class ObserveTransactionFailure(SqliteDbFullFault owner) : DbTransactionInterceptor
+        {
+            public override void TransactionFailed(DbTransaction transaction, TransactionErrorEventData eventData)
+                => owner.Observe(eventData.Exception);
+            public override Task TransactionFailedAsync(DbTransaction transaction, TransactionErrorEventData eventData,
+                CancellationToken cancellationToken = default)
+            { owner.Observe(eventData.Exception); return Task.CompletedTask; }
+        }
+    }
+
     private sealed class SqliteReadOnlyFixture
     {
         private int active;
@@ -5826,7 +6053,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private sealed class SqliteReplayRiskObserver(HttpMessageHandler inner, Func<AppDbContext> open, IStorageProvider objects, string objectsRoot,
         SqliteCommitConnectionDisconnect? disconnect, SqliteReadOnlyFixture? readOnly,
-        SqliteReadOnlyFixture? writeLock) : DelegatingHandler(inner)
+        SqliteReadOnlyFixture? writeLock, SqliteDbFullFault? dbFull) : DelegatingHandler(inner)
     {
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -6333,9 +6560,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(beforeLock, await CaptureOrdinalCutAsync(ct));
                     Console.WriteLine($"V8_RISK_SQLITE_LOCK ID=R-116 ACTUAL_BEGIN_IMMEDIATE_BUSY HTTP={status} G1_CURRENT NO_RECEIPT STAGED={LastOrdinal + 1} DB_AND_OBJECTS_EXACT_SHA={beforeLock.Db}:{beforeLock.Objects}");
                 }
+                if (dbFull is not null)
+                {
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    var oldCut = await CaptureOrdinalCutAsync(ct);
+                    int status = 0;
+                    try
+                    {
+                        dbFull.Fill();
+                        using var faulted = Copy(request, bytes);
+                        using var refused = await base.SendAsync(faulted, ct);
+                        Assert.False(refused.IsSuccessStatusCode);
+                        status = (int)refused.StatusCode;
+                        Assert.True(dbFull.Errors >= 1, "The real SQLite command must encounter SQLITE_FULL, not only an HTTP failure.");
+                    }
+                    finally { dbFull.Release(); }
+                    await AssertGenerationAsync(file, 1, ct);
+                    await AssertStagedCountAsync(file, LastOrdinal + 1, ct);
+                    Assert.Equal(oldCut, await CaptureOrdinalCutAsync(ct));
+                    Console.WriteLine($"V8_RISK_SQLITE_DB_FULL ID=R-115 ACTUAL_DB_TMPFS_ENOSPC SQLITE_ERROR13 HTTP={status} G1_CURRENT NO_RECEIPT DB_AND_OBJECTS_EXACT {oldCut.Db}:{oldCut.Objects}");
+                }
                 using var acknowledged = await base.SendAsync(request, ct);
                 Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                 finalReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
+                if (dbFull is not null) Console.WriteLine("V8_RISK_SQLITE_DB_FULL ID=R-115 EXACT_FINAL_RETRY HTTP200");
                 if (disconnect is not null) Console.WriteLine(disconnect.AfterCommit
                     ? "V8_RISK_SQLITE_POSTCOMMIT EXACT_FINAL_RETRY HTTP200 SAME_RECEIPT"
                     : "V8_RISK_SQLITE_DB_DISCONNECT EXACT_FINAL_RETRY HTTP200");

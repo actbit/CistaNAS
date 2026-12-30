@@ -151,9 +151,8 @@ internal static class V8StockPgBrowserQualification
             await Assertions.Expect(page.Locator("#v8-share-status")).ToContainTextAsync("共有を送信", new() { Timeout = timeout });
             Assert.Equal(0, Volatile.Read(ref rateLimited));
         }
-        await using (var reopened = await browser.NewContextAsync(new() { AcceptDownloads = true }))
+        async Task OpenRecipient(IPage page)
         {
-            var page = await reopened.NewPageAsync();
             await Login(page, receiverCard.UserId, receiverLogin);
             await page.GetByRole(AriaRole.Link, new() { Name = "V8 受領ボリューム", Exact = true }).ClickAsync();
             await page.WaitForURLAsync("**/v8-received", new() { Timeout = timeout });
@@ -172,16 +171,54 @@ internal static class V8StockPgBrowserQualification
             var file = page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button, new() { Name = "ファイル: " + FileName, Exact = true });
             await file.WaitForAsync(new() { Timeout = timeout });
             await file.ClickAsync();
+        }
+        async Task ShowPreview(IPage page)
+        {
             await Fill(page, "#v8-received-slot-password", SlotPassword);
             await page.Locator("#v8-received-preview").ClickAsync();
             await page.Locator("#v8-received-preview-text").WaitForAsync(new() { Timeout = timeout });
             Assert.Equal(Encoding.UTF8.GetString(Oracle), await page.Locator("#v8-received-preview-text").TextContentAsync());
+        }
+        async Task<string> ReadRecipient(IPage page)
+        {
+            await ShowPreview(page);
             await Fill(page, "#v8-received-slot-password", SlotPassword);
             var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(), new() { Timeout = timeout });
             Assert.Equal(FileName, download.SuggestedFilename);
             byte[] bytes = await File.ReadAllBytesAsync(await download.PathAsync(), ct);
-            try { Assert.Equal(Oracle, bytes); }
+            try { Assert.Equal(Oracle, bytes); return Convert.ToHexString(SHA256.HashData(bytes)); }
             finally { CryptographicOperations.ZeroMemory(bytes); await download.DeleteAsync(); }
+        }
+        await using (var reopened = await browser.NewContextAsync(new() { AcceptDownloads = true }))
+        {
+            var page = await reopened.NewPageAsync();
+            await OpenRecipient(page);
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_TWO_CONTEXTS") == "1")
+            {
+                Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                    && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+                // No shared browser context, token injection, persisted login
+                // or imported state. Each uses actual UI login and slot unlock.
+                await using var second = await browser.NewContextAsync(new() { AcceptDownloads = true });
+                var secondPage = await second.NewPageAsync();
+                await OpenRecipient(secondPage);
+                var expected = Convert.ToHexString(SHA256.HashData(Oracle));
+                var parallel = await Task.WhenAll(ReadRecipient(page), ReadRecipient(secondPage));
+                Assert.All(parallel, hash => Assert.Equal(expected, hash));
+                // Export deliberately clears each RAM preview. Re-open both
+                // previews before logout, so isolation checks live plaintext.
+                await Task.WhenAll(ShowPreview(page), ShowPreview(secondPage));
+                await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
+                await page.Locator(".sidebar").GetByRole(AriaRole.Link, new() { Name = "ログイン", Exact = true }).WaitForAsync(new() { Timeout = timeout });
+                await Assertions.Expect(page.Locator("#v8-received-preview-text")).ToHaveCountAsync(0);
+                await Assertions.Expect(page.Locator("#v8-received-namespace")).ToHaveCountAsync(0);
+                // A real logout must not clear the other browser's session
+                // or preview. Read all bytes again through its ordinary UI.
+                Assert.Equal(Encoding.UTF8.GetString(Oracle), await secondPage.Locator("#v8-received-preview-text").TextContentAsync());
+                Assert.Equal(expected, await ReadRecipient(secondPage));
+                Console.WriteLine($"V8_RISK_RECIPIENT_TWO_BROWSER ID=R-079 INDEPENDENT_UI_LOGINS PARALLEL_DOWNLOAD_G1 SHA={expected} ONE_LOGOUT_CLEARS_FIRST_SECOND_PREVIEW_AND_FULL_DOWNLOAD");
+            }
+            else Assert.Equal(Convert.ToHexString(SHA256.HashData(Oracle)), await ReadRecipient(page));
         }
         Console.WriteLine($"V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA={Convert.ToHexString(SHA256.HashData(Oracle))}");
         return (volume, slot);
