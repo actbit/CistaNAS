@@ -28,10 +28,14 @@ public sealed class StandardFirstSetupBrowserFactAttribute : FactAttribute
 public sealed class V8StandardLocalFirstSetupBrowserTests
 {
     [StandardFirstSetupBrowserFact]
-    public async Task ActualWasmFirstSetupThroughRestartAndNormalBrowserWriteRestoresIndependentPair()
+    public Task ActualWasmFirstSetupThroughRestartAndNormalBrowserWriteRestoresIndependentPair()
+        => VerifyPackagedAsync(Environment.GetEnvironmentVariable("CISTANAS_QA_BROWSER_FIRST_SETUP_ROOT")!,
+            Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!);
+
+    // Also used by the ordinary Chromium regression project. Its caller owns
+    // the fresh packaging/fixture directories; no process-global env changes.
+    public static async Task VerifyPackagedAsync(string parent, string program)
     {
-        string parent = Environment.GetEnvironmentVariable("CISTANAS_QA_BROWSER_FIRST_SETUP_ROOT")!;
-        string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(parent) && Directory.Exists(parent));
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program) && Path.GetFileName(program) == "CistaNAS.Web.dll");
         Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(program)!, "wwwroot", "index.html")), "Use the actual packaged WASM assets, never a mocked page");
