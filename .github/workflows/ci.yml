@@ -81,6 +81,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM' -Quiet)) { throw 'Native normal V8 file UI evidence missing.' }
           if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 REMOVED_SCOPE_DENIED' -Quiet)) { throw 'Native normal V8 independent restore evidence missing.' }
+      - name: Verify native Windows V8 first setup and independent normal write restore
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:RUNNER_TEMP "native-first-setup-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'Refusing to reuse a native first setup fixture.' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $program = (Resolve-Path 'CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll').Path
+          $hook = (Resolve-Path 'CistaNAS.StorageTests/bin/Release/net10.0/CistaNAS.StorageTests.dll').Path
+          $log = Join-Path $root 'native-first-setup.log'
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- --v8-first-setup-native $root $program $hook | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -LiteralPath $log -SimpleMatch 'V8_NATIVE_FIRST_SETUP_REAL_PROGRAM_UI_PASS' -Quiet)) { throw 'Native first setup UI evidence missing.' }
+          $fixtures = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -Like 'native-v8-setup-*')
+          if ($fixtures.Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $fixtures[0].FullName 'native-proof.json') -PathType Leaf)) { throw 'Expected exactly one completed native fixture.' }
+          $env:CISTANAS_QA_NATIVE_FIRST_SETUP_RUN = $fixtures[0].FullName
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release --no-build --no-restore --filter "FullyQualifiedName=CistaNAS.StorageTests.V8NativeFirstSetupIndependentRestoreTests.NativeUiFirstSetupAndNormalWriteRestoreFromIndependentClosedPair" --logger "console;verbosity=normal" --logger "trx;LogFileName=windows-v8-first-setup.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = 'artifacts/test-results/windows-v8-first-setup.trx'
+          [xml]$trx = Get-Content -LiteralPath $report -Raw
+          $counts = $trx.TestRun.ResultSummary.Counters
+          if ([int]$counts.total -ne 1 -or [int]$counts.passed -ne 1 -or [int]$counts.failed -ne 0 -or [int]$counts.executed -ne 1) { throw 'Native independent restore must pass exactly one test.' }
+          if (-not (Select-String -LiteralPath $report -Pattern 'V8_NATIVE_FIRST_SETUP_INDEPENDENT_PAIR_SHA [0-9A-F]{64} BYTES=1048589 NATIVE_DIR_AND_FILE_SIGNED' -Quiet)) { throw 'Native first setup independent SHA evidence missing.' }
+          if (-not (Select-String -LiteralPath $report -SimpleMatch 'V8_NATIVE_FIRST_SETUP_INITIAL_AND_NORMAL_PAIRED_RESTORE_EXACT' -Quiet)) { throw 'Native first setup paired restore evidence missing.' }
       - name: Exercise the Windows viewer window and playback controls
         shell: pwsh
         timeout-minutes: 5
@@ -1215,6 +1241,7 @@ jobs:
           docker pull postgres:17-alpine
       - run: >-
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+          --filter "FullyQualifiedName!=CistaNAS.StorageTests.V8NativeFirstSetupIndependentRestoreTests.NativeUiFirstSetupAndNormalWriteRestoreFromIndependentClosedPair"
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
         env:
