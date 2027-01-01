@@ -28,4 +28,4 @@ cistanas-fuse --v8-owner-normal-read-write <https-origin> <username> <deployment
 
 ## StandardLocal と PostgreSQL/S3
 
-この文書の限定 NormalHttpsWriteServing と、現行の初回準備済み StandardLocal の通常起動、PG/S3 明示混在 writer は別プロファイルです。V7/V8 共存と署名付き新規ボリュームは後者の対応構成で利用できます。StandardLocal では本人の署名付き未使用スロット編集（世代・ダイジェスト比較と既存 KEM 鍵の維持）も可能です。有効添付があるスロットの編集は拒否します。使用中の編集や設定 UI の完成、PG/S3 への同等編集機能の提供を意味しません。[現行の構成と制約](v8-current-status.ja.md)。
+この文書の限定 NormalHttpsWriteServing と、現行の初回準備済み StandardLocal の通常起動、PG/S3 明示混在 writer は別プロファイルです。V7/V8 共存と署名付き新規ボリュームは後者の対応構成で利用できます。StandardLocal では本人の署名付き未使用スロット編集（世代・ダイジェスト比較と既存 KEM 鍵の維持）も可能です。有効添付があるスロットの編集は拒否します。対応 capability がある通常 StandardLocal ではデスクトップ・Android・ブラウザの未使用スロット編集 UI が利用できます。所有者全員を再照合し、スロットパスワードと KEM 鍵を変更せず、署名された次世代設定を読み戻します。実 Chromium の編集・独立ファイル復元は確認済みです。Windows・Android の編集実操作、使用中の編集、PG/S3 への同等編集機能の提供は個別の残課題です。[現行の構成と制約](v8-current-status.ja.md)。
