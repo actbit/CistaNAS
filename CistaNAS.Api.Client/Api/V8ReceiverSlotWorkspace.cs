@@ -272,6 +272,44 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
                 current.SlotEncryptionPublicKey, signed.UserSet)));
     }
 
+    // WASM uses the existing platform Argon implementation, never a different
+    // KDF or a secret sent to the server. It obeys the same reviewed CAS.
+    internal async Task<V8PreparedReceiverSlotUpdate> PrepareReviewedUnusedUpdateWithArgonAsync(Guid slotId,
+        int expectedGeneration, ReadOnlyMemory<byte> expectedDigest, IReadOnlyList<V8VerifiedSlotOwner> allowedOwners,
+        int maxVolumes, ReadOnlyMemory<byte> communicationPassphrase,
+        Func<byte[], byte[], int, CancellationToken, Task<byte[]>> deriveArgonBase, CancellationToken ct)
+    {
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        if (!CanEditUnusedSlots) throw new NotSupportedException("Unused receiver-slot editing is not advertised.");
+        ArgumentNullException.ThrowIfNull(deriveArgonBase);
+        if (expectedGeneration < 1 || expectedDigest.Length != 32)
+            throw new ArgumentException("A reviewed signed policy is required.");
+        var reviewed = expectedDigest.ToArray();
+        var pins = ValidateOwners(allowedOwners, maxVolumes);
+        RequirePassphrase(communicationPassphrase.Span, nameof(communicationPassphrase));
+        var current = await _client.ReadReceiverSlotAsync(_scope, slotId, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("The current verified receiver slot is unavailable.");
+        var old = current.Policy;
+        if (old.Generation != expectedGeneration || old.Generation == int.MaxValue
+            || !CryptographicOperations.FixedTimeEquals(reviewed, V8SlotSignatures.GetPolicyDigest(old)))
+            throw new InvalidDataException("The reviewed receiver slot changed; reload and confirm it again.");
+        byte[] password = communicationPassphrase.ToArray(), signingBase = [];
+        try
+        {
+            signingBase = await deriveArgonBase(password, _signingSalt.ToArray(), _signingDerivationVersion, token);
+            token.ThrowIfCancellationRequested();
+            using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(signingBase, _signingSalt,
+                _signingDerivationVersion, _scope.DeploymentId, _scope.TrustedPin);
+            var replacement = old with { Generation = checked(old.Generation + 1), MaxVolumes = maxVolumes, Owners = pins.ToArray() };
+            var signed = signer.SignPolicy(_scope.DeploymentId, _scope.TrustedPin, replacement);
+            token.ThrowIfCancellationRequested();
+            return new(_workspace, new(old.Generation, reviewed,
+                new(replacement, signed.Signature, current.SlotEncryptionPublicKey, signed.UserSet)));
+        }
+        finally { CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(signingBase); }
+    }
+
     /// <summary>One explicit submit; a conflict leaves the old registration in place.</summary>
     public async Task<bool> SubmitUpdateAsync(V8PreparedReceiverSlotUpdate prepared, CancellationToken ct = default)
     {
