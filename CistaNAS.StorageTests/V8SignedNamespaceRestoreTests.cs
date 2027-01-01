@@ -1763,10 +1763,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             string retainedPair = Path.Combine(root.FullName, "mixed-r139-closed-retained");
                             Assert.Equal(0, await RunCapture(retainedPair, retainedDb, true, false));
                             var retainedV8 = new LocalStorageProvider(Path.Combine(retainedPair, V8QuiescedLocalPair.ObjectsDirectory));
-                            var retainedLegacy = new LocalStorageProvider(Path.Combine(retainedPair, "legacy-objects"));
+                            var r139RetainedLegacy = new LocalStorageProvider(Path.Combine(retainedPair, "legacy-objects"));
                             string dumpPath = Path.Combine(retainedPair, V8QuiescedPostgreSqlPair.DumpFile);
                             byte[] dumpSha;
-                            await using (var dump = File.OpenRead(dumpPath)) dumpSha = await SHA256.HashDataAsync(dump);
+                            await using (var r139DumpStream = File.OpenRead(dumpPath)) dumpSha = await SHA256.HashDataAsync(r139DumpStream);
                             await using var inputDump = File.OpenRead(dumpPath);
                             await using var restoredCandidate = await RestoreMulti(inputDump, "mixed_r139_candidate", default);
                             await V8PostgreSqlWriterAdmission.RequireIndependentDatabaseAsync(candidate, restoredCandidate, default);
@@ -1784,9 +1784,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }
                             await using var restoredV8 = OpenMultiSeaweedFixture("-r139-restored", false, restoredV8Bucket);
                             await using var restoredLegacy = OpenMultiSeaweedFixture("-r139-restored", false, restoredLegacyBucket);
-                            var restoredMixed = new V8MixedLegacyStorageSet(restoredLegacy, retainedLegacy, legacyBudget);
+                            var restoredMixed = new V8MixedLegacyStorageSet(restoredLegacy, r139RetainedLegacy, legacyBudget);
                             foreach (var (source, dest) in new (IStorageProvider Source, S3StorageProvider Dest)[]
-                                { (retainedV8, restoredV8), (retainedLegacy, restoredLegacy) })
+                                { (retainedV8, restoredV8), (r139RetainedLegacy, restoredLegacy) })
                             {
                                 Assert.Empty(await dest.ListAsync(null));
                                 await dest.QualifyCompatibleV8ImmutableWriterAsync(true, default);
@@ -1806,7 +1806,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }
                             var restoredLegacyBefore = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredLegacy, legacyBudget.MaxCiphertextBytes);
                             var restoredV8Before = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredV8, budget.MaxCiphertextBytes);
-                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(retainedLegacy, legacyBudget.MaxCiphertextBytes), restoredLegacyBefore);
+                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(r139RetainedLegacy, legacyBudget.MaxCiphertextBytes), restoredLegacyBefore);
                             Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(retainedV8, budget.MaxCiphertextBytes), restoredV8Before);
                             var copied = Assert.IsType<(V8PostgreSqlWriterAdmission.State State, bool Matches)>(
                                 await V8PostgreSqlWriterAdmission.InspectStoppedAsync(restoredCandidate, restoredV8, default, restoredMixed));
@@ -1833,7 +1833,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Assert.Equal(sourceLegacyObjectsBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes));
                             Assert.Equal(restoredV8Before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredV8, budget.MaxCiphertextBytes));
                             Assert.Equal(restoredLegacyBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredLegacy, legacyBudget.MaxCiphertextBytes));
-                            await using (var dump = File.OpenRead(dumpPath)) Assert.Equal(dumpSha, await SHA256.HashDataAsync(dump));
+                            await using (var r139DumpStream = File.OpenRead(dumpPath)) Assert.Equal(dumpSha, await SHA256.HashDataAsync(r139DumpStream));
                             Console.WriteLine("V8_R139_PG_INDEPENDENT_CLOSED_RESTORE EXACT_PAIRED_DATA COPIED_CLAIM_PREPARE_REFUSED ORDINARY_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
                         }
 
