@@ -113,11 +113,18 @@ public sealed class VideoPreview : NativeControlHost
     {
         LibVLC? vlc = null;
         MediaPlayer? player = null;
+        // The verified V8 preview uses a seekable decrypted stream. Windows
+        // hardware decoder reinitialization can stall after a seek; use the
+        // LibVLC 3 software decoder for this narrowly scoped playback path.
+        // Keep the native HWND output and the existing motion verification.
+        bool useSoftwareDecoder = VerifiedMp4Only;
         try
         {
             (vlc, player) = await Task.Run(() =>
             {
-                var runtime = DesktopVideoRuntime.Create();
+                var runtime = useSoftwareDecoder
+                    ? DesktopVideoRuntime.Create("--avcodec-hw=none")
+                    : DesktopVideoRuntime.Create();
                 try { return (runtime, new MediaPlayer(runtime)); }
                 catch { runtime.Dispose(); throw; }
             }).ConfigureAwait(false);
