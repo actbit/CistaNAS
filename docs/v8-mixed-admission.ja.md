@@ -22,6 +22,11 @@ V8 を新規作成の既定とし、既存 V7 ボリュームを同じサーバ�
 
 通常の明示的な mixed PostgreSQL/S3 構成と独立確認済み pin を環境変数で指定し、別名・別 OID の空 PostgreSQL データベース接続を `CISTANAS_V8_RETAINED_PG_CONNECTION` で指定する。既存 writer と全リクエストを停止し、DB の独立性・空状態を確認する。公式 pg_dump と pg_restore は同一の staged archive を処理し、パスワードをコマンドラインに渡さない。復元先を自動作成・削除・上書きせず、外部で準備する。出力の新規 pair には検証済み dump と V7/V8 の暗号文をまとめる。既存 pair や source claim を変更せず、自動 close や復元稼働はしない。成功時の情報と独立 pin を照合して、既存の明示的 close 操作を行う。
 
+### 初回の独立取得と writer 準備
+
+初回署名 owner volume の作成、全既存 signed volume の独立 pin 確認、全 writer 停止が完了済みであり、DB と V7/V8 双方の保存先に admission claim がない場合に限り、同じ取得コマンドに `--prepare-closed-writer-admission` を明示できる。独立空 DB への復元と双方の暗号文 cut の取得・検証が完了した後、既存の準備処理が再度両 cut、実 S3 条件付き書き込み資格、三面 claim を照合する。初回準備時は全 volume の pin を明示し、署名付き拡張であっても設定外の volume を暗黙に補わない。
+
+成功応答の `initialWriterPrepared: true` は閉じた claim の成立のみを意味する。通常 HTTPS の起動は別途、従来の全起動前提と照合して行う。既存・不確実・部分 claim、旧ペア、復元先の別名でない接続、pin 不足では自動修復せず拒否する。失敗しても完成した独立ペアを保持する。close 用 ID との同時指定は拒否し、フラグなしの取得のみの動作は変更しない。
 
 取得と停止資格の終了を一回にする場合は、事前の inspect で確認した正確な active writer ID と revision を
 `--close-expected-writer-id <uuid> --close-expected-revision <uuid>` の両方で明示する。
