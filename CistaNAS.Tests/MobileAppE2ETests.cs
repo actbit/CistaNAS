@@ -152,7 +152,7 @@ public class MobileAppE2ETests(AspireFixture fixture)
         using var first = CreateApp();
         var volumes = await LoginAsync(first);
         string name = $"m-remount-{Guid.NewGuid():N}";
-        volumes.CreateVolumeCommand.Execute(null);
+        volumes.CreateLegacyVolumeCommand.Execute(null);
         var create = Assert.IsAssignableFrom<CreateVolumeViewModel>(first.Navigation.Current);
         create.VolumeName = name;
         create.Password = VolumePassword;
@@ -219,7 +219,7 @@ public class MobileAppE2ETests(AspireFixture fixture)
         Assert.Equal(AspireFixture.Username, app.Settings.Username);
 
         // --- E2EE ボリューム作成 ---
-        volumes.CreateVolumeCommand.Execute(null);
+        volumes.CreateLegacyVolumeCommand.Execute(null);
         var create = Assert.IsAssignableFrom<CreateVolumeViewModel>(app.Navigation.Current);
         string volName = $"m-e2ee-{Guid.NewGuid():N}";
         create.VolumeName = volName;
@@ -312,7 +312,7 @@ public class MobileAppE2ETests(AspireFixture fixture)
         VolumesViewModel volumes = await LoginAsync(app);
 
         // --- サーバー側暗号化ボリューム作成 ---
-        volumes.CreateVolumeCommand.Execute(null);
+        volumes.CreateLegacyVolumeCommand.Execute(null);
         var create = (CreateVolumeViewModel)app.Navigation.Current!;
         string volName = $"m-server-{Guid.NewGuid():N}";
         create.VolumeName = volName;

@@ -135,9 +135,13 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     public Task OrdinaryMixedMissingLegacyCatalogMustRefuseClosedBackup()
         => VerifyAsync(namespaceMutations:false,v7Group:true,legacyMissingChunk:true,legacyCorruption:"catalog");
 
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryStandardRecipientControlSurvivesIndependentBackupsAndRestarts()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true);
+
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false)
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -165,6 +169,11 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         const string secondName = "new-signed-volume.bin", otherOwner = "qa-unpinned-standard-account",
             otherLogin = "synthetic-other-login9!";
         V8PinnedReadScope? secondFile = null;
+        byte[] recipientPhrase = "synthetic standard recipient communication"u8.ToArray();
+        byte[] slotSecret = "synthetic standard recipient separate slot"u8.ToArray();
+        V8IdentityEnrollment? recipientEnrollment = null;
+        Guid recipientSlot = Guid.Empty;
+
         const string v7GroupName = "qa-standard-v7-group", v7Volume = "group__" + v7GroupName,
             v7Password = "synthetic-v7-volume-password", v7Name = "retained-v7.bin";
         byte[] v7Master = v7Group ? E2eeCrypto.GenerateMasterKey() : [];
@@ -214,7 +223,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     SecurityStamp = Guid.NewGuid().ToString("N") };
                 account.PasswordHash = new Argon2PasswordHasher(Options.Create(options)).HashPassword(account, loginPassword);
                 db.Users.Add(account);
-                if (createSecondVolume)
+                if (createSecondVolume || recipientControl)
                 {
                     var other = new ApplicationUser { Id = otherOwner, UserName = otherOwner,
                         NormalizedUserName = otherOwner.ToUpperInvariant(), SecurityStamp = Guid.NewGuid().ToString("N") };
@@ -403,8 +412,8 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     {
                         Assert.Equal(HttpStatusCode.NoContent, profile.StatusCode);
                         Assert.True(profile.Headers.CacheControl?.NoStore == true);
-                        Assert.Equal("standard-mixed-signed-create-v1", Assert.Single(profile.Headers.GetValues("X-CistaNAS-V8-Browser-Profile")));
-                        Assert.False(profile.Headers.Contains("X-CistaNAS-V8-Control-Plane"));
+                        Assert.Equal("standard-mixed-signed-create-control-v1", Assert.Single(profile.Headers.GetValues("X-CistaNAS-V8-Browser-Profile")));
+                        Assert.Equal("existing-volume-control-v1", Assert.Single(profile.Headers.GetValues("X-CistaNAS-V8-Control-Plane")));
                     }
                     var api = new CistaNasApiClient(transport);
                     string token = await api.LoginAsync(loginName, accountRotation && !blockedRotation && phase > 1 ? changedLoginPassword : loginPassword, ct);
@@ -412,7 +421,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     if(logAudit) auditMarkers.Add(token);
                     if (phase == 1)
                     {
-                        if (actualFirstSetup && createSecondVolume)
+                        if (actualFirstSetup && (createSecondVolume || recipientControl))
                             await api.CreateUserAsync(otherOwner, otherLogin);
                         await api.CreateVolumeAsync(legacyName, loginName, legacyPassword, encrypted: !accountRotation || blockedRotation, ct: ct);
                         await api.UploadFileAsync(legacyName, "preserved.bin", oldLegacy);
@@ -615,9 +624,9 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.True(client.IsVerifiedNormalWriterSession && client.IsVerifiedMixedV8WriterSession && client.RequiresSignedOwnerVolumeProof);
                     Assert.False(client.IsExclusiveV8VolumeHome);
                     Assert.Equal(createSecondVolume && phase == 1, client.CanCreateSignedOwnerVolume);
-                    Assert.False(client.CanWriteExistingVolumeControlPlane); Assert.False(client.CanUsePasswordVault);
+                    Assert.True(client.CanWriteExistingVolumeControlPlane); Assert.False(client.CanUsePasswordVault);
                     if (createSecondVolume && phase == 1)
-                        await Assert.ThrowsAsync<NotSupportedException>(() => client.PutOwnAsync(own, enrollment, ct));
+                        Assert.Equal(V8SigningIdentityRegistration.AlreadyRegistered, await client.PutOwnAsync(own, enrollment, ct));
                     var session = client.BindOwnerVolumes(own, deployment, pin);
                     var ownVolume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, ct));
                     async Task<V8VerifiedNamespace> ListAsync()
@@ -676,6 +685,63 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         Assert.Equal(saved, entry.FileScope);
                         using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct))
                             Assert.Equal(SHA256.HashData(oracle), await HashAsync(reader, ct));
+                        if (recipientControl)
+                        {
+                            using var recipientHttp = new HttpClient(Trust()) { BaseAddress = origin };
+                            var recipientApi = new CistaNasApiClient(recipientHttp);
+                            string recipientToken = await recipientApi.LoginAsync(otherOwner, otherLogin, ct);
+                            using var receiver = new CistaNasV8SigningIdentityClient(origin, recipientToken, Trust());
+                            var recipientState = Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(ct));
+                            Assert.True(receiver.CanWriteExistingVolumeControlPlane && receiver.RequiresSignedOwnerVolumeProof);
+                            Assert.False(receiver.CanCreateSignedOwnerVolume || receiver.CanUsePasswordVault);
+                            if (phase == 1)
+                            {
+                                Assert.Null(recipientState.Enrollment);
+                                recipientEnrollment = receiver.PrepareEnrollment(recipientState, recipientPhrase);
+                                Assert.Equal(V8SigningIdentityRegistration.Created, await receiver.PutOwnAsync(recipientState, recipientEnrollment, ct));
+                                Assert.Equal(V8SigningIdentityRegistration.AlreadyRegistered, await receiver.PutOwnAsync(recipientState, recipientEnrollment, ct));
+                                recipientState = Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(ct));
+                            }
+                            var recipientPin = new V8SlotSignerPin(otherOwner, recipientEnrollment!.Card.Fingerprint);
+                            Assert.Equal(recipientEnrollment.Card.Fingerprint, recipientState.Enrollment!.Card.Fingerprint);
+                            var recipientSession = receiver.BindReceiverSlots(recipientState, deployment, recipientPin);
+                            if (phase == 1)
+                            {
+                                using var workspace = new V8ReceiverSlotWorkspace(receiver, recipientState, deployment, recipientPin, ct);
+                                var verifiedOwner = V8VerifiedSlotOwner.Confirm(enrollment.Card, deployment, owner, pin.Fingerprint);
+                                var draftSlot = workspace.PrepareCreate([verifiedOwner], 1, slotSecret, recipientPhrase, ct);
+                                recipientSlot = draftSlot.SlotId;
+                                Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(draftSlot, ct));
+                                var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                                    await client.ReadShareTargetAsync(session, recipientSlot, recipientPin, ct));
+                                var delivery = client.PreparePasswordOwnerDelivery(session, volume, ownVolume, target, password, phrase, ct);
+                                Assert.Equal(V8OwnerDeliveryResult.Shared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
+                                Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
+                            }
+                            var registered = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(recipientSession, recipientSlot, ct));
+                            var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, 1,
+                                V8SlotSignatures.GetPolicyDigest(registered.Policy));
+                            var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                                await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, registered, pin, ct));
+                            var receivedNames = Assert.IsType<V8VerifiedNamespace>(await receiver.ListVerifiedReceiverNamespaceAsync(
+                                recipientSession, received, slotSecret, ct));
+                            var receivedEntry = Assert.Single(receivedNames.Entries, e => e.RelativePath == name);
+                            Assert.Equal(saved, receivedEntry.FileScope);
+                            using (var receivedReader = await receiver.OpenRecipientPinnedFileAsync(recipientSession, received, saved,
+                                receivedEntry.VerifiedMetadata!, slotSecret, ct))
+                                Assert.Equal(SHA256.HashData(oracle), await HashAsync(receivedReader, ct));
+                            // The recipient gets no owner volume or creation authority.
+                            Assert.Null(await receiver.ReadOwnOwnerVolumeAsync(
+                                receiver.BindOwnerVolumes(recipientState, deployment, recipientPin), volume, ct));
+                            if (phase == 3)
+                            {
+                                Assert.True(await receiver.RevokeReceivedVolumeAsync(recipientSession, received, ct, ct));
+                                Assert.Null(await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, registered, pin, ct));
+                                using var afterRevoke = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct);
+                                Assert.Equal(SHA256.HashData(oracle), await HashAsync(afterRevoke, ct));
+                            }
+                            Console.WriteLine($"V8_STANDARD_RECIPIENT_CONTROL_REAL_HTTPS G{phase} FRESH_LOGIN FULL_SHA={Convert.ToHexString(SHA256.HashData(oracle))} REVOKED={phase == 3}");
+                        }
                         if (namespaceMutations && phase == 3)
                         {
                             await ApplyAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.CreateDirectory, ns, null, "folder");
@@ -1176,6 +1242,31 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     }
                     finally { if (v7Key is not null) CryptographicOperations.ZeroMemory(v7Key); }
                 }
+                if (recipientControl)
+                {
+                    var recoveredIdentity = Assert.IsType<V8IdentityEnrollment>(
+                        await new V8SigningIdentityRegistry(restored).ReadOwnAsync(deployment, otherOwner, ct));
+                    Assert.Equal(recipientEnrollment!.Card.Fingerprint, recoveredIdentity.Card.Fingerprint);
+                    var registry = new V8VolumeSlotRegistry(restored);
+                    var registered = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadOwnAsync(otherOwner, deployment, recipientSlot, ct));
+                    byte[]? envelope = await registry.ReadEnvelopeAsync(deployment, otherOwner, recipientSlot, volume, 1, ct);
+                    if (phase == 3) Assert.Null(envelope);
+                    else
+                    {
+                        var attachment = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(Assert.IsType<byte[]>(envelope)));
+                        var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, 1,
+                            V8SlotSignatures.GetPolicyDigest(registered.Policy));
+                        byte[] recoveredGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, shareScope, registered.Policy,
+                            registered.PolicySignature, new(otherOwner, recoveredIdentity.Card.Fingerprint), recoveredIdentity.Card.SigningPublicKey,
+                            registered.SlotEncryptionPublicKey, attachment.Attachment, attachment.Signature, enrollment.Card.SigningPublicKey);
+                        try { Assert.Equal(group, recoveredGroup); }
+                        finally { CryptographicOperations.ZeroMemory(recoveredGroup); }
+                    }
+                    Assert.Equal(new V8StoppedControlPlaneVerifier.Report(2, 1, phase == 3 ? 0 : 1, phase == 3 ? 1 : 0),
+                        await V8StoppedControlPlaneVerifier.VerifyAsync(restored, [new(new(deployment, volume, 1, catalog), pin)],
+                            TimeSpan.FromMinutes(1), ct, requireSignedVolumeCreationProofs: true));
+                    Console.WriteLine($"V8_STANDARD_RECIPIENT_CONTROL_INDEPENDENT G{phase} SLOT_ENROLLMENT_VERIFIED REVOKED={phase == 3}");
+                }
                 var verifiedVolume = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored)
                     .ReadVerifiedCreationAsync(deployment, volume, pin, ct));
                 using var localKey = V8OwnerPasswordBootstrap.Open(verifiedVolume.Proof.Scope, verifiedVolume.PasswordWrap, password);
@@ -1351,6 +1442,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         {
             CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(password);
             CryptographicOperations.ZeroMemory(secondPassword);
+            CryptographicOperations.ZeroMemory(recipientPhrase); CryptographicOperations.ZeroMemory(slotSecret);
             if (group is not null) CryptographicOperations.ZeroMemory(group);
             CryptographicOperations.ZeroMemory(v7Master);
             root.Delete(recursive: true);

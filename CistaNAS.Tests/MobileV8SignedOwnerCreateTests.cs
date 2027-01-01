@@ -11,8 +11,10 @@ namespace CistaNAS.Tests;
 
 public sealed class MobileV8SignedOwnerCreateTests
 {
-    [Fact]
-    public void UnknownProfileAndUnavailableV8CannotSilentlyNavigateToLegacyCreation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnknownProfileAndUnavailableV8CannotSilentlyNavigateToLegacyCreation(bool prepared)
     {
         using var app = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
         app.Session.ConfigureServer("https://mobile-signature.example/");
@@ -21,8 +23,11 @@ public sealed class MobileV8SignedOwnerCreateTests
         var previous = app.Navigation.Current;
         volumes.CreateVolumeCommand.Execute(null);
         Assert.Same(previous, app.Navigation.Current);
-        volumes.IsV8DefaultCreation = true;
         volumes.V8CreationProfileResolved = true;
+        volumes.CreateVolumeCommand.Execute(null);
+        Assert.Same(previous, app.Navigation.Current); // explicit legacy server: no implicit fallback
+        Assert.NotNull(volumes.Error);
+        volumes.IsV8DefaultCreation = prepared;
         volumes.CreateVolumeCommand.Execute(null);
         Assert.Same(previous, app.Navigation.Current);
         volumes.CreateLegacyVolumeCommand.Execute(null);

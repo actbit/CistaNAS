@@ -274,6 +274,8 @@ public sealed class DesktopV8ReceiverSessionTests
     [InlineData("verified-normal-writer-mixed-strict-signed-volume-control-v1", true, true, false)]
     [InlineData("verified-normal-writer-mixed-strict-signed-volume-vault-control-v1", true, true, true)]
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-v1", false, true, false)]
+    [InlineData("verified-normal-writer-mixed-standard-existing-control-v1", true, false, false)]
+    [InlineData("verified-normal-writer-mixed-standard-signed-volume-control-v1", true, true, false)]
     public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned, bool canUseVault)
     {
         var enrollment = MakeEnrollment();
@@ -351,8 +353,12 @@ public sealed class DesktopV8ReceiverSessionTests
         Assert.Single(model.Volumes, v => v.Name == "legacy-v7");
         await model.RetryV8CreationProfileCommand.ExecuteAsync(null);
         Assert.True(model.V8CreationProfileResolved);
+        Assert.True(model.V8CreationUnavailable);
+        Assert.False(model.LegacyCreationVisible);
+        model.ShowLegacyCreation = true;
         Assert.True(model.LegacyCreationVisible);
         await model.LogoutCommand.ExecuteAsync(null);
+        Assert.False(model.ShowLegacyCreation);
         Assert.False(model.V8CreationProfileResolved);
     }
 

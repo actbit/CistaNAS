@@ -3,3 +3,7 @@
 `NormalPostgreSqlWriteServing.Enabled` は既定false。準備済み二面権限、完全な独立所有者ピン、明示停止確認、TLS証明書・直接unicast IP・ホスト許可リスト、PostgreSQL＋不変S3を要求する。互換S3は同プロファイルの `CompatibleS3OptIn` により個別の条件付き操作検証を実行する。従来のローカル／read-only／private／canonical／legacy／setup／署名・ボリューム作成／共有作成、プロキシを併用しない。通常クライアントの既存署名付きボリュームの読み書き・世代・名前操作を既存のHTTPSハンドラーに接続する。DB自動移行・GC・新規ジョブは行わない。
 
 ホスト停止時、同じwriter drainで完了を待ち、active権限を保持する。新しい独立PGダンプ・復元・暗号文セットが必要なので同プロセスで自動閉鎖せず、明示オフラインcloseを行う。activeの再起動は拒否。実隔離PG/SeaweedFSのstock Programで証明書ピン付きHTTPSログイン・既存ファイル読戻し・2MiB超G1/G2アップロードと全バイト一致・正常停止・active再起動拒否・新規独立復元とfresh closeを検証する。全クライアントの実マウント・動的control plane・実用確認前の既定化は行わない。
+
+## 現行の追加構成
+
+上記は既存ボリューム限定プロファイルの説明です。署名付き動的作成、任意保管庫、V7/V8 同一サーバーは別の明示設定で実装されています。全て従来の独立ピン・停止確認・直接HTTPS・immutable/条件付き S3・閉じた claim が前提です。[混在三面資格](v8-mixed-admission.ja.md)、[現行運用状況](v8-current-status.ja.md) を参照。別保存先への既存 claim の引き継ぎは未実装です。

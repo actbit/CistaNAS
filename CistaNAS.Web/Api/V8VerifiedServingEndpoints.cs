@@ -47,23 +47,24 @@ internal static class V8VerifiedServingEndpoints
         Guid deployment = writer.DeploymentId;
         IStorageProvider objects = writer.Storage;
         var drain = writer.Drain;
-        app.MapV8SigningIdentity(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
+        app.MapV8SigningIdentity(deployment, readOnly: false, writerDrain: drain, normalResolvedWriter: true,
             useMetadataReadRateLimit: true, signedOwnerModeForAccount: writer.OwnerModeForAccount);
         app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
             useMetadataReadRateLimit: true, standardWriter: writer);
-        // A navigation hint only. The authenticated owner capability still
-        // independently restricts creation to the verified owner roster; the
-        // existing receiver/slot control plane remains read-only.
+        // Navigation hint only. Owner creation remains bound to the
+        // verified owner roster. Recipient enrollment/slots and signed
+        // attachment mutations use the same exact standard active claim.
         app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
             // Capacity or an unauthenticated owner must never silently
             // select legacy creation; the V8 page checks the signed capability.
-            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-mixed-signed-create-v1";
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-mixed-signed-create-control-v1";
+            ctx.Response.Headers["X-CistaNAS-V8-Control-Plane"] = "existing-volume-control-v1";
             return Results.NoContent();
         });
-        app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: true, useMetadataReadRateLimit: true);
-        app.MapV8SlotDelivery(deployment, writerDrain: drain, readOnly: true, useMetadataReadRateLimit: true);
+        app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
+        app.MapV8SlotDelivery(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
         app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
         MapVerifiedWritableRoutes(app, deployment, objects, drain, writer.Open, true, writer.AdmissionLimits, allowInline: false);
     }

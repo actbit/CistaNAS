@@ -51,6 +51,8 @@ public sealed class BrowserServingProfile(HttpClient http, NavigationManager nav
             { _observedPrepared = true; return (true, false, false, true, true, false); }
             if (values.SequenceEqual(["standard-mixed-signed-create-v1"], StringComparer.Ordinal) && !existing)
             { _observedPrepared = true; return (true, false, true, true, true, false); }
+            if (values.SequenceEqual(["standard-mixed-signed-create-control-v1"], StringComparer.Ordinal) && existing)
+            { _observedPrepared = true; return (true, true, true, true, true, false); }
             if (values.SequenceEqual(["standard-local-first-setup-v1"], StringComparer.Ordinal) && !hasControls)
             { _observedPrepared = true; return (false, false, false, false, true, true); }
             return default;

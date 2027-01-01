@@ -108,8 +108,8 @@ if (canonicalServing)
     ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
 }
 
-// A prepared durable writer is never activated by ordinary startup. Only
-// the explicitly qualified isolated local writer profile can acquire it.
+// Legacy opt-in profiles must acquire their independently prepared claim.
+// Ordinary StandardLocal acquisition below separately verifies its exact binding.
 var firstLocalSetup = await V8StandardLocalFirstSetupServing.TryPrepareAsync(builder.Configuration, cista);
 await using var firstCommission = firstLocalSetup is null ? await V8FirstOwnerCommissionServing.TryPrepareAsync(builder.Configuration, cista) : null;
 await using var normalWriter = firstLocalSetup is null && firstCommission is null ? await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista) : null;
@@ -452,7 +452,11 @@ else if (normalRead is not null)
 else if (pairedOwner is null)
 {
     if (standardWriter is null) builder.Services.AddCistaNasServices(cista);
-    else builder.Services.AddCistaNasServices(cista, standardWriter.Legacy).AddMixedV8ControlServices();
+    else
+    {
+        builder.Services.AddCistaNasServices(cista, standardWriter.Legacy).AddMixedV8ControlServices();
+        builder.Services.AddSingleton(new V8StandardLocalControlPlane(standardWriter.Claim.Active, standardWriter.Legacy, standardWriter.Storage));
+    }
     builder.Services.AddSingleton(standardWriter?.Drain ?? new V8SequentialWriterDrain());
     if (canonicalServing)
     {
@@ -1061,9 +1065,10 @@ app.MapCistaNasApi(api);
 
 app.MapGroup("/api").MapV7Api();
 
-// One in-process lifecycle for already enabled V8 control routes.
-// Owner volume/namespace/file writes and delivery are still not registered
-// in ordinary startup; paired recovery and all writer gates remain required.
+// An already-admitted standard local writer uses the ordinary host and
+// maps verified signed owner/file and existing-volume control operations.
+// An unbound legacy host below still exposes only explicitly enabled
+// standalone controls; it never acquires a writer claim from route flags.
 var v8WriterDrain = app.Services.GetRequiredService<V8SequentialWriterDrain>();
 if (standardWriter is not null)
 {

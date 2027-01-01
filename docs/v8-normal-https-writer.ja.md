@@ -25,3 +25,7 @@ cistanas-fuse --v8-owner-normal-read-write <https-origin> <username> <deployment
 
 ### 未知長の初回マウント書き込み（GiB級の明示設定）
 厳格な署名付きライターで `MaxInitialOverlayCandidates` を独立して設定できます。既定値16は従来通りで、共有実装・新スキーマの候補上限は8192です。たとえば1GiBの初回作成は `MaxInitialFileBytes=1073741824`、`MaxInitialOverlayCandidates=2048`、4GiBの受付幾何は4294967296/8192です。候補は1MiBごとの暗号化済み一時ページであり、同じ位置の再退避も保持候補を消費します。初期ファイルの長さ・保持候補数・変更チャンク数は別々の制約です。クライアントは拡張した能力通知を理解する版が必要で、既存V7と旧既定設定は変更しません。全候補・全保持ルート・全署名済みボリューム分を含む明示的な停止時検証予算が必要です。RAMは従来の4MiB汚れページ予算を維持します。超過時は公開前に拒否し、既存世代を保持します。拡張済みの候補予算を使用したDBを旧スキーマへ戻す操作は拒否され、履歴を削除しません。実マウント・復元試験が完了した構成のみ実測済みとみなします。
+
+## StandardLocal と PostgreSQL/S3
+
+この文書の限定 NormalHttpsWriteServing と、現行の初回準備済み StandardLocal の通常起動、PG/S3 明示混在 writer は別プロファイルです。V7/V8 共存と署名付き新規ボリュームは後者の対応構成で利用できます。[現行の構成と制約](v8-current-status.ja.md)。
