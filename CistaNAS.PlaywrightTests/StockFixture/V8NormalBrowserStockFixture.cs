@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -131,6 +132,62 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.InRange(pixels[2], 238, 242); Assert.InRange(pixels[3], 18, 22);
         Assert.InRange(pixels[4], 78, 82); Assert.Equal(255, pixels[5]);
         Console.WriteLine($"V8_NORMAL_BROWSER_STOCK_PHOTO_CANVAS 601x601 PHASE={fixture.Phase} DECODED_CAP_REFUSED PIXEL_VERIFIED");
+        // A real ordinary browser path, across three independent server phases:
+        // 34 + 33 + 33 opens, exactly 50 text and 50 photo. The fixture's
+        // existing signed bytes, password entry, and default rate limits are
+        // used; close must remove all preview controls/content every time.
+        // Video is not a browser V8 preview feature and is tested separately.
+        int count = fixture.Phase switch { 0 => 34, 1 or 2 => 33, _ => throw new InvalidDataException() };
+        int textCount = 0, imageCount = 0, previewDownloads = 0;
+        int chunkStart = Volatile.Read(ref chunks), writeStart = Volatile.Read(ref writes);
+        int rateStart = Volatile.Read(ref limited);
+        var revisionBefore = await page.Locator("#v8-owner-revision").TextContentAsync();
+        bool measuring = false;
+        page.Download += (_, _) => { if (measuring) Interlocked.Increment(ref previewDownloads); };
+        double heapBefore = await page.EvaluateAsync<double>("() => performance.memory?.usedJSHeapSize ?? -1");
+        var elapsed = Stopwatch.StartNew();
+        await page.GetByRole(AriaRole.Button, new() { Name = "プレビューを閉じる", Exact = true }).ClickAsync();
+        measuring = true;
+        for (int i = 0; i < count; i++)
+        {
+            fixture.Stop.ThrowIfCancellationRequested();
+            bool image = (i + (fixture.Phase == 2 ? 1 : 0)) % 2 != 0;
+            await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + (image ? fixture.ImageName : fixture.Name), Exact = true }).ClickAsync();
+            await Fill("#v8-volume-password", pass);
+            await page.Locator(image ? "#v8-owner-image-preview" : "#v8-owner-text-preview").ClickAsync();
+            if (image)
+            {
+                await page.Locator("#v8-owner-preview-image").WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+                var rgba = await page.Locator("#v8-owner-preview-image").EvaluateAsync<int[]>(
+                    "c => [c.width,c.height,...c.getContext('2d').getImageData(300,300,1,1).data]");
+                Assert.Equal(6, rgba.Length);
+                Assert.Equal(601, rgba[0]); Assert.Equal(601, rgba[1]);
+                Assert.InRange(rgba[2], 238, 242); Assert.InRange(rgba[3], 18, 22);
+                Assert.InRange(rgba[4], 78, 82); Assert.Equal(255, rgba[5]);
+                imageCount++;
+            }
+            else
+            {
+                await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { Timeout = 60000 });
+                byte[] previewBytes = Encoding.UTF8.GetBytes(await page.Locator("#v8-owner-preview-text").TextContentAsync() ?? throw new InvalidDataException());
+                try { Assert.Equal(fixture.Oracle, previewBytes); }
+                finally { CryptographicOperations.ZeroMemory(previewBytes); }
+                textCount++;
+            }
+            await page.GetByRole(AriaRole.Button, new() { Name = "プレビューを閉じる", Exact = true }).ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-owner-preview-text")).ToHaveCountAsync(0);
+            await Assertions.Expect(page.Locator("#v8-owner-preview-image")).ToHaveCountAsync(0);
+            await Assertions.Expect(page.Locator("#v8-owner-text-preview")).ToHaveCountAsync(0);
+        }
+        measuring = false;
+        elapsed.Stop();
+        double heapAfter = await page.EvaluateAsync<double>("() => performance.memory?.usedJSHeapSize ?? -1");
+        Assert.Equal(count, textCount + imageCount);
+        Assert.Equal(0, previewDownloads);
+        Assert.Equal(writeStart, Volatile.Read(ref writes));
+        Assert.Equal(rateStart, Volatile.Read(ref limited));
+        Assert.Equal(revisionBefore, await page.Locator("#v8-owner-revision").TextContentAsync());
+        Console.WriteLine($"V8_R296_BROWSER_ACTUAL_PREVIEW_CYCLES PHASE={fixture.Phase} TEXT={textCount} PHOTO={imageCount} ELAPSED_MS={elapsed.ElapsedMilliseconds} CHUNK_REQUESTS={Volatile.Read(ref chunks)-chunkStart} JS_HEAP_BEFORE={heapBefore} JS_HEAP_AFTER={heapAfter} DOM_CLEARED_EACH_CLOSE NO_WRITES NO_DOWNLOADS NO_RATE_REJECTIONS REVISION_UNCHANGED");
         await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true }).ClickAsync();
         await Fill("#v8-volume-password", pass);
         var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-owner-download").ClickAsync(),

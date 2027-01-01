@@ -2726,7 +2726,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3)
                     + (normalBrowser is null ? 0 : 1) + browserMutationRevisions;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
-                deadline.CancelAfter(TimeSpan.FromMinutes(8));
+                deadline.CancelAfter(TimeSpan.FromMinutes(normalBrowser is null ? 8 : 14));
                 for (int phase = 0; phase < 2; phase++)
                 {
                     var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); listener.Start();
@@ -3203,7 +3203,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 listener.Stop();
                 var origin = new Uri($"https://127.0.0.1:{port}/");
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
-                deadline.CancelAfter(TimeSpan.FromMinutes(4));
+                deadline.CancelAfter(TimeSpan.FromMinutes(normalBrowser is null ? 4 : 8));
 
                 (System.Diagnostics.Process Process, Task<string> StdOut, Task<string> StdErr) Launch(bool goodPin, bool enabled = true)
                 {
