@@ -1019,6 +1019,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             {
                                 // Test-only silent variant of the existing synthetic CI clip.
                                 // No FFmpeg dependency is added to the product or runtime.
+                                // Match the original fixture's bitexact remux policy: FFmpeg otherwise
+                                // inserts a muxer signature rejected by the unchanged strict MP4 verifier.
                                 var silentRoot = Directory.CreateTempSubdirectory("cistanas-native-silent-fixture-");
                                 try
                                 {
@@ -1026,7 +1028,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     var spec = new System.Diagnostics.ProcessStartInfo("ffmpeg")
                                     { UseShellExecute=false, CreateNoWindow=true, RedirectStandardError=true, RedirectStandardOutput=true };
                                     foreach (var arg in new[] { "-nostdin","-hide_banner","-loglevel","error","-i",mp4Fixture,
-                                        "-map","0:v:0","-c:v","copy","-an","-map_metadata","-1","-movflags","+faststart",silentPath })
+                                        "-map","0:v:0","-c:v","copy","-an","-map_metadata","-1","-fflags","+bitexact","-flags:v","+bitexact","-movflags","+faststart",silentPath })
                                         spec.ArgumentList.Add(arg);
                                     using var process = System.Diagnostics.Process.Start(spec) ?? throw new IOException("Silent synthetic fixture process unavailable.");
                                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime.Token);
