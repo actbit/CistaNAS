@@ -1,5 +1,6 @@
 #if CISTANAS_PG_BROWSER_QA || CISTANAS_PG_NATIVE_QA
 using System.Diagnostics;
+using System.Text.Json;
 using System.Security.Cryptography;
 using System.Xml.Linq;
 using CistaNAS.Shared.Crypto.V8;
@@ -375,6 +376,7 @@ internal static class V8StockPgNativeGuiQualification
                         foreach (string sub in Directory.EnumerateDirectories(directory)) pending.Push(sub);
                     }
                     Console.WriteLine("V8_R272_WINDOWS_ISOLATED_TEMP_AFTER_PROCESS_EXIT NO_FILES");
+                    await VerifyWindowsCrashReopenAsync();
                 }
                 Console.WriteLine($"V8_MIXED_NATIVE_WINDOWS_DOKAN_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
             }
@@ -406,6 +408,146 @@ internal static class V8StockPgNativeGuiQualification
             if (auditTemp is not null && child.HasExited
                 && Directory.Exists(auditTemp) && !Directory.EnumerateFileSystemEntries(auditTemp).Any())
                 Directory.Delete(auditTemp);
+        }
+
+        async Task VerifyWindowsCrashReopenAsync()
+        {
+            Assert.True(OperatingSystem.IsWindows() && mixedWindows
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            string root = Directory.CreateTempSubdirectory("qa-cistanas-r264-windows-").FullName;
+            string crashTemp = Path.Combine(root, "crash"), reopenTemp = Path.Combine(root, "reopen");
+            Directory.CreateDirectory(crashTemp); Directory.CreateDirectory(reopenTemp);
+            string readyPath = Path.Combine(crashTemp, "ready.json");
+            string profileBefore = ProfileDigest();
+            var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            string? letter = null;
+            string expected = MixedWindowsFinalSha;
+            try
+            {
+                var crash = NewChild("crash", crashTemp, "pg-r264-crash.trx");
+                using (var live = Process.Start(crash) ?? throw new IOException("Crash fixture did not start."))
+                {
+                    var output = live.StandardOutput.ReadToEndAsync(ct);
+                    var errors = live.StandardError.ReadToEndAsync(ct);
+                    try
+                    {
+                        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        wait.CancelAfter(TimeSpan.FromMinutes(3));
+                        while (!File.Exists(readyPath))
+                        {
+                            if (live.HasExited) throw new IOException("Crash fixture exited before confirmed mounted read.");
+                            await Task.Delay(100, wait.Token);
+                        }
+                        Assert.False(live.HasExited);
+                        Assert.InRange(new FileInfo(readyPath).Length, 1L, 1024L);
+                        using var marker = JsonDocument.Parse(await File.ReadAllTextAsync(readyPath, ct));
+                        var obj = marker.RootElement;
+                        int testPid = obj.GetProperty("Pid").GetInt32();
+                        Assert.True(testPid > 0 && testPid != Environment.ProcessId);
+                        letter = obj.GetProperty("Letter").GetString();
+                        Assert.True(letter is { Length: 1 } && letter[0] is >= 'T' and <= 'Z' && !occupied.Contains(letter));
+                        Assert.Equal(expected, obj.GetProperty("Sha").GetString());
+                        Assert.Equal("CistaNAS V8", new DriveInfo(letter!).VolumeLabel);
+                        string path = Path.Combine(letter + @":\", MixedFileName);
+                        await using (var file = File.OpenRead(path))
+                            Assert.Equal(expected, Convert.ToHexString(await SHA256.HashDataAsync(file, ct)));
+                        // Only the explicitly started synthetic dotnet-test child
+                        // tree may be killed, not the PID supplied in the marker.
+                        Assert.False(live.HasExited);
+                        live.Kill(entireProcessTree: true);
+                        await live.WaitForExitAsync(ct); await Task.WhenAll(output, errors);
+                        Assert.NotEqual(0, live.ExitCode);
+                    }
+                    finally
+                    {
+                        if (!live.HasExited) { live.Kill(entireProcessTree: true); await live.WaitForExitAsync(); }
+                    }
+                }
+                Assert.NotNull(letter);
+                File.Delete(readyPath); // only our verified one-shot fixture marker
+                using (var detach = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    detach.CancelAfter(TimeSpan.FromSeconds(45));
+                    while (DriveInfo.GetDrives().Any(d => d.Name[..1].Equals(letter, StringComparison.OrdinalIgnoreCase)))
+                        await Task.Delay(100, detach.Token);
+                }
+                NoResidualFiles(crashTemp);
+                Assert.Equal(profileBefore, ProfileDigest());
+                Console.WriteLine($"V8_R264_WINDOWS_ACTUAL_PROCESS_KILLED CONFIRMED_G3_SHA={expected} DRIVE_DISAPPEARED PROFILE_UNCHANGED TEMP_NO_FILES");
+                const string reopenReport = "pg-r264-windows-reopen.trx";
+                var resume = NewChild("reopen", reopenTemp, reopenReport);
+                resume.Environment["CISTANAS_QA_PG_GUI_R264_DRIVE"] = letter;
+                using (var reopened = Process.Start(resume) ?? throw new IOException("Reopen fixture did not start."))
+                {
+                    var output = reopened.StandardOutput.ReadToEndAsync(ct);
+                    var errors = reopened.StandardError.ReadToEndAsync(ct);
+                    try
+                    {
+                        await reopened.WaitForExitAsync(ct); await Task.WhenAll(output, errors);
+                        Assert.Equal(0, reopened.ExitCode);
+                    }
+                    finally { if (!reopened.HasExited) { reopened.Kill(entireProcessTree: true); await reopened.WaitForExitAsync(); } }
+                }
+                string reportPath = Path.Combine(results, reopenReport);
+                var reportXml = XDocument.Load(reportPath);
+                var row = Assert.Single(reportXml.Descendants().Where(e => e.Name.LocalName == "UnitTestResult"));
+                Assert.Equal("Passed", (string?)row.Attribute("outcome"));
+                Assert.Contains($"V8_R264_WINDOWS_REOPEN_G3_FULL_SHA={expected} SAME_DRIVE DETACHED_LOGOUT", await File.ReadAllTextAsync(reportPath, ct), StringComparison.Ordinal);
+                Assert.False(DriveInfo.GetDrives().Any(d => d.Name[..1].Equals(letter, StringComparison.OrdinalIgnoreCase)));
+                NoResidualFiles(reopenTemp);
+                Assert.Equal(profileBefore, ProfileDigest());
+                Console.WriteLine($"V8_R264_WINDOWS_NORMAL_RELOGIN_REOPEN_G3_SHA={expected} SAME_DRIVE NO_LOCAL_RESIDUAL");
+            }
+            finally
+            {
+                // Never delete unknown residual data or force-unmount a drive;
+                // only remove empty, independently created fixture directories.
+                foreach (string dir in new[] { crashTemp, reopenTemp })
+                    if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+                if (Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);
+            }
+            ProcessStartInfo NewChild(string mode, string temp, string reportName)
+            {
+                var spec = new ProcessStartInfo(start.FileName)
+                {
+                    UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = start.WorkingDirectory
+                };
+                spec.Environment.Clear();
+                foreach (var pair in start.Environment) spec.Environment[pair.Key] = pair.Value;
+                foreach (string arg in start.ArgumentList)
+                    spec.ArgumentList.Add(arg.StartsWith("trx;LogFileName=", StringComparison.Ordinal) ? "trx;LogFileName=" + reportName : arg);
+                spec.Environment.Remove("CISTANAS_QA_PG_GUI_R272_PROFILE_AUDIT");
+                spec.Environment.Remove("CISTANAS_QA_PG_GUI_R272_TEMP_ROOT");
+                spec.Environment["TEMP"] = temp; spec.Environment["TMP"] = temp;
+                spec.Environment["CISTANAS_QA_PG_GUI_R264_MODE"] = mode;
+                spec.Environment["CISTANAS_QA_PG_GUI_R264_READY"] = readyPath;
+                return spec;
+            }
+            static void NoResidualFiles(string root)
+            {
+                var pending = new Stack<string>(); pending.Push(root);
+                while (pending.TryPop(out string? dir))
+                {
+                    Assert.False((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0);
+                    Assert.False(Directory.EnumerateFiles(dir).Any(), "Unexpected residual file in dedicated child temporary root.");
+                    foreach (string sub in Directory.EnumerateDirectories(dir)) pending.Push(sub);
+                }
+            }
+            static string ProfileDigest()
+            {
+                string roaming = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CistaNAS");
+                string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CistaNAS");
+                Assert.True(Path.IsPathFullyQualified(roaming) && Path.IsPathFullyQualified(local) && !roaming.Equals(local, StringComparison.OrdinalIgnoreCase));
+                if (Directory.Exists(roaming)) NoResidualFiles(roaming);
+                string known = Path.Combine(local, "preview-limits.json");
+                Assert.True(File.Exists(known) && (File.GetAttributes(known) & FileAttributes.ReparsePoint) == 0
+                    && (File.GetAttributes(local) & FileAttributes.ReparsePoint) == 0
+                    && !Directory.EnumerateDirectories(local).Any()
+                    && Directory.EnumerateFiles(local).All(f => Path.GetFileName(f) == "preview-limits.json"));
+                using var body = File.OpenRead(known);
+                return Convert.ToHexString(SHA256.HashData(body));
+            }
         }
     }
 }
