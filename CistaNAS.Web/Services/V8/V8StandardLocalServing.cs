@@ -50,10 +50,13 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         CancellationToken ct = default)
     {
         var mode = options.V8.StandardLocal;
+        bool resumeUpgrade=mode.SlotHistoryUpgradeResumeIntent is not null;
+        if (resumeUpgrade && (!mode.SlotHistoryUpgradeConfirmStopped || string.IsNullOrWhiteSpace(mode.SlotHistoryUpgradeRetainedPair) || !Path.IsPathFullyQualified(mode.SlotHistoryUpgradeResumeIntent!)))
+            throw new InvalidDataException("Explicit stopped upgrade recovery requires the exact intent and independent retained pair.");
         if (!options.Database.Provider.Equals("sqlite", StringComparison.OrdinalIgnoreCase)
             || !options.Storage.Provider.Equals("local", StringComparison.OrdinalIgnoreCase))
         {
-            if (mode.VolumePins.Count != 0) throw new InvalidDataException("Standard local V8 pins require SQLite/local storage.");
+            if (mode.VolumePins.Count != 0 || resumeUpgrade) throw new InvalidDataException("Standard local V8 pins require SQLite/local storage.");
             return null;
         }
         // Never create or migrate merely by probing ordinary startup.
@@ -69,7 +72,7 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         string newMarker = Path.Combine(v8Path, V8WriterStorageAdmission.Key);
         // A missing half of a claimed pair is a refusal, not legacy fallback.
         bool setupIntent = V8StandardLocalSetupIntent.Exists(legacyPath);
-        if (mode.VolumePins.Count == 0 && !setupIntent && !File.Exists(oldMarker) && !File.Exists(newMarker)) return null;
+        if (mode.VolumePins.Count == 0 && !setupIntent && !File.Exists(oldMarker) && !File.Exists(newMarker) && !resumeUpgrade) return null;
         if (options.V8.NormalReadServing.Enabled || options.V8.NormalLocalWriteServing.Enabled || options.V8.NormalHttpsWriteServing.Enabled
             || options.V8.NormalPostgreSqlWriteServing.Enabled || options.V8.FirstOwnerCommissionServing.Enabled
             || options.V8.EnrollmentEnabled || options.V8.ReceiverSlotManagementEnabled || options.V8.PasswordVaultEnabled
@@ -109,10 +112,10 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         var storage = new LocalStorageProvider(layout.V8Root, true);
         byte[]? old = await V8WriterStorageAdmission.ReadAsync(legacy, ct);
         byte[]? current = await V8WriterStorageAdmission.ReadAsync(storage, ct);
-        if (old is null || current is null || !old.AsSpan().SequenceEqual(current))
+        if (old is null || current is null || !resumeUpgrade && !old.AsSpan().SequenceEqual(current))
             throw new InvalidDataException("Both standard local markers must first match.");
         await using var db = V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath, readOnly: true);
-        if (await V8StandardLocalBindingGate.InspectAsync(layout, legacy, storage, db, ct)
+        if (!resumeUpgrade && await V8StandardLocalBindingGate.InspectAsync(layout, legacy, storage, db, ct)
             != V8StandardLocalBindingGate.Observation.ClosedRequiresCutVerification)
             throw new InvalidDataException("Ordinary startup requires an existing, closed, standard V8 binding.");
         var prior = await V8StandardLocalEmptyLifecycle.Rows(db).SingleAsync(ct);
@@ -156,6 +159,22 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         // supported host drained all request/background writers; active or
         // ambiguous claims never establish this condition.
         await using var writerDb = V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath, readOnly: false);
+        // Existing StandardLocal claims bind the full old physical schema. An
+        // explicitly confirmed stopped one-version migration may advance the
+        // closed cut only after a separate, independently verified preview.
+        bool upgradeRequested = mode.SlotHistoryUpgradeRetainedPair is not null || mode.SlotHistoryUpgradeConfirmStopped || resumeUpgrade;
+        if (upgradeRequested)
+        {
+            if (setupIntent || !mode.SlotHistoryUpgradeConfirmStopped
+                || string.IsNullOrWhiteSpace(mode.SlotHistoryUpgradeRetainedPair))
+                throw new InvalidDataException("A stopped standard slot-history upgrade requires an explicit independent retained pair.");
+            if (resumeUpgrade || (await writerDb.Database.GetPendingMigrationsAsync(ct)).Any())
+            {
+                await V8StandardLocalVerifiedLifecycle.UpgradeSlotHistoryClosedAsync(layout, legacy, storage, writerDb,
+                    cuts, mode.SlotHistoryUpgradeRetainedPair, backup, true, budget, ct, mode.SlotHistoryUpgradeResumeIntent);
+                Console.WriteLine("V8_STANDARD_SLOT_HISTORY_SCHEMA_UPGRADE_VERIFIED_CLOSED");
+            }
+        }
         long verifiedBytes = 0;
         var claim = await V8StandardLocalVerifiedLifecycle.AcquireClosedAsync(layout, legacy, storage, writerDb,
             cuts, allPreviousWritersStopped: true, budget, ct, observeVerifiedBytes: bytes =>

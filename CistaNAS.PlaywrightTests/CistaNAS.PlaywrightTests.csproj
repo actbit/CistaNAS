@@ -21,6 +21,9 @@
     <ProjectReference Include="..\CistaNAS.AppHost\CistaNAS.AppHost.csproj" />
     <ProjectReference Include="..\CistaNAS.Shared\CistaNAS.Shared.csproj" />
     <ProjectReference Include="..\CistaNAS.Wasm\CistaNAS.Wasm.csproj" />
+    <!-- Reuse the real StandardLocal/independent restore fixture without
+         adding browser dependencies to ordinary storage tests. -->
+    <ProjectReference Include="..\CistaNAS.StandardLocalBrowserFixture\CistaNAS.StandardLocalBrowserFixture.csproj" />
   </ItemGroup>
 
   <ItemGroup>

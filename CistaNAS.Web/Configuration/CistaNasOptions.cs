@@ -101,6 +101,11 @@ public sealed class V8StandardLocalOptions
     // closed signed cut; a new owner's enrollment never establishes a pin.
     public List<V8StandardLocalOwnerPin> VolumePins { get; set; } = [];
     public string? BackupRoot { get; set; }
+    // Explicit one-time stopped upgrade of the immediately previous slot
+    // schema. Must name a complete independent retained standard pair.
+    public string? SlotHistoryUpgradeRetainedPair { get; set; }
+    public bool SlotHistoryUpgradeConfirmStopped { get; set; }
+    public string? SlotHistoryUpgradeResumeIntent { get; set; }
     // Additional signed volumes require explicit verification headroom for the
     // planned retained ceilings. Insufficient headroom disables creation.
     public long? VerificationMaxCiphertextBytes { get; set; }

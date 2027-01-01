@@ -434,6 +434,32 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
             return bound;
         }, ct);
 
+    // An edit changes future admission, not the meaning of a completed
+    // attachment. Historical retry is strictly a read-only, exact-match
+    // observation of an already committed live grant. It can never reserve
+    // quota, insert a row, reattach a revoked grant, or admit an old roster.
+    internal Task<V8AttachResult> ReplayHistoricalAttachmentAsync(Guid deploymentId, string ownerId,
+        string recipientId, Guid slotId, Guid volumeId, int epoch, int generation, byte[] exactEnvelope, CancellationToken ct)
+    {
+        if (standard is null || generation < 1 || epoch < 1 || exactEnvelope is not { Length: >= 1 and <= 65536 })
+            return Task.FromResult(V8AttachResult.Denied);
+        return V8DeltaCommittedStore.InReadSnapshotAsync(db, async () =>
+        {
+            var current = await ReadOwnAsync(recipientId, deploymentId, slotId, ct);
+            if (current is null || generation >= current.Policy.Generation) return V8AttachResult.Denied;
+            var grant = await ReadableReceivedAttachments(deploymentId, recipientId, slotId)
+                .Where(v => v.VolumeId == volumeId && v.OwnerId == ownerId && v.Epoch == epoch
+                    && v.PolicyGeneration == generation && v.SignedEnvelope!.Length <= 65536).SingleOrDefaultAsync(ct);
+            if (grant?.SignedEnvelope is not { Length: >= 1 and <= 65536 }
+                || !CryptographicOperations.FixedTimeEquals(grant.SignedEnvelope, exactEnvelope))
+                return V8AttachResult.Denied;
+            // Same consistent snapshot revalidates both identities, canonical
+            // owner/epoch, retained signed policy, immutable KEM and envelope.
+            var bound = await ReadBoundReceivedPolicyAsync(deploymentId, recipientId, slotId, volumeId, epoch, ct);
+            return bound?.Policy.Generation == generation ? V8AttachResult.AlreadyAttached : V8AttachResult.Denied;
+        }, ct);
+    }
+
     internal async Task<byte[]?> ReadEnvelopeAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
         Guid volumeId, int expectedEpoch, CancellationToken ct = default)
     {

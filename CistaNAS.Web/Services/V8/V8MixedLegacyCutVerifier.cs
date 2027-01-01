@@ -18,15 +18,26 @@ internal static class V8MixedLegacyCutVerifier
     private const string QualificationProbe = ".v8-writer-admission.probe";
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    internal static async Task<Cut> ComputeAsync(AppDbContext db, IStorageProvider objects, bool allWritersStopped,
+    internal static Task<Cut> ComputeAsync(AppDbContext db, IStorageProvider objects, bool allWritersStopped,
         V8PairVerificationBudget budget, CancellationToken ct = default)
+        => ComputeCoreAsync(db,objects,allWritersStopped,budget,false,ct);
+
+    // Only the stopped one-version schema transition may prove the preceding
+    // physical schema. Normal mixed serving still requires the current schema.
+    internal static Task<Cut> ComputePreviousSlotHistoryAsync(AppDbContext db,IStorageProvider objects,
+        V8PairVerificationBudget budget,CancellationToken ct=default)
+        => ComputeCoreAsync(db,objects,true,budget,true,ct);
+
+    private static async Task<Cut> ComputeCoreAsync(AppDbContext db,IStorageProvider objects,bool allWritersStopped,
+        V8PairVerificationBudget budget,bool priorSlotHistory,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(db);
         if (!allWritersStopped) throw new InvalidOperationException("An externally stopped and drained legacy writer is required.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(budget.PerVerificationTimeout);
         var stop = deadline.Token;
-        if (!(await db.Database.GetAppliedMigrationsAsync(stop)).SequenceEqual(db.Database.GetMigrations()))
+        string? previous = priorSlotHistory ? await V8PostgreSqlLogicalCut.ComputePreviousSlotHistoryAsync(db,stop) : null;
+        if (!priorSlotHistory && !(await db.Database.GetAppliedMigrationsAsync(stop)).SequenceEqual(db.Database.GetMigrations()))
             throw new InvalidDataException("Current shared PostgreSQL schema required.");
         // A separate canonical-writer deployment must never be silently
         // adopted as an ordinary legacy writer under a mixed claim.
@@ -35,7 +46,8 @@ internal static class V8MixedLegacyCutVerifier
             throw new InvalidDataException("An existing canonical writer claim requires separate verified migration.");
         string logical = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(db, stop);
         var content = await ComputeObjectsAsync(objects, budget.MaxCiphertextBytes, stop);
-        if (logical != await V8PostgreSqlLogicalCut.ComputeLegacyAsync(db, stop))
+        if (logical != await V8PostgreSqlLogicalCut.ComputeLegacyAsync(db, stop)
+            || priorSlotHistory && previous != await V8PostgreSqlLogicalCut.ComputePreviousSlotHistoryAsync(db,stop))
             throw new InvalidDataException("The legacy database cut changed during stopped verification.");
         return new(logical, content.Sha256, content.Objects, content.Bytes);
     }

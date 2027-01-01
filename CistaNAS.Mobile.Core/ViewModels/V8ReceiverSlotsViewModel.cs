@@ -34,6 +34,9 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     private V8OwnSigningIdentity? _identity;
     private V8ReceiverSlotWorkspace? _workspace;
     private V8PreparedReceiverSlot? _draft;
+    private Guid _editSlotId;
+    private int _editGeneration;
+    private byte[]? _editDigest;
     private CancellationTokenRegistration _scopeEnded;
     private int _offset;
     private int? _nextOffset;
@@ -45,6 +48,9 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CanCreateSlot))] private bool _isReadOnly;
     public bool CanCreateSlot => !IsReadOnly && !HasDraft;
     [ObservableProperty] private bool _canUseVault;
+    [ObservableProperty] private bool _canEditUnusedSlots;
+    [ObservableProperty] private bool _isEditingSlot;
+    [ObservableProperty] private string _editSummary = "";
     [ObservableProperty] private bool _isBound;
     [ObservableProperty] private bool _slotListReady;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CanCreateSlot))] private bool _hasDraft;
@@ -153,7 +159,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
 
     private Task CreateSlotCoreAsync(bool useVault, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
-        if (IsReadOnly || useVault && !CanUseVault || _scope is not { } scope || _workspace is not { } workspace || HasDraft) return;
+        if (IsEditingSlot || IsReadOnly || useVault && !CanUseVault || _scope is not { } scope || _workspace is not { } workspace || HasDraft) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         string slot = SlotPassphrase, signingInput = useVault ? VaultPassphrase : CommunicationPassphrase;
@@ -237,6 +243,96 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     }
 
     [RelayCommand]
+    private Task BeginSlotEditAsync(V8ReceiverSlotSummary? selected, CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (selected is null || IsReadOnly || HasDraft || IsEditingSlot || !CanEditUnusedSlots
+            || !Slots.Contains(selected)
+            || _scope is not { } scope || _workspace is not { } workspace || !workspace.CanEditUnusedSlots) return;
+        if (selected.ActiveVolumes != 0) { Status = "添付済みスロットは現在の機能では変更できません。"; return; }
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        var signed = await workspace.ReadAsync(selected.SlotId, stop.Token);
+        if (signed is null) throw new InvalidDataException("署名済みのスロットを確認できません。");
+        operation.Commit(() =>
+        {
+            scope.EnsureCurrent();
+            _editSlotId = signed.Policy.SlotId;
+            _editGeneration = signed.Policy.Generation;
+            _editDigest = V8SlotSignatures.GetPolicyDigest(signed.Policy);
+            Owners.Clear();
+            ClearOwnerQr();
+            OwnerCard = OwnerAccount = OwnerFingerprint = "";
+            SlotPassphrase = SlotConfirmation = CommunicationPassphrase = VaultPassphrase = "";
+            MaxVolumes = signed.Policy.MaxVolumes.ToString(CultureInfo.InvariantCulture);
+            EditSummary = $"スロット {_editSlotId:D} / 世代 {_editGeneration} / 現在の上限 {signed.Policy.MaxVolumes}\n"
+                + string.Join("\n", signed.Policy.Owners.Select(o => $"{o.UserId} · {o.Fingerprint}"));
+            IsEditingSlot = true;
+            Status = "現在の署名済み設定を確認し、変更後の許可所有者を別経路で照合して追加してください。";
+        });
+    });
+
+    [RelayCommand]
+    private void CancelSlotEdit()
+    {
+        if (!IsBusy) ClearSlotEdit();
+    }
+
+    private void ClearSlotEdit()
+    {
+        _editSlotId = Guid.Empty;
+        _editGeneration = 0;
+        _editDigest = null;
+        IsEditingSlot = false;
+        EditSummary = "";
+        Owners.Clear();
+        ClearOwnerQr();
+        OwnerCard = OwnerAccount = OwnerFingerprint = "";
+        SlotPassphrase = SlotConfirmation = CommunicationPassphrase = VaultPassphrase = "";
+        MaxVolumes = "1";
+    }
+
+    [RelayCommand]
+    private Task SubmitSlotEditAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (!IsEditingSlot || IsReadOnly || _editDigest is not { } digest
+            || _scope is not { } scope || _workspace is not { } workspace || !workspace.CanEditUnusedSlots) return;
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        string phrase = CommunicationPassphrase;
+        CommunicationPassphrase = SlotPassphrase = SlotConfirmation = VaultPassphrase = "";
+        if (!int.TryParse(MaxVolumes, NumberStyles.None, CultureInfo.InvariantCulture, out int maximum)
+            || maximum is < 1 or > 1024 || Owners.Count == 0 || string.IsNullOrWhiteSpace(phrase))
+            throw new ArgumentException("変更後の所有者・最大数・通信用パスワードを確認してください。");
+        var owners = Owners.ToArray();
+        byte[] bytes = StrictUtf8.GetBytes(phrase);
+        V8PreparedReceiverSlotUpdate? prepared = null;
+        bool accepted = false, exact = false;
+        try
+        {
+            prepared = await workspace.PrepareReviewedUnusedUpdateAsync(_editSlotId, _editGeneration, digest,
+                owners, maximum, bytes, stop.Token);
+            accepted = await workspace.SubmitUpdateAsync(prepared, stop.Token);
+            if (accepted)
+                exact = prepared.Matches(await workspace.ReadAsync(prepared.SlotId, stop.Token));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // A failed/ambiguous result must be re-read and consciously prepared
+            // again, never an automatic retry or a fresh-generation rebase.
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+        operation.Commit(() =>
+        {
+            scope.EnsureCurrent();
+            ClearSlotEdit();
+            Status = exact ? $"受け取りスロットの世代 {prepared!.Generation} を更新し、署名済み内容を照合しました。"
+                : accepted ? "更新後の署名を確認できません。一覧と現在の設定を確認してください。"
+                : "更新できませんでした。利用中または設定が変更された可能性があります。一覧を確認してください。";
+        });
+        await LoadPageAsync(0, ct);
+    });
+
+    [RelayCommand]
     private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadPageAsync(0, ct));
 
     [RelayCommand]
@@ -260,6 +356,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
                 Status = "この接続先では受け取りスロットを管理できません。";
                 return;
             }
+            CanEditUnusedSlots = workspace.CanEditUnusedSlots;
             foreach (var item in page.Slots) Slots.Add(item);
             SlotListReady = true;
             _offset = offset;
@@ -277,6 +374,8 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         _workspace = null;
         _identity = null;
         _draft = null;
+        ClearSlotEdit();
+        CanEditUnusedSlots = false;
         _offset = 0;
         _nextOffset = null;
         Available = IsBound = SlotListReady = HasDraft = HasNextPage = IsReadOnly = CanUseVault = false;

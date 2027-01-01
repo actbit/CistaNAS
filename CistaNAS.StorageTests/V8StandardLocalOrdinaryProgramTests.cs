@@ -144,6 +144,10 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, slotEdit: true);
 
     [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryHistoricalPolicyCannotAttachAnotherOwnedVolumeEvenWithSpareSlotCapacity()
+        => VerifyAsync(namespaceMutations: false, createSecondVolume: true, v7Group: true, recipientControl: true, slotEdit: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
     public Task OrdinaryStandardVaultRequiresConsentAcrossIndependentBackupsAndRestarts()
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, vaultControl: true);
 
@@ -181,6 +185,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         byte[] slotSecret = "synthetic standard recipient separate slot"u8.ToArray();
         V8IdentityEnrollment? recipientEnrollment = null;
         Guid recipientSlot = Guid.Empty;
+        byte[]? exactHistoricalDelivery = null;
         byte[] vaultPhrase = "synthetic standard separate vault passphrase"u8.ToArray();
         byte[]? vaultEnvelopeSha = null;
 
@@ -642,6 +647,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         Assert.Equal(V8SigningIdentityRegistration.AlreadyRegistered, await client.PutOwnAsync(own, enrollment, ct));
                     var session = client.BindOwnerVolumes(own, deployment, pin);
                     var ownVolume = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, ct));
+                    CistaNasV8SigningIdentityClient.V8VerifiedShareTarget? staleTargetForSecondVolume = null;
                     async Task<V8VerifiedNamespace> ListAsync()
                         => Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
                             enrollment.Card, volume, 1, group!, ct));
@@ -769,23 +775,31 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                 {
                                     var policyBeforeActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     var replacement = V8VerifiedSlotOwner.Confirm(recipientEnrollment!.Card, deployment, otherOwner, recipientPin.Fingerprint);
-                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [replacement], 1, recipientPhrase, ct);
+                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [replacement], createSecondVolume ? 2 : 1, recipientPhrase, ct);
                                     Assert.True(await workspace.SubmitUpdateAsync(later, ct));
                                     Assert.False(await workspace.SubmitUpdateAsync(later, ct));
                                     var policyAfterActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     Assert.Equal(3, policyAfterActiveEdit.Policy.Generation);
-                                    Assert.Equal(1, policyAfterActiveEdit.Policy.MaxVolumes);
+                                    Assert.Equal(createSecondVolume ? 2 : 1, policyAfterActiveEdit.Policy.MaxVolumes);
+                                    if (createSecondVolume) staleTargetForSecondVolume = target;
                                     Assert.Equal(otherOwner, Assert.Single(policyAfterActiveEdit.Policy.Owners).UserId);
                                     Assert.Equal(policyBeforeActiveEdit.SlotEncryptionPublicKey, policyAfterActiveEdit.SlotEncryptionPublicKey);
                                     Assert.Equal(policyBeforeActiveEdit.Policy.DerivationSalt, policyAfterActiveEdit.Policy.DerivationSalt);
                                     Assert.Null(await client.ReadShareTargetAsync(session, recipientSlot, recipientPin, ct));
+                                    Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
+                                    using (var wire = delivery.CreateContent())
+                                        exactHistoricalDelivery = await wire.ReadAsByteArrayAsync(ct);
+                                    // A freshly generated envelope under the old roster is
+                                    // not the exact completed operation and must be denied.
+                                    var regenerated = client.PreparePasswordOwnerDelivery(session, volume, ownVolume, target, password, phrase, ct);
+                                    Assert.Equal(V8OwnerDeliveryResult.Unavailable, await client.SendOwnerDeliveryAsync(session, regenerated, ct));
                                     var historical = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadBoundReceivedPolicyAsync(
                                         recipientSession, volume, 1, policyAfterActiveEdit, ct));
                                     Assert.Equal(2, historical.Policy.Generation);
                                     Assert.Equal(policyBeforeActiveEdit.PolicySignature, historical.PolicySignature);
                                     Assert.Equal(V8SlotSignatures.GetPolicyDigest(policyBeforeActiveEdit.Policy), V8SlotSignatures.GetPolicyDigest(historical.Policy));
                                     Assert.Null(await receiver.ReadBoundReceivedPolicyAsync(recipientSession, volume, 2, policyAfterActiveEdit, ct));
-                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE RETAINED_SIGNED_HISTORY REMOVED_OWNER_NEW_TARGET_REFUSED STALE_EPOCH_REFUSED");
+                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE RETAINED_SIGNED_HISTORY EXACT_HISTORICAL_RETRY_ONLY REMOVED_OWNER_NEW_TARGET_REFUSED STALE_EPOCH_REFUSED");
                                 }
                             }
                             var registered = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(recipientSession, recipientSlot, ct));
@@ -854,6 +868,17 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             {
                                 Assert.True(await receiver.RevokeReceivedVolumeAsync(recipientSession, received, ct, ct));
                                 Assert.Null(await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, bound, pin, ct));
+                                if (slotEdit)
+                                {
+                                    using var replay = new HttpRequestMessage(HttpMethod.Put, $"/api/v8/owner/volumes/{volume:D}/recipients/{recipientSlot:D}")
+                                    { Content = new ByteArrayContent(Assert.IsType<byte[]>(exactHistoricalDelivery)) };
+                                    replay.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                                    replay.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                                    using var replayHttp = new HttpClient(Trust()) { BaseAddress = origin };
+                                    using var denied = await replayHttp.SendAsync(replay, ct);
+                                    Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                                    Console.WriteLine("V8_STANDARD_REVOKED_HISTORICAL_EXACT_REPLAY_REFUSED");
+                                }
                                 using var afterRevoke = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct);
                                 Assert.Equal(SHA256.HashData(oracle), await HashAsync(afterRevoke, ct));
                             }
@@ -946,6 +971,19 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             var different = client.PrepareSignedOwnerVolume(session, secondVolume, secondPassword, phrase);
                             Assert.Equal(V8OwnerVolumeCreation.Conflict, await client.CreateSignedOwnerVolumeAsync(session, different, ct));
                             second = await client.ConfirmCreatedSignedOwnerVolumeAsync(session, creation, ct);
+                            if (slotEdit)
+                            {
+                                // The old roster was valid for the first delivery,
+                                // and there is an unused second grant slot. A
+                                // new signed delivery for a genuinely owned
+                                // second volume must still never be admitted.
+                                var stale = client.PreparePasswordOwnerDelivery(session, secondVolume, second,
+                                    Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(staleTargetForSecondVolume),
+                                    secondPassword, phrase, ct);
+                                Assert.Equal(V8OwnerDeliveryResult.Unavailable,
+                                    await client.SendOwnerDeliveryAsync(session, stale, ct));
+                                Console.WriteLine("V8_STANDARD_HISTORICAL_NEW_OWNED_VOLUME_SPARE_SLOT_REFUSED");
+                            }
                             var overCapacity = client.PrepareSignedOwnerVolume(session, Guid.NewGuid(), secondPassword, phrase);
                             Assert.Equal(V8OwnerVolumeCreation.Conflict, await client.CreateSignedOwnerVolumeAsync(session, overCapacity, ct));
                             Console.WriteLine("V8_STANDARD_ORDINARY_SIGNED_VOLUME_BACKUP_HEADROOM_THIRD_REFUSED");
@@ -1392,8 +1430,15 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         try { Assert.Equal(group, recoveredGroup); }
                         finally { CryptographicOperations.ZeroMemory(recoveredGroup); }
                     }
+                    var receiverCuts = new List<V8QuiescedLocalPair.VolumeCut> { new(new(deployment, volume, 1, catalog), pin) };
+                    if (createSecondVolume)
+                    {
+                        receiverCuts.Add(new(new(deployment, secondVolume, 1, 1), pin));
+                        Assert.Null(await registry.ReadEnvelopeAsync(deployment, otherOwner, recipientSlot, secondVolume, 1, ct));
+                        Assert.False(await restored.Set<V8SlotVolume>().AnyAsync(v => v.SlotId == recipientSlot && v.VolumeId == secondVolume, ct));
+                    }
                     Assert.Equal(new V8StoppedControlPlaneVerifier.Report(2, 1, phase == 3 ? 0 : 1, phase == 3 ? 1 : 0),
-                        await V8StoppedControlPlaneVerifier.VerifyAsync(restored, [new(new(deployment, volume, 1, catalog), pin)],
+                        await V8StoppedControlPlaneVerifier.VerifyAsync(restored, receiverCuts,
                             TimeSpan.FromMinutes(1), ct, requireSignedVolumeCreationProofs: true));
                     Console.WriteLine($"V8_STANDARD_RECIPIENT_CONTROL_INDEPENDENT G{phase} SLOT_ENROLLMENT_VERIFIED REVOKED={phase == 3}");
                     if (vaultControl)

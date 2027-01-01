@@ -160,12 +160,17 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return ReadReceiverSlotPageAsync(offset, ct);
     }
 
+    private int _unusedSlotEditAdvertised;
+    internal bool CanEditUnusedReceiverSlots => CanWriteExistingVolumeControlPlane
+        && Volatile.Read(ref _unusedSlotEditAdvertised) == 1;
+
     private async Task<V8ReceiverSlotPage?> ReadReceiverSlotPageAsync(int offset, CancellationToken ct)
     {
         if (offset is < 0 or > ReceiverSlotMaxOffset)
             throw new ArgumentOutOfRangeException(nameof(offset));
 
         using var deadline = ReceiverDeadline(ct);
+        Volatile.Write(ref _unusedSlotEditAdvertised, 0);
         string path = ReceiverSlotsPath + "?offset=" + offset.ToString(CultureInfo.InvariantCulture);
         using var request = CreateRequest(HttpMethod.Get, path);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
@@ -182,6 +187,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 || next > ReceiverSlotMaxOffset || page.Slots.Count != ReceiverSlotPageSize)))
             throw new InvalidDataException("The V8 receiver-slot summary page is invalid.");
 
+        if (response.Headers.TryGetValues("X-CistaNAS-V8-Slot-Edit", out var values)
+            && values.SequenceEqual(new[] { "unused-v1" }, StringComparer.Ordinal))
+            Volatile.Write(ref _unusedSlotEditAdvertised, 1);
         return page;
     }
 

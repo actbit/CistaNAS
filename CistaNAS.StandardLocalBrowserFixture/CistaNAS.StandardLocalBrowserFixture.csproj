@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <!-- Same existing test-only friend assembly as the linked fixtures;
+         never a product reference or shipped assembly. -->
+    <AssemblyName>CistaNAS.StorageTests</AssemblyName>
+    <DefineConstants>$(DefineConstants);CISTANAS_PG_BROWSER_QA</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CistaNAS.Web\CistaNAS.Web.csproj" />
+    <ProjectReference Include="..\CistaNAS.Api.Client\CistaNAS.Api.Client.csproj" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.61.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <Compile Include="..\CistaNAS.StorageTests\V8StandardLocalFirstSetupBrowserTests.cs" Link="V8StandardLocalFirstSetupBrowserTests.cs" />
+    <Compile Include="..\CistaNAS.StorageTests\V8NativeFirstSetupIndependentRestoreTests.cs" Link="V8NativeFirstSetupIndependentRestoreTests.cs" />
+    <Compile Include="..\CistaNAS.StorageTests\V8OrdinaryFixtureStopHook.cs" Link="V8OrdinaryFixtureStopHook.cs" />
+  </ItemGroup>
+</Project>
