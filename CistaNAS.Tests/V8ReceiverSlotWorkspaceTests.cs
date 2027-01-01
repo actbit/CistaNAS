@@ -299,6 +299,77 @@ public sealed class V8ReceiverSlotWorkspaceTests
         }
     }
 
+    [Fact]
+    public async Task ReviewedUnusedEditRequiresCapabilityAndNeverRebasesStaleSignedPolicy()
+    {
+        var identity = Identity();
+        V8ReceiverSlotRegistration? current = null;
+        bool advertised = false, reject = false;
+        int puts = 0;
+        using var handler = new Fake(identity, async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v8/receiver-slots")
+            {
+                var response = Json(new V8ReceiverSlotPage([new(current!.Policy.SlotId, current.Policy.MaxVolumes, 0)], null));
+                if (advertised) response.Headers.Add("X-CistaNAS-V8-Slot-Edit", "unused-v1");
+                return response;
+            }
+            Assert.Equal($"/api/v8/receiver-slots/{current!.Policy.SlotId:D}", request.RequestUri!.AbsolutePath);
+            if (request.Method == HttpMethod.Get) return Json(current);
+            Assert.Equal(HttpMethod.Put, request.Method);
+            puts++;
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            Assert.DoesNotContain(Convert.ToBase64String(CommunicationPhrase), body, StringComparison.Ordinal);
+            Assert.DoesNotContain("synthetic separate communication phrase", body, StringComparison.Ordinal);
+            var update = JsonSerializer.Deserialize<V8ReceiverSlotUpdate>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            Assert.Equal(current.Policy.Generation, update.ExpectedGeneration);
+            Assert.Equal(V8SlotSignatures.GetPolicyDigest(current.Policy), update.ExpectedPolicySha256);
+            Assert.Equal(current.SlotEncryptionPublicKey, update.Registration.SlotEncryptionPublicKey);
+            if (reject) return Json(new { code = "v8_slot_update_conflict" }, HttpStatusCode.Conflict);
+            current = update.Registration;
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        });
+        using var lifetime = new CancellationTokenSource();
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "synthetic-login-token", handler);
+        var self = (await client.GetOwnAsync())!;
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), lifetime.Token);
+        var owner = Confirm("reviewed-owner");
+        var other = Confirm("replacement-owner");
+        byte[] phrase = CommunicationPhrase.ToArray();
+        try
+        {
+            current = workspace.PrepareCreate([owner], 3, SlotPhrase, phrase).Registration;
+            var reviewed = current;
+            await workspace.ListAsync();
+            Assert.False(workspace.CanEditUnusedSlots);
+            await Assert.ThrowsAsync<NotSupportedException>(() => workspace.PrepareReviewedUnusedUpdateAsync(
+                reviewed.Policy.SlotId, reviewed.Policy.Generation, V8SlotSignatures.GetPolicyDigest(reviewed.Policy), [other], 2, phrase));
+            advertised = true;
+            await workspace.ListAsync();
+            Assert.True(workspace.CanEditUnusedSlots);
+            var signed = await workspace.PrepareReviewedUnusedUpdateAsync(reviewed.Policy.SlotId, reviewed.Policy.Generation,
+                V8SlotSignatures.GetPolicyDigest(reviewed.Policy), [other], 2, phrase);
+            Assert.Equal(0, puts);
+            Assert.True(await workspace.SubmitUpdateAsync(signed));
+            Assert.True(signed.Matches(await workspace.ReadAsync(signed.SlotId)));
+            Assert.Equal(1, puts);
+            await Assert.ThrowsAsync<InvalidDataException>(() => workspace.PrepareReviewedUnusedUpdateAsync(
+                reviewed.Policy.SlotId, reviewed.Policy.Generation, V8SlotSignatures.GetPolicyDigest(reviewed.Policy), [owner], 4, phrase));
+            Assert.Equal(1, puts);
+            var latest = (await workspace.ReadAsync(signed.SlotId))!;
+            var again = await workspace.PrepareReviewedUnusedUpdateAsync(latest.Policy.SlotId, latest.Policy.Generation,
+                V8SlotSignatures.GetPolicyDigest(latest.Policy), [owner], 4, phrase);
+            reject = true;
+            Assert.False(await workspace.SubmitUpdateAsync(again));
+            Assert.Equal(2, puts); // Exactly one explicit request on conflict.
+            Assert.True(signed.Matches(await workspace.ReadAsync(signed.SlotId)));
+            advertised = false;
+            await workspace.ListAsync();
+            Assert.False(workspace.CanEditUnusedSlots);
+        }
+        finally { CryptographicOperations.ZeroMemory(phrase); }
+    }
+
     private static V8ReceiverSlotRegistration Parse(string body)
         => JsonSerializer.Deserialize<V8ReceiverSlotRegistration>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
 

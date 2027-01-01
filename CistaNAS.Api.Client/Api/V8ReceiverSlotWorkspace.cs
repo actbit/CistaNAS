@@ -53,6 +53,19 @@ public sealed class V8PreparedReceiverSlotUpdate
     internal V8ReceiverSlotUpdate Update { get; }
     public Guid SlotId => Update.Registration.Policy.SlotId;
     public int Generation => Update.Registration.Policy.Generation;
+
+    /// <summary>Compare the exact previously prepared public proof to a verified readback.</summary>
+    public bool Matches(V8ReceiverSlotRegistration? actual)
+    {
+        var expected = Update.Registration;
+        return actual is not null
+            && CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(expected.Policy), V8SlotSignatures.GetPolicyDigest(actual.Policy))
+            && CryptographicOperations.FixedTimeEquals(expected.PolicySignature, actual.PolicySignature)
+            && CryptographicOperations.FixedTimeEquals(expected.SlotEncryptionPublicKey, actual.SlotEncryptionPublicKey)
+            && expected.UserSet.Count == actual.UserSet.Count && expected.UserSet.All(x => actual.UserSet.Any(y =>
+                x.UserId == y.UserId && x.Fingerprint == y.Fingerprint
+                && CryptographicOperations.FixedTimeEquals(x.Signature, y.Signature)));
+    }
 }
 
 /// <summary>The selected vault entry or its current consent cannot be used to create this slot.</summary>
@@ -210,9 +223,30 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
     /// <summary>Reads the current signed policy through this verified session.
     /// The caller must confirm the owner pins again and clear its communication
     /// passphrase buffer. No slot passphrase or key rotation is involved.</summary>
-    public async Task<V8PreparedReceiverSlotUpdate> PrepareUpdateAsync(Guid slotId,
+    public bool CanEditUnusedSlots => !_lifetime.IsCancellationRequested && _client.CanEditUnusedReceiverSlots;
+
+    public Task<V8PreparedReceiverSlotUpdate> PrepareUpdateAsync(Guid slotId,
         IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
         ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct = default)
+        => PrepareUpdateCoreAsync(slotId, allowedOwners, maxVolumes, communicationPassphraseUtf8, null, null, ct);
+
+    /// <summary>UI edit is anchored to the exact signed generation the recipient reviewed.
+    /// A changed policy is a conflict, never a silently rebased edit.</summary>
+    public Task<V8PreparedReceiverSlotUpdate> PrepareReviewedUnusedUpdateAsync(Guid slotId,
+        int expectedGeneration, ReadOnlyMemory<byte> expectedDigest,
+        IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
+        ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct = default)
+    {
+        if (!CanEditUnusedSlots) throw new NotSupportedException("Unused receiver-slot editing is not advertised.");
+        if (expectedGeneration < 1 || expectedDigest.Length != 32) throw new ArgumentException("A reviewed signed policy is required.");
+        return PrepareUpdateCoreAsync(slotId, allowedOwners, maxVolumes, communicationPassphraseUtf8,
+            expectedGeneration, expectedDigest.ToArray(), ct);
+    }
+
+    private async Task<V8PreparedReceiverSlotUpdate> PrepareUpdateCoreAsync(Guid slotId,
+        IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
+        ReadOnlyMemory<byte> communicationPassphraseUtf8, int? reviewedGeneration, byte[]? reviewedDigest,
+        CancellationToken ct)
     {
         using var operation = BeginOperation(ct);
         var token = operation.Token;
@@ -222,6 +256,9 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
         var current = await _client.ReadReceiverSlotAsync(_scope, slotId, token).ConfigureAwait(false)
             ?? throw new InvalidDataException("The current verified receiver slot is unavailable.");
         var old = current.Policy;
+        if (reviewedGeneration is int generation && (old.Generation != generation
+            || reviewedDigest is null || !CryptographicOperations.FixedTimeEquals(reviewedDigest, V8SlotSignatures.GetPolicyDigest(old))))
+            throw new InvalidDataException("The reviewed receiver slot changed; reload and confirm it again.");
         if (old.Generation == int.MaxValue) throw new InvalidOperationException("The receiver slot generation is exhausted.");
         var replacement = old with { Generation = checked(old.Generation + 1), MaxVolumes = maxVolumes,
             Owners = pins.ToArray() };

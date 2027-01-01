@@ -89,6 +89,9 @@ internal static class V8ReceiverSlotEndpoints
             int start = offset ?? 0;
             if (start is < 0 or > 100_000) return Results.BadRequest(new { code = "v8_invalid_slot_offset" });
 
+            // Capability belongs to this authenticated recipient-only route. Older
+            // clients ignore the header; unsupported/read-only hosts omit it.
+            if (!readOnly && standardEdit) ctx.Response.Headers["X-CistaNAS-V8-Slot-Edit"] = "unused-v1";
             var page = await slots.ListOwnAsync(receiver.Id, deploymentId, start, PageSize + 1, ctx.RequestAborted);
             return Results.Ok(new V8ReceiverSlotPage(page.Take(PageSize).ToArray(),
                 page.Count > PageSize ? start + PageSize : null));
