@@ -463,6 +463,29 @@ internal sealed class AndroidUiFixture
                     throw new InvalidOperationException("Unexpected saved filename, file ID, or generation.");
                 scope = current;
                 Log($"ANDROID_OWNER_SAVED_G{index + 1} FILE={current.File.FileId:D}");
+                if (IsMixedPg && index == 0)
+                {
+                    // Host rotates only the isolated hosted emulator. Observe actual Android
+                    // configuration and the same authenticated signed list, not a simulated resized control.
+                    stage = "r282-list-rotate";
+                    int mutations = Volatile.Read(ref _mixedV8MutationRequests);
+                    bool IsOrientation(Android.Content.Res.Orientation orientation) =>
+                        AApplication.Context.Resources?.Configuration?.Orientation == orientation;
+                    bool SameList() => ReferenceEquals(services.Navigation.Current, vm)
+                        && vm.SelectedId == _config.VolumeId && !vm.IsBusy && !vm.HasFileDraft
+                        && string.IsNullOrEmpty(vm.FilePassword) && string.IsNullOrEmpty(vm.FileSigningPassword)
+                        && vm.ExistingFiles.Count(e => e.Path == initialName && e.Scope == current) == 1
+                        && Volatile.Read(ref _mixedV8MutationRequests) == mutations;
+                    if (!IsOrientation(Android.Content.Res.Orientation.Portrait) || !SameList())
+                        throw new InvalidOperationException("Expected portrait unchanged signed list before rotation.");
+                    Log("ANDROID_OWNER_R282_LIST_ROTATE_READY");
+                    await WaitAsync(() => IsOrientation(Android.Content.Res.Orientation.Landscape), ct);
+                    await WaitAsync(SameList, ct);
+                    Log("ANDROID_OWNER_R282_LIST_LANDSCAPE_SAME_SCOPE");
+                    await WaitAsync(() => IsOrientation(Android.Content.Res.Orientation.Portrait), ct);
+                    await WaitAsync(SameList, ct);
+                    Log("ANDROID_OWNER_R282_LIST_PORTRAIT_SAME_SCOPE NO_MUTATION NO_DRAFT");
+                }
                 if (IsOwnerNestedStream) Log($"ANDROID_OWNER_NESTED_SAVED_G{index + 1} VERIFIED_FOLDER_SCOPE");
             }
             stage = "logout";
