@@ -19,7 +19,13 @@ cleanup() {
     kill "$recipient_pid" >/dev/null 2>&1 || true
     wait "$recipient_pid" >/dev/null 2>&1 || true
   fi
-  if [ -n "$recipient_dir" ]; then rm -rf -- "$recipient_dir"; fi
+  if [ -n "$recipient_dir" ]; then
+    # Preserve only diagnostic lines, never the ready JSON or fixture secrets.
+    if [ -f "$recipient_dir/test.log" ]; then
+      grep -E '(^|[[:space:]])(error [A-Z]+[0-9]+:|Failed CistaNAS\.Tests\.V8OwnerVolumeEndpointTests|Test Run |Total tests:|Passed:|Failed:|Build FAILED|ANDROID_UI_FIXTURE_(READY|FINISHED))' "$recipient_dir/test.log" > "$results/recipient-host-diagnostics.log" || true
+    fi
+    rm -rf -- "$recipient_dir"
+  fi
   if [ -n "$emulator_pid" ]; then
     timeout --kill-after=5s 20s "$adb" -s emulator-5554 logcat -d -s CistaNASAndroidUi:I AndroidRuntime:E > "$results/android-final.log" 2>/dev/null || true
     cp "$RUNNER_TEMP/cista-strict-pg-emulator.log" "$results/emulator-boot.log" 2>/dev/null || true
@@ -119,8 +125,12 @@ test "$("$adb" devices | tail -n+2 | grep -v '^[[:space:]]*$' | tr -d '\r')" = $
 recipient_dir="$(mktemp -d "$RUNNER_TEMP/cista-recipient.XXXXXX")"
 clip="$recipient_dir/recipient.mp4"
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -t 22 -an -map_metadata -1 -fflags +bitexact -flags:v +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -movflags +faststart "$clip"
+recipient_project=CistaNAS.AndroidRecipient.Tests/CistaNAS.AndroidRecipient.Tests.csproj
+# CistaNAS.Tests targets Windows; the portable host links the same signed
+# recipient fixture and Mobile.Core tests, not the desktop-only UI branches.
+dotnet build "$recipient_project" -c Debug -m:1 -p:BuildInParallel=false
 CISTANAS_ANDROID_UI_FIXTURE_DIR="$recipient_dir" CISTANAS_ANDROID_UI_PREVIEW_LOCK=1 CISTANAS_V8_MP4_FIXTURE="$clip" \
-  timeout --kill-after=10s 480s dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Debug -m:1 -p:BuildInParallel=false \
+  timeout --kill-after=10s 480s dotnet test "$recipient_project" --no-build -c Debug \
   --filter "FullyQualifiedName=CistaNAS.Tests.V8OwnerVolumeEndpointTests.RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey" \
   --logger "trx;LogFileName=recipient-real-lock.trx" --results-directory "$results" > "$recipient_dir/test.log" 2>&1 &
 recipient_pid=$!
