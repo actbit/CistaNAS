@@ -848,10 +848,12 @@ internal sealed class AndroidUiFixture
                     // on the separately identified, synthetic Debug-only fixture.
                     var keyguard = (Android.App.KeyguardManager?)viewer.GetSystemService(Android.Content.Context.KeyguardService)
                         ?? throw new InvalidOperationException("Missing keyguard service.");
+                    var power = (Android.OS.PowerManager?)viewer.GetSystemService(Android.Content.Context.PowerService)
+                        ?? throw new InvalidOperationException("Missing power service.");
                     bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
                         & Android.Views.WindowManagerFlags.Secure) != 0;
                     if (keyguard.IsDeviceSecure || keyguard.IsKeyguardSecure || keyguard.IsKeyguardLocked
-                        || !Secure() || !player.IsPlaying)
+                        || !power.IsInteractive || !Secure() || !player.IsPlaying)
                         throw new IOException("Unexpected initial recipient swipe-keyguard state.");
                     Log("ANDROID_RECIPIENT_REAL_LOCK_READY");
                     bool paused = false;
@@ -861,21 +863,31 @@ internal sealed class AndroidUiFixture
                         bool locked = keyguard.IsKeyguardLocked;
                         bool resumed = Field<bool>(viewer, "_resumed");
                         bool playing = player.IsPlaying;
-                        string state = $"KEYGUARD={locked} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
+                        string state = $"KEYGUARD={locked} INTERACTIVE={power.IsInteractive} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
                         if (last != state) { Log("ANDROID_RECIPIENT_LOCK_OBSERVED " + state); last = state; }
-                        if (!paused && !resumed && !playing)
+                        if (!paused && !power.IsInteractive && !resumed && !playing)
                         {
                             if (!Secure() || content.Cancellation.IsCancellationRequested || Field<bool>(viewer, "_mediaFailed"))
                                 throw new IOException("Sleep did not preserve private recipient viewer.");
                             paused = true;
                             Log("ANDROID_RECIPIENT_REAL_SLEEP_PAUSED");
                         }
-                        return paused && locked && !resumed && !playing;
+                        return paused && !power.IsInteractive && !resumed && !playing;
                     }, ct);
-                    if (!Secure() || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
+                    await WaitAsync(() => power.IsInteractive && keyguard.IsKeyguardLocked
+                        && !Field<bool>(viewer, "_resumed") && !player.IsPlaying, ct);
+                    await Task.Delay(500, ct);
+                    if (!power.IsInteractive || !keyguard.IsKeyguardLocked || Field<bool>(viewer, "_resumed")
+                        || player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
+                        || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
                         throw new IOException("Lock did not retain recipient viewer.");
-                    Log("ANDROID_RECIPIENT_REAL_LOCKED_PAUSED");
-                    await WaitAsync(() => !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed"), ct);
+                    Log("ANDROID_RECIPIENT_REAL_LOCKED_PAUSED DISPLAY_AWAKE");
+                    await WaitAsync(() =>
+                    {
+                        string state = $"KEYGUARD={keyguard.IsKeyguardLocked} INTERACTIVE={power.IsInteractive} RESUMED={Field<bool>(viewer, "_resumed")} PLAYING={player.IsPlaying} SECURE={Secure()}";
+                        if (last != state) { Log("ANDROID_RECIPIENT_UNLOCK_OBSERVED " + state); last = state; }
+                        return power.IsInteractive && !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed");
+                    }, ct);
                     if (player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
                         || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
                         throw new IOException("Unlock resumed or replaced recipient viewer.");
