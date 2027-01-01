@@ -34,6 +34,8 @@ internal sealed class AndroidUiFixture
         long[]? OwnerLengths = null);
     private readonly Config _config;
     private readonly Uri _origin;
+    private int _mixedV8MutationRequests;
+    private int _mixedSuccessfulNamespaceReads;
     private readonly byte[] _certificate;
     private readonly byte[] _trustCertificate;
     private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
@@ -144,6 +146,9 @@ internal sealed class AndroidUiFixture
             // Fixed route categories and status/type only. Never log a URL,
             // body, credential, pin, token, header, filename or exception message.
             string path = request.RequestUri!.AbsolutePath;
+            if (path.StartsWith("/api/v8/", StringComparison.Ordinal)
+                && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
+                Interlocked.Increment(ref fixture._mixedV8MutationRequests);
             string route = path == "/api/v1/auth/login" ? "LOGIN"
                 : path == "/api/v1/volumes" ? "LEGACY_LIST"
                 : path == "/api/v8/signing-identity" ? "SIGNING"
@@ -151,6 +156,9 @@ internal sealed class AndroidUiFixture
             try
             {
                 var response = await base.SendAsync(request, ct).ConfigureAwait(false);
+                if (path.StartsWith("/api/v8/owner/volumes/", StringComparison.Ordinal) && path.EndsWith("/namespace", StringComparison.Ordinal)
+                    && request.Method == HttpMethod.Get && response.IsSuccessStatusCode)
+                    Interlocked.Increment(ref fixture._mixedSuccessfulNamespaceReads);
                 if (route is "LOGIN" or "LEGACY_LIST" or "SIGNING"
                     || request.Method == HttpMethod.Head || !response.IsSuccessStatusCode)
                     Log($"ANDROID_OWNER_MIXED_HTTP ROUTE={route} METHOD={request.Method} STATUS={(int)response.StatusCode}");
@@ -383,6 +391,34 @@ internal sealed class AndroidUiFixture
                 folders.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, folder);
                 await WaitAsync(() => vm.SelectedNamespaceEntry == folder && vm.CanPrepareFileInFolder, ct);
                 Log("ANDROID_OWNER_NESTED_DESTINATION_VERIFIED docs/work");
+            }
+            if (IsMixedPg)
+            {
+                // A separate actual platform picker cancellation before the first write.
+                // The host confirms DocumentsUI is foreground and presses Android Back.
+                // No picker or stream injection, and no app storage mutation call.
+                stage = "picker-cancel-g1";
+                int beforeMutations = Volatile.Read(ref _mixedV8MutationRequests);
+                await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                await FillNamedAsync(root, "OwnerFileSigningInput", _config.CommunicationPassword!, ct);
+                await ClickAsync(root, "ファイルを選択して準備", ct);
+                Log("ANDROID_OWNER_CANCEL_PICKER_OPEN");
+                await WaitAsync(() => !vm.IsBusy && vm.FileStatus == "ファイル選択を取り消しました。", ct);
+                if (vm.HasFileDraft || !string.IsNullOrEmpty(vm.FilePassword) || !string.IsNullOrEmpty(vm.FileSigningPassword)
+                    || vm.SelectedId != _config.VolumeId || services.Navigation.Current != vm
+                    || Volatile.Read(ref _mixedV8MutationRequests) != beforeMutations)
+                    throw new InvalidOperationException("Picker cancel retained a draft, password, changed scope, or made a V8 mutation request.");
+                // Verify the new signed volume still has no file or folder publication,
+                // rather than treating an unchanged local draft as the entire result.
+                int beforeReads = Volatile.Read(ref _mixedSuccessfulNamespaceReads);
+                await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                await ClickAsync(root, "署名付きファイル一覧を表示", ct);
+                await WaitAsync(() => !vm.IsBusy && string.IsNullOrEmpty(vm.FilePassword), ct);
+                if (vm.FileStatus != "照合できるファイルはありません。" || Volatile.Read(ref _mixedSuccessfulNamespaceReads) <= beforeReads
+                    || vm.HasExistingFiles || vm.NamespaceEntries.Count != 0 || vm.HasFileDraft
+                    || Volatile.Read(ref _mixedV8MutationRequests) != beforeMutations || !vm.CanPrepareFile)
+                    throw new InvalidOperationException("Cancelled picker did not leave the empty signed namespace and retry path.");
+                Log("ANDROID_OWNER_CANCEL_PICKER_PASS NO_DRAFT NO_V8_MUTATION EMPTY_NAMESPACE PASSWORDS_CLEARED RETRY_READY");
             }
             V8PinnedReadScope? scope = null;
             for (int index = 0; index < (IsStrictPg ? 1 : 3); index++)

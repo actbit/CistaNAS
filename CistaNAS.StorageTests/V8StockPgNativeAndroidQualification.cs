@@ -109,6 +109,27 @@ internal static class V8StockPgNativeAndroidQualification
             finally { CryptographicOperations.ZeroMemory(config); }
             await AdbAsync(token, "logcat", "-c");
             await AdbAsync(token, "shell", "am", "start", "-W", "-S", "-n", component);
+            if (mixed)
+            {
+                await WaitLogAsync("ANDROID_OWNER_CANCEL_PICKER_OPEN", token);
+                bool cancelled = false;
+                for (int attempt = 0; attempt < 24 && !cancelled; attempt++)
+                {
+                    string? xml = await ReadPickerAsync(token);
+                    if (xml is not null && XDocument.Parse(xml).Descendants("node").Any(n =>
+                        (string?)n.Attribute("package") is "com.android.documentsui" or "com.google.android.documentsui"))
+                    {
+                        // Only the actual system DocumentsUI on the dedicated hosted
+                        // smoke emulator is eligible for this Android Back action.
+                        await AdbAsync(token, "shell", "input", "keyevent", "KEYCODE_BACK");
+                        cancelled = true;
+                    }
+                    if (!cancelled) await Task.Delay(400, token);
+                }
+                Assert.True(cancelled, "Actual system picker was not observed for cancellation.");
+                await WaitLogAsync("ANDROID_OWNER_CANCEL_PICKER_PASS NO_DRAFT NO_V8_MUTATION EMPTY_NAMESPACE PASSWORDS_CLEARED RETRY_READY", token);
+                Console.WriteLine("V8_R278_ANDROID_REAL_DOCUMENTSUI_BACK_CANCEL NO_DRAFT NO_V8_MUTATION EMPTY_NAMESPACE RETRY_READY");
+            }
             for (int i = 0; i < files.Length; i++)
             {
                 string fileName = files[i];
