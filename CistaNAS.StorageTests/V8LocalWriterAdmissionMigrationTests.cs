@@ -25,6 +25,35 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         finally { root.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task SqliteEmptySlotHistoryRoundtripPreservesExactOldLogicalSchema()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-slot-history-exact-projection-");
+        try
+        {
+            string path = Path.Combine(root.FullName, "projection.db");
+            var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                $"Data Source={path};Pooling=False",
+                b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;
+            await using var db = new AppDbContext(options);
+            var migrator = db.GetService<IMigrator>();
+            const string old = "20261228220800_V8ExpandedInitialOverlayCandidates";
+            const string next = "20270102031000_V8ReceiverSlotPolicyHistory";
+            // A true old-schema database, not a schema already rebuilt by
+            // the newest Down. Every physical table and row participates.
+            await migrator.MigrateAsync(old);
+            string prior = await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(path, CancellationToken.None);
+            Assert.Equal(new[] { next }, await db.Database.GetPendingMigrationsAsync());
+            await migrator.MigrateAsync(next);
+            Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+            await migrator.MigrateAsync(old);
+            Assert.Equal(new[] { next }, await db.Database.GetPendingMigrationsAsync());
+            Assert.Equal(prior, await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(path, CancellationToken.None));
+            Console.WriteLine("V8_RECEIVER_SLOT_HISTORY_SQLITE_EXACT_OLD_SCHEMA_ROUNDTRIP");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [V8SequentialCommittedPostgreSqlFact]
     public async Task PostgreSqlEmptyUpgradeAndDurableClaimDowngradeGuard()
     {

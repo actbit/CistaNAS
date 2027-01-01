@@ -38,7 +38,11 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
             migrationBuilder.Sql("INSERT INTO V8SlotPolicyHistoryRollbackGuard SELECT (SELECT COUNT(*) FROM \"V8SlotPolicyHistory\") + (SELECT COUNT(*) FROM \"V8SlotVolumes\" WHERE \"PolicyGeneration\" IS NOT NULL);");
             migrationBuilder.Sql("DROP TABLE V8SlotPolicyHistoryRollbackGuard;");
             migrationBuilder.DropTable(name: "V8SlotPolicyHistory");
-            migrationBuilder.DropColumn(name: "PolicyGeneration", table: "V8SlotVolumes");
+            // SQLite's bundled native version supports DROP COLUMN. EF's
+            // generic rebuild reorders existing columns, changing the exact
+            // old schema digest despite identical old rows. Native removal
+            // reverses this additive column while preserving old DDL.
+            migrationBuilder.Sql("ALTER TABLE \"V8SlotVolumes\" DROP COLUMN \"PolicyGeneration\";");
         }
     }
 }
