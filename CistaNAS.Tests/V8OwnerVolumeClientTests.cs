@@ -104,6 +104,8 @@ public sealed class V8OwnerVolumeClientTests
     [InlineData("verified-normal-writer-mixed-strict-signed-volume-vault-control-v1", true)]
     [InlineData("verified-normal-writer-mixed-existing-signed-v1", false)]
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-v1", false)]
+    [InlineData("verified-normal-writer-mixed-standard-existing-control-v1", false)]
+    [InlineData("verified-normal-writer-mixed-standard-signed-volume-control-v1", false)]
     public async Task StrictNormalReadRequiresMatchingIndependentSignedProof(string mode, bool vault)
     {
         V8SignedOwnerVolumeBootstrap? signed = null;
@@ -134,7 +136,7 @@ public sealed class V8OwnerVolumeClientTests
         }, servingMode: mode));
         var own = (await client.GetOwnAsync())!;
         Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof);
-        bool existingOnly = mode == "verified-normal-writer-mixed-existing-signed-v1";
+        bool existingOnly = mode is "verified-normal-writer-mixed-existing-signed-v1" or "verified-normal-writer-mixed-standard-existing-control-v1";
         Assert.Equal(!existingOnly, client.CanCreateSignedOwnerVolume);
         if (mode == "verified-normal-writer-mixed-standard-signed-volume-v1") Assert.False(client.CanWriteExistingVolumeControlPlane);
         bool mixed = mode.Contains("-mixed-", StringComparison.Ordinal);

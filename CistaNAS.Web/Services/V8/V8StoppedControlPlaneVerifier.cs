@@ -13,7 +13,7 @@ namespace CistaNAS.Web.Services.V8;
 /// remain mandatory and recipient clients must still confirm their own pins.</summary>
 internal static class V8StoppedControlPlaneVerifier
 {
-    private const int MaxIdentities = 4096, MaxSlots = 4096, MaxLinks = 32768;
+    internal const int MaxIdentities = 4096, MaxSlots = 4096, MaxLinks = 32768;
     private static readonly JsonSerializerOptions StrictEnvelope = new()
     { MaxDepth = 8, AllowDuplicateProperties = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
     internal sealed record Report(int Identities, int Slots, int LiveAttachments, int RevokedAttachments);

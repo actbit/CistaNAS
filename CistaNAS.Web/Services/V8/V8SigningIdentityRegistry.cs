@@ -7,7 +7,7 @@ namespace CistaNAS.Web.Services.V8;
 internal enum V8EnrollmentResult { Created, AlreadyRegistered, Conflict, Invalid }
 
 /// <summary>First-write-only registry for public signing identities; this never grants storage access.</summary>
-internal sealed class V8SigningIdentityRegistry(AppDbContext db)
+internal sealed class V8SigningIdentityRegistry(AppDbContext db, V8StandardLocalControlPlane? standard = null)
 {
     internal async Task<V8IdentityEnrollment?> ReadOwnAsync(Guid deploymentId, string userId, CancellationToken ct)
     {
@@ -49,13 +49,18 @@ internal sealed class V8SigningIdentityRegistry(AppDbContext db)
             Fingerprint = V8SlotSignatures.GetFingerprint(request.Card.SigningPublicKey),
             EnrollmentSignature = request.Signature,
         };
+        await using var tx = standard is null ? null : await db.Database.BeginTransactionAsync(ct);
+        if (standard is not null && !await standard.LockAsync(db, deploymentId, ct)) return V8EnrollmentResult.Invalid;
         var existing = await ReadOwnAsync(deploymentId, userId, ct);
         if (existing is not null) return Match(existing, row);
+        if (standard is not null && await db.V8SigningIdentities.CountAsync(ct) >= V8StoppedControlPlaneVerifier.MaxIdentities)
+            return V8EnrollmentResult.Invalid;
 
         db.V8SigningIdentities.Add(row);
         try
         {
             await db.SaveChangesAsync(ct);
+            if (tx is not null) await tx.CommitAsync(ct);
             return V8EnrollmentResult.Created;
         }
         catch (DbUpdateException)

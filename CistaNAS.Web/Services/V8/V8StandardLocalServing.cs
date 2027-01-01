@@ -18,8 +18,8 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
     string backupRoot, V8PairVerificationBudget budget, string[] allowedHosts,
     IReadOnlyList<V8QuiescedLocalPair.VolumeCut> priorCuts, int maximumVolumes)
 {
-    internal const string OwnerMode = "verified-normal-writer-mixed-existing-signed-v1";
-    internal const string SignedCreationMode = "verified-normal-writer-mixed-standard-signed-volume-v1";
+    internal const string OwnerMode = "verified-normal-writer-mixed-standard-existing-control-v1";
+    internal const string SignedCreationMode = "verified-normal-writer-mixed-standard-signed-volume-control-v1";
     internal bool DynamicSignedVolumeCreation => maximumVolumes > priorCuts.Count;
     internal string OwnerModeForAccount(string ownerId) => !DynamicSignedVolumeCreation || FindPinnedOwner(ownerId) is null
         ? OwnerMode : SignedCreationMode;
