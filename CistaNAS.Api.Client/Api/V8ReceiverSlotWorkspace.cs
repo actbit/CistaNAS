@@ -224,6 +224,12 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
     /// The caller must confirm the owner pins again and clear its communication
     /// passphrase buffer. No slot passphrase or key rotation is involved.</summary>
     public bool CanEditUnusedSlots => !_lifetime.IsCancellationRequested && _client.CanEditUnusedReceiverSlots;
+    public bool CanEditActiveSlots => !_lifetime.IsCancellationRequested && _client.CanEditActiveReceiverSlots;
+    /// <summary>UI capability only. The signed CAS and server-side attachment
+    /// validation remain the authority; a summary never grants permission.</summary>
+    public bool CanEditSlot(V8ReceiverSlotSummary slot) => CanEditUnusedSlots
+        && slot is not null && slot.ActiveVolumes >= 0 && slot.ActiveVolumes <= slot.MaxVolumes
+        && (slot.ActiveVolumes == 0 || CanEditActiveSlots);
 
     public Task<V8PreparedReceiverSlotUpdate> PrepareUpdateAsync(Guid slotId,
         IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,

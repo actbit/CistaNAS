@@ -3983,6 +3983,78 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
+    // Native disposable old-schema cutover test, not a new product path.
+    internal Task VerifyAfterSlotHistoryUpgradeAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts, Guid volumeId,
+        string priorSmallSha, Action<V8PinnedReadScope, string> result, bool write)
+        => RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
+    {
+        await api.MountV7GroupAsync(GroupName, ct);
+        var wrapped = await api.GetV7GroupE2eeKeyAsync(GroupName, ct);
+        byte[] kek = E2eeCrypto.DeriveKek(_owner, _legacyPassword, wrapped.KdfSalt, wrapped.KdfIterations);
+        byte[] oldKey;
+        try { oldKey = E2eeCrypto.UnwrapMasterKey(wrapped.WrappedNonce, wrapped.WrappedCiphertext, wrapped.WrappedTag, kek); }
+        finally { CryptographicOperations.ZeroMemory(kek); }
+        try { oldKey.CopyTo(_legacyMaster,0); } finally { CryptographicOperations.ZeroMemory(oldKey); }
+        _firstUpdated = _first.ToArray(); _firstUpdated[12345] ^= 0x77;
+        var legacyFiles = (await api.ListEntriesAsync(VolumeName,ct)).Files;
+        _firstId = Assert.Single(legacyFiles, f => E2eeCrypto.DecryptFilename(f.EncryptedName,_legacyMaster)=="old-before-v8.bin").FileId;
+        _secondId = Assert.Single(legacyFiles, f => E2eeCrypto.DecryptFilename(f.EncryptedName,_legacyMaster)=="old-after-v8.bin").FileId;
+        await VerifyLegacyAsync(api,_firstId,"old-before-v8.bin",_firstUpdated,ct);
+        await VerifyLegacyAsync(api,_secondId,"old-after-v8.bin",_second,ct);
+        Console.WriteLine("V8_PG_SCHEMA_UPGRADE_ORDINARY_V7_SHA="+Convert.ToHexString(SHA256.HashData(_firstUpdated.Concat(_second).ToArray())));
+        var pin = Assert.Single(cuts,c=>c.Expected.VolumeId==volumeId).IndependentlyPinnedOwner;
+        using var client = new CistaNasV8SigningIdentityClient(origin,token,trust());
+        var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
+        Assert.Equal(pin.Fingerprint,own.Enrollment!.Card.Fingerprint);
+        Assert.True(client.IsVerifiedMixedV8WriterSession && client.IsVerifiedNormalWriterSession);
+        var session=client.BindOwnerVolumes(own,_deployment,pin);
+        var volume=Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session,volumeId,ct));
+        byte[] password="synthetic PG volume password"u8.ToArray(), phrase="synthetic fixture signed snapshot backup"u8.ToArray();
+        using var unlocked=V8OwnerPasswordBootstrap.Open(volume.Scope,volume.PasswordWrap,password);
+        byte[] group=unlocked.Borrow().ToArray();
+        try
+        {
+            var listing=Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,own.Enrollment.Card,volumeId,1,group,ct));
+            var small=Assert.Single(listing.Entries,e=>e.RelativePath==NewV8Name);
+            using(var reader=await client.OpenVerifiedOwnerPinnedFileAsync(session,small.FileScope!,small.VerifiedMetadata!,group,ct))
+            {
+                using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256); byte[] buffer=new byte[65536];
+                for(long offset=0;offset<reader.Length;) { int n=await reader.ReadAsync(offset,buffer,ct); Assert.True(n>0);sha.AppendData(buffer,0,n);offset+=n; }
+                Assert.Equal(priorSmallSha,Convert.ToHexString(sha.GetHashAndReset()));
+            }
+            var entry=Assert.Single(listing.Entries,e=>e.RelativePath==LargeName);
+            var prior=Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+            Assert.Equal(write?3:4,prior.ContentGeneration);
+            using(var reader=await client.OpenVerifiedOwnerPinnedFileAsync(session,prior,entry.VerifiedMetadata!,group,ct))
+            using(var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                if(write) await VerifyPatternAsync(reader,LargeLength,73,3,hash,ct);
+                else {byte[] expected=new byte[LargeLength]; PatternSource.Fill(expected,0,73,3); expected[17]^=0xa1; Assert.Equal(Convert.ToHexString(SHA256.HashData(expected)),await FullHash(reader,ct));}
+                Console.WriteLine("V8_PG_SCHEMA_UPGRADE_ORDINARY_PRIOR_SHA="+Convert.ToHexString(hash.GetHashAndReset()));
+            }
+            if(write)
+            {
+                using var draft=await client.PrepareNormalOwnerStreamAsync(session,volume,own.Enrollment.Card,LargeName,LargeLength,LargeName,prior,listing.CatalogRevision,password,phrase,ct,ct);
+                byte[] expected=new byte[LargeLength]; PatternSource.Fill(expected,0,73,3); expected[17]^=0xa1;
+                using var data=new MemoryStream(expected,writable:false);
+                var next=await draft.SaveAsync(data,ct); Assert.Equal(4,next.ContentGeneration); Assert.Equal(prior.File,next.File);
+                listing=Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,own.Enrollment.Card,volumeId,1,group,ct));
+                var updated=Assert.Single(listing.Entries,e=>e.RelativePath==LargeName); Assert.Equal(next,updated.FileScope);
+                using var reader=await client.OpenVerifiedOwnerPinnedFileAsync(session,next,updated.VerifiedMetadata!,group,ct);
+                string sha=await FullHash(reader,ct); Assert.Equal(Convert.ToHexString(SHA256.HashData(expected)),sha); result(next,sha);
+                Console.WriteLine("V8_PG_SCHEMA_UPGRADE_ORDINARY_NEW_G4_SHA="+sha);
+            }
+        }
+        finally {CryptographicOperations.ZeroMemory(group); CryptographicOperations.ZeroMemory(password);CryptographicOperations.ZeroMemory(phrase);}
+    });
+
+    private static async Task<string> FullHash(V8PinnedFileReader reader,CancellationToken ct)
+    {
+        using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256); byte[] buffer=new byte[65536];
+        for(long offset=0;offset<reader.Length;) {int n=await reader.ReadAsync(offset,buffer,ct); Assert.True(n>0); digest.AppendData(buffer,0,n); offset+=n;}
+        return Convert.ToHexString(digest.GetHashAndReset());
+    }
+
     internal Task VerifyRestoredClaimRefusesBeforeListenAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
         => RunAsync(true, cuts, (_, _, _, _, _) => throw new InvalidOperationException("Restored claim unexpectedly served."),
             expectedStartupRefusal: "The matching closed PostgreSQL V8 writer admission was refused.");

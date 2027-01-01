@@ -69,6 +69,17 @@ internal static class V8SlotDeliveryEndpoints
             return await registry.RevokeOwnAttachmentAsync(deploymentId, recipient.Id, slotId, volumeId, epoch, ctx.RequestAborted)
                 ? Results.NoContent() : Results.NotFound();
         });
+        // Not a history listing: requires the exact current live recipient grant.
+        routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/bound-policy", async (Guid slotId, Guid volumeId,
+            int epoch, HttpContext ctx, UserManager<ApplicationUser> accounts, V8VolumeSlotRegistry registry) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var recipient = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (recipient is null) return Results.Unauthorized();
+            var registration = await registry.ReadBoundReceivedPolicyAsync(deploymentId, recipient.Id, slotId, volumeId, epoch, ctx.RequestAborted);
+            return registration is null ? Results.NotFound() : Results.Ok(registration);
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/key-envelope", async (Guid slotId, Guid volumeId,
             int epoch, HttpContext ctx, UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {

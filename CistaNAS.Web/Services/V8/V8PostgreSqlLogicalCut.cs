@@ -17,11 +17,29 @@ internal static class V8PostgreSqlLogicalCut
 {
     private const long MaxBytes = 256L * 1024 * 1024;
     private const string ClaimTable = "V8LocalWriterAdmissions";
+    private const string PreviousSlotMigration = "20261228220801_V8ExpandedInitialOverlayCandidates";
+    private const string SlotMigration = "20270102031001_V8ReceiverSlotPolicyHistory";
     private sealed record Column(string Name, string Type, string Binary, bool Text);
     private sealed record Table(string Name, Column[] Columns, string[] Order);
 
     internal static Task<string> ComputeAsync(AppDbContext db, CancellationToken ct = default)
         => ComputeMappedAsync(db, legacy: false, ct);
+
+    // Migration-only proof of the immediately preceding physical schema.
+    // This is never a normal writer/admission digest override: the fixed old
+    // table/column set must exist physically, the complete old migration set
+    // must match, and all remaining fields use the original v1 framing.
+    // A current, partial, or otherwise changed schema is refused.
+    internal static async Task<string> ComputePreviousSlotHistoryAsync(AppDbContext db, CancellationToken ct = default)
+    {
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null)
+            throw new InvalidDataException("The isolated previous PostgreSQL migration boundary is required.");
+        var migrations = db.Database.GetMigrations().ToArray();
+        if (migrations.Length < 2 || migrations[^2] != PreviousSlotMigration || migrations[^1] != SlotMigration
+            || !(await db.Database.GetAppliedMigrationsAsync(ct)).SequenceEqual(migrations[..^1]))
+            throw new InvalidDataException("The PostgreSQL schema is not the exact supported prior slot-policy migration.");
+        return await ComputeMappedAsync(db, legacy: false, ct, previousSlotHistory: true);
+    }
 
     // A separate domain: same-server coexistence must also verify the shared
     // Identity/legacy catalogue tables, not mistake the V8-only cut for a backup
@@ -36,22 +54,25 @@ internal static class V8PostgreSqlLogicalCut
         => ComputeMappedAsync(db, legacy: false, ct, excluded);
 
     private static async Task<string> ComputeMappedAsync(AppDbContext db, bool legacy, CancellationToken ct,
-        CistaNAS.Shared.Crypto.V8.V8SequentialReservation? excluded = null)
+        CistaNAS.Shared.Crypto.V8.V8SequentialReservation? excluded = null, bool previousSlotHistory = false)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null
             || db.Database.GetDbConnection() is not NpgsqlConnection connection || connection.State != ConnectionState.Closed)
             throw new InvalidOperationException("A fresh PostgreSQL context is required for the stopped V8 digest.");
-        if (legacy && excluded is not null)
-            throw new InvalidOperationException("A V8 recovery exclusion cannot apply to legacy tables.");
+        if (legacy && excluded is not null || previousSlotHistory && (legacy || excluded is not null))
+            throw new InvalidOperationException("A prior-schema proof cannot combine with any recovery exclusion or legacy domain.");
         bool Included(string name) => legacy ? !name.StartsWith("V8", StringComparison.Ordinal)
-            : name.StartsWith("V8", StringComparison.Ordinal) && name != ClaimTable;
+            : name.StartsWith("V8", StringComparison.Ordinal) && name != ClaimTable
+                && (!previousSlotHistory || name != "V8SlotPolicyHistory");
         var tables = db.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n && Included(n))
             .Select(e =>
             {
                 string table = e.GetTableName()!;
                 if (e.GetSchema() is not (null or "public")) throw new InvalidDataException("Unsupported V8 PostgreSQL schema.");
                 var store = StoreObjectIdentifier.Table(table, e.GetSchema());
-                var columns = e.GetProperties().Select(p => MakeColumn(p.GetColumnName(store)!, p.ClrType, p.GetColumnType(store)!, legacy))
+                var columns = e.GetProperties()
+                    .Where(p => !previousSlotHistory || table != "V8SlotVolumes" || p.GetColumnName(store) != "PolicyGeneration")
+                    .Select(p => MakeColumn(p.GetColumnName(store)!, p.ClrType, p.GetColumnType(store)!, legacy))
                     .OrderBy(c => c.Name, StringComparer.Ordinal).ToArray();
                 if (columns.Length == 0 || columns.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != columns.Length)
                     throw new InvalidDataException("Unexpected V8 PostgreSQL column mapping.");
@@ -68,6 +89,17 @@ internal static class V8PostgreSqlLogicalCut
             await using var tx = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
             await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx))
                 await readOnly.ExecuteNonQueryAsync(ct);
+            if (previousSlotHistory)
+            {
+                var applied = new List<string>();
+                await using (var history = new NpgsqlCommand("SELECT \"MigrationId\" FROM public.\"__EFMigrationsHistory\" ORDER BY \"MigrationId\" COLLATE pg_catalog.\"C\"", connection, tx))
+                await using (var reader = await history.ExecuteReaderAsync(ct))
+                    while (await reader.ReadAsync(ct)) applied.Add(reader.GetString(0));
+                var known = db.Database.GetMigrations().ToArray();
+                if (known.Length < 2 || known[^2] != PreviousSlotMigration || known[^1] != SlotMigration
+                    || !applied.SequenceEqual(known[..^1]))
+                    throw new InvalidDataException("The exact prior PostgreSQL migration set changed in the stopped snapshot.");
+            }
             // Reject unmapped V8 tables/columns and changed physical types rather
             // than certifying a partial digest after an unexpected migration.
             var actual = new List<(string Table, string Column, string Type)>();

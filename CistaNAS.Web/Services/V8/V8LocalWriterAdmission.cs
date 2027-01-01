@@ -161,7 +161,7 @@ internal static class V8LocalWriterAdmission
         var active = claim.Active;
         await using var db = Open(root, readOnly: false);
         var storage = Storage(root);
-        if (active.WriterId is null || active.DeploymentId != cuts[0].Expected.DeploymentId
+        if (active.WriterId is null || V8SlotHistoryMaintenance.IsWriter(active.WriterId) || active.DeploymentId != cuts[0].Expected.DeploymentId
             || active.StorageIdentitySha256 != StorageDigest(storage) || !await BothMatchAsync(db, storage, active, ct))
             return false;
         // Signed verification rejects incomplete/unclassified save history.

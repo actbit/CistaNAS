@@ -305,6 +305,7 @@ public sealed class V8ReceiverSlotWorkspaceTests
         var identity = Identity();
         V8ReceiverSlotRegistration? current = null;
         bool advertised = false, reject = false;
+        string[] activeCapabilities = [];
         int puts = 0;
         using var handler = new Fake(identity, async (request, ct) =>
         {
@@ -312,6 +313,7 @@ public sealed class V8ReceiverSlotWorkspaceTests
             {
                 var response = Json(new V8ReceiverSlotPage([new(current!.Policy.SlotId, current.Policy.MaxVolumes, 0)], null));
                 if (advertised) response.Headers.Add("X-CistaNAS-V8-Slot-Edit", "unused-v1");
+                if (activeCapabilities.Length > 0) response.Headers.Add("X-CistaNAS-V8-Slot-Active-Edit", activeCapabilities);
                 return response;
             }
             Assert.Equal($"/api/v8/receiver-slots/{current!.Policy.SlotId:D}", request.RequestUri!.AbsolutePath);
@@ -347,6 +349,26 @@ public sealed class V8ReceiverSlotWorkspaceTests
             advertised = true;
             await workspace.ListAsync();
             Assert.True(workspace.CanEditUnusedSlots);
+            var unusedSummary = new V8ReceiverSlotSummary(reviewed.Policy.SlotId, 3, 0);
+            var activeSummary = unusedSummary with { ActiveVolumes = 1 };
+            Assert.True(workspace.CanEditSlot(unusedSummary));
+            Assert.False(workspace.CanEditSlot(activeSummary));
+            activeCapabilities = ["retained-v1", "retained-v1"];
+            await workspace.ListAsync();
+            Assert.False(workspace.CanEditActiveSlots);
+            activeCapabilities = ["retained-v2"];
+            await workspace.ListAsync();
+            Assert.False(workspace.CanEditActiveSlots);
+            activeCapabilities = ["retained-v1"];
+            await workspace.ListAsync();
+            Assert.True(workspace.CanEditActiveSlots);
+            Assert.True(workspace.CanEditSlot(activeSummary));
+            advertised = false; // Active capability alone must not grant a writable route.
+            await workspace.ListAsync();
+            Assert.False(workspace.CanEditActiveSlots);
+            Assert.False(workspace.CanEditSlot(activeSummary));
+            advertised = true;
+            await workspace.ListAsync();
             var signed = await workspace.PrepareReviewedUnusedUpdateAsync(reviewed.Policy.SlotId, reviewed.Policy.Generation,
                 V8SlotSignatures.GetPolicyDigest(reviewed.Policy), [other], 2, phrase);
             Assert.Equal(0, puts);
@@ -366,6 +388,7 @@ public sealed class V8ReceiverSlotWorkspaceTests
             advertised = false;
             await workspace.ListAsync();
             Assert.False(workspace.CanEditUnusedSlots);
+            Assert.False(workspace.CanEditActiveSlots);
         }
         finally { CryptographicOperations.ZeroMemory(phrase); }
     }

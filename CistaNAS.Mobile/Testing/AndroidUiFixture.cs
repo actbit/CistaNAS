@@ -39,7 +39,8 @@ internal sealed class AndroidUiFixture
     private int _mixedSuccessfulNamespaceReads;
     private readonly byte[] _certificate;
     private readonly byte[] _trustCertificate;
-    private bool IsStandardLocalSlotEdit => _config.Mode == "normal-standardlocal-unused-slot-edit";
+    private bool IsStandardLocalSlotEdit => _config.Mode is "normal-standardlocal-unused-slot-edit" or "normal-standardlocal-active-slot-edit";
+    private bool IsActiveStandardLocalSlotEdit => _config.Mode == "normal-standardlocal-active-slot-edit";
     private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
     private bool IsOwnerNestedStream => _config.Mode == "normal-owner-nested-stream";
     private bool IsStrictPg => _config.Mode == "normal-owner-strict-pg-stream";
@@ -92,9 +93,10 @@ internal sealed class AndroidUiFixture
             && config.Username == "qa-unpinned-standard-account" && config.RecipientAccount == config.Username
             && config.LoginPassword == "synthetic-other-login9!"
             && config.CommunicationPassword == "synthetic standard recipient communication"
-            && config.SlotPassword == "" && config.OwnerAccount == "qa-standard-program-owner"
+            && config.SlotPassword == "" && config.OwnerAccount == (IsActiveStandardLocalSlotEdit ? config.Username : "qa-standard-program-owner")
             && config.Deployment != Guid.Empty && config.SlotId != Guid.Empty && config.VolumeId != Guid.Empty
             && config.OwnerFingerprint.Length == 64 && config.RecipientFingerprint.Length == 64
+            && (!IsActiveStandardLocalSlotEdit || config.OwnerFingerprint == config.RecipientFingerprint)
             && config.OwnerCard.Length is > 0 and <=16000 && config.OwnerFiles is null && config.OwnerLengths is null;
         if (_origin.Scheme != Uri.UriSchemeHttps || _origin.AbsolutePath != "/" || _origin.UserInfo.Length != 0 ||
             _origin.Query.Length != 0 || _origin.Fragment.Length != 0 || _origin.Port < 1024 ||
@@ -199,24 +201,27 @@ internal sealed class AndroidUiFixture
         try
         {
             await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
-            stage = "preview-settings";
-            await ClickAsync(root, "RAMプレビュー設定", ct);
-            await WaitAsync(() => services.Navigation.Current is PreviewSettingsViewModel, ct);
-            await FillNamedAsync(root, "ImageFileInput", "16", ct);
-            await FillNamedAsync(root, "ImageDecodedInput", "64", ct);
-            await FillNamedAsync(root, "TextSizeInput", "256", ct);
-            await FillNamedAsync(root, "TotalInput", "128", ct);
-            await ClickAsync(root, "保存", ct, b => b.DataContext is PreviewSettingsViewModel);
-            if (services.PreviewBudget.Limits != new CistaNAS.Shared.Media.BufferedPreviewLimits(16, 64, 256, 128)
-                || CistaNAS.Shared.Media.BufferedPreviewLimits.Load(new AndroidAppSettings().PreviewLimitsJson,
-                    CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault) != services.PreviewBudget.Limits)
-                throw new InvalidOperationException("Android settings save");
-            await ClickAsync(root, "既定値に戻す", ct, b => b.DataContext is PreviewSettingsViewModel);
-            if (services.PreviewBudget.Limits != CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault)
-                throw new InvalidOperationException("Android settings reset");
-            if (!services.Navigation.GoBack()) throw new InvalidOperationException("settings return");
-            await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
-            Log("ANDROID_PREVIEW_SETTINGS_UI_SAVE_RESET_PASS");
+            if (!IsStandardLocalSlotEdit)
+            {
+                stage = "preview-settings";
+                await ClickAsync(root, "RAMプレビュー設定", ct);
+                await WaitAsync(() => services.Navigation.Current is PreviewSettingsViewModel, ct);
+                await FillNamedAsync(root, "ImageFileInput", "16", ct);
+                await FillNamedAsync(root, "ImageDecodedInput", "64", ct);
+                await FillNamedAsync(root, "TextSizeInput", "256", ct);
+                await FillNamedAsync(root, "TotalInput", "128", ct);
+                await ClickAsync(root, "保存", ct, b => b.DataContext is PreviewSettingsViewModel);
+                if (services.PreviewBudget.Limits != new CistaNAS.Shared.Media.BufferedPreviewLimits(16, 64, 256, 128)
+                    || CistaNAS.Shared.Media.BufferedPreviewLimits.Load(new AndroidAppSettings().PreviewLimitsJson,
+                        CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault) != services.PreviewBudget.Limits)
+                    throw new InvalidOperationException("Android settings save");
+                await ClickAsync(root, "既定値に戻す", ct, b => b.DataContext is PreviewSettingsViewModel);
+                if (services.PreviewBudget.Limits != CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault)
+                    throw new InvalidOperationException("Android settings reset");
+                if (!services.Navigation.GoBack()) throw new InvalidOperationException("settings return");
+                await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
+                Log("ANDROID_PREVIEW_SETTINGS_UI_SAVE_RESET_PASS");
+            }
             stage = "connect";
 
             await FillAsync(root, "\u63a5\u7d9a\u5148\u306e\u540d\u524d\uff08\u4efb\u610f\uff09", "Android UI fixture", ct);
@@ -242,7 +247,7 @@ internal sealed class AndroidUiFixture
             var slot = vm.Slots.Single(s => s.SlotId == _config.SlotId);
             if (IsStandardLocalSlotEdit)
             {
-                stage = "standardlocal-unused-slot-edit";
+                stage = IsActiveStandardLocalSlotEdit ? "standardlocal-active-slot-edit" : "standardlocal-unused-slot-edit";
                 await RunStandardLocalSlotEditAsync(root,services,vm,slot,ct);
                 return;
             }
@@ -958,13 +963,17 @@ internal sealed class AndroidUiFixture
     private async Task RunStandardLocalSlotEditAsync(ShellView root,AppServices services,V8ReceiverSlotsViewModel vm,
         V8ReceiverSlotSummary slot,CancellationToken ct)
     {
-        if(!vm.CanEditUnusedSlots||slot.ActiveVolumes!=0||slot.MaxVolumes!=1)
-            throw new InvalidDataException("The isolated unused StandardLocal slot is absent.");
+        bool active=IsActiveStandardLocalSlotEdit;
+        int beforeGeneration=active?2:1, beforeCapacity=active?2:1, afterCapacity=active?1:2;
+        if(!vm.CanEditUnusedSlots||slot.ActiveVolumes!=(active?1:0)||slot.MaxVolumes!=beforeCapacity)
+            throw new InvalidDataException("The isolated StandardLocal slot is absent.");
         var workspace=Field<V8ReceiverSlotWorkspace>(vm,"_workspace");
+        if(!workspace.CanEditSlot(slot)||(active&&!workspace.CanEditActiveSlots))
+            throw new InvalidDataException("Exact active-edit capability missing.");
         var old=await workspace.ReadAsync(slot.SlotId,ct)??throw new InvalidDataException("Signed original slot absent.");
-        if(old.Policy.Generation!=1||Convert.ToHexString(SHA256.HashData(old.SlotEncryptionPublicKey))!=_config.ExpectedSha)
+        if(old.Policy.Generation!=beforeGeneration||Convert.ToHexString(SHA256.HashData(old.SlotEncryptionPublicKey))!=_config.ExpectedSha)
             throw new InvalidDataException("Original signed slot differs from the independently supplied digest.");
-        await ClickAsync(root,"未使用スロットを編集",ct,b=>Equals(b.CommandParameter,slot));
+        await ClickAsync(root,"スロットを編集",ct,b=>Equals(b.CommandParameter,slot));
         await WaitAsync(()=>vm.IsEditingSlot&&!vm.IsBusy,ct);
         if(root.GetVisualDescendants().OfType<TextBox>().Any(b=>b.IsEffectivelyVisible&&b.PlaceholderText=="受け取り専用パスワード"))
             throw new InvalidDataException("Slot password rotation must not appear in the edit view.");
@@ -973,23 +982,27 @@ internal sealed class AndroidUiFixture
         await FillAsync(root,"別経路で確認した署名フィンガープリント",_config.OwnerFingerprint,ct);
         await ClickAsync(root,"この所有者を確認して追加",ct);
         await WaitAsync(()=>vm.Owners.Count==1&&!vm.IsBusy,ct);
-        await FillAsync(root,"ボリュームの上限（1〜1024）","2",ct);
+        await FillAsync(root,"ボリュームの上限（1〜1024）",afterCapacity.ToString(System.Globalization.CultureInfo.InvariantCulture),ct);
         await FillAsync(root,"V8 通信用パスワード（署名用）",_config.CommunicationPassword!,ct);
         await ClickAsync(root,"変更後の所有者・上限を確認して更新",ct);
         await WaitAsync(()=>!vm.IsEditingSlot&&!vm.IsBusy&&vm.Status.Contains("署名済み内容を照合しました",StringComparison.Ordinal),ct);
         var updated=await workspace.ReadAsync(slot.SlotId,ct)??throw new InvalidDataException("Signed updated slot absent.");
-        if(updated.Policy.Generation!=2||updated.Policy.MaxVolumes!=2
+        bool exactOwner=active
+            ? updated.Policy.Owners.Count==1&&updated.Policy.Owners[0].UserId==_config.OwnerAccount
+                &&updated.Policy.Owners[0].Fingerprint==_config.OwnerFingerprint
+            : updated.Policy.Owners.SequenceEqual(old.Policy.Owners);
+        if(updated.Policy.Generation!=beforeGeneration+1||updated.Policy.MaxVolumes!=afterCapacity
             ||!updated.SlotEncryptionPublicKey.SequenceEqual(old.SlotEncryptionPublicKey)||!updated.Policy.DerivationSalt.SequenceEqual(old.Policy.DerivationSalt)
-            ||updated.Policy.DerivationVersion!=old.Policy.DerivationVersion||!updated.Policy.Owners.SequenceEqual(old.Policy.Owners)
+            ||updated.Policy.DerivationVersion!=old.Policy.DerivationVersion||!exactOwner
             ||vm.CommunicationPassphrase!=""||vm.SlotPassphrase!=""||vm.SlotConfirmation!="")
             throw new InvalidDataException("Edited signed slot or password lifetime differs.");
-        Log("ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
+        Log(active?"ANDROID_STANDARD_LOCAL_ACTIVE_SLOT_EDIT_SIGNED_READBACK_SAME_KEM":"ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
         await Task.Delay(1500,ct); // Allow the dedicated native fixture to capture the edited view.
         await ClickAsync(root,"<",ct);
         await WaitAsync(()=>services.Navigation.Current is VolumesViewModel,ct);
         await ClickAsync(root,"ログアウト",ct);
         await WaitAsync(()=>services.Navigation.Current is LoginViewModel or ConnectViewModel,ct);
-        Log("ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_UI_PASS_LOGOUT");
+        Log(active?"ANDROID_STANDARD_LOCAL_ACTIVE_SLOT_EDIT_UI_PASS_LOGOUT":"ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_UI_PASS_LOGOUT");
     }
 
     private static void Log(string message) => Android.Util.Log.Info(Tag, message);

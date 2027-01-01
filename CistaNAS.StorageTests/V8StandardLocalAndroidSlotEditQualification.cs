@@ -21,19 +21,20 @@ public sealed class V8StandardLocalAndroidSlotEditFactAttribute : FactAttribute
 internal static class V8StandardLocalAndroidSlotEditQualification
 {
     private const string Package="com.cistanas.mobile.smoke";
-    private const string Edited="ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM";
-    private const string Passed="ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_UI_PASS_LOGOUT";
     internal static async Task RunAsync(Uri origin,byte[] certificate,Guid deployment,Guid volume,V8SlotSignerPin recipient,
-        V8ContactIdentityCard owner,Guid slot,string expectedKeySha,string fixtureRoot,CancellationToken ct)
+        V8ContactIdentityCard owner,Guid slot,string expectedKeySha,string fixtureRoot,CancellationToken ct,bool active=false)
     {
         string adb=Environment.GetEnvironmentVariable("CISTANAS_QA_ANDROID_SLOT_EDIT_ADB")!,serial=Environment.GetEnvironmentVariable("CISTANAS_QA_ANDROID_SLOT_EDIT_SERIAL")!;
         Assert.True(Path.IsPathFullyQualified(adb)&&File.Exists(adb));Assert.Matches("^emulator-[0-9]+$",serial);
         Assert.True(origin.Scheme=="https"&&origin.Host=="127.0.0.1"&&origin.Port>1024&&origin.AbsolutePath=="/"&&origin.UserInfo.Length==0);
-        Assert.Equal("qa-unpinned-standard-account",recipient.UserId);Assert.Equal("qa-standard-program-owner",owner.UserId);
+        Assert.Equal("qa-unpinned-standard-account",recipient.UserId);Assert.Equal(active?recipient.UserId:"qa-standard-program-owner",owner.UserId);
+        if(active)Assert.Equal(recipient.Fingerprint,owner.Fingerprint);
+        string phase=active?"ACTIVE":"UNUSED";
+        string edited=$"ANDROID_STANDARD_LOCAL_{phase}_SLOT_EDIT_SIGNED_READBACK_SAME_KEM", passed=$"ANDROID_STANDARD_LOCAL_{phase}_SLOT_EDIT_UI_PASS_LOGOUT";
         Assert.Equal(deployment,owner.DeploymentId);Assert.NotEqual(Guid.Empty,slot);Assert.Matches("^[0-9A-F]{64}$",expectedKeySha);
         string evidenceRoot=Environment.GetEnvironmentVariable("CISTANAS_QA_ANDROID_SLOT_EDIT_EVIDENCE_DIR")??fixtureRoot;
         Assert.True(Path.IsPathFullyQualified(evidenceRoot));Directory.CreateDirectory(evidenceRoot);
-        string output=Path.Combine(evidenceRoot,"standardlocal-android-slot-edit-"+Guid.NewGuid().ToString("N"));Assert.False(Directory.Exists(output));Directory.CreateDirectory(output);
+        string output=Path.Combine(evidenceRoot,"standardlocal-android-"+phase.ToLowerInvariant()+"-slot-edit-"+Guid.NewGuid().ToString("N"));Assert.False(Directory.Exists(output));Directory.CreateDirectory(output);
         string mapping="tcp:"+origin.Port;bool mapped=false,configured=false;
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromMinutes(3));var stop=deadline.Token;
         async Task<byte[]> Exec(CancellationToken token,byte[]? input,bool targeted,params string[] args)
@@ -67,25 +68,29 @@ internal static class V8StandardLocalAndroidSlotEditQualification
                 Deployment=deployment,RecipientAccount=recipient.UserId,RecipientFingerprint=recipient.Fingerprint,OwnerAccount=owner.UserId,OwnerFingerprint=owner.Fingerprint,
                 OwnerCard=JsonSerializer.Serialize(owner,new JsonSerializerOptions(JsonSerializerDefaults.Web)),SlotId=slot,VolumeId=volume,VideoFileId=Guid.Empty,
                 Username=recipient.UserId,LoginPassword="synthetic-other-login9!",SlotPassword="",ExpectedSha=expectedKeySha,
-                Mode="normal-standardlocal-unused-slot-edit",CommunicationPassword="synthetic standard recipient communication"});
+                Mode=active?"normal-standardlocal-active-slot-edit":"normal-standardlocal-unused-slot-edit",CommunicationPassword="synthetic standard recipient communication"});
             try{configured=true;await Exec(stop,config,true,"shell","-T","run-as "+Package+" sh -c 'mkdir -p files && cat > files/android-ui-ready.json'");}
             finally{CryptographicOperations.ZeroMemory(config);}
-            await Text(stop,true,"logcat","-c");await Text(stop,true,"shell","am","start","-W","-S","-n",component);
+            await Text(stop,true,"shell","am","start","-W","-S","-n",component);
+            // Observe only this newly launched synthetic app process; do not
+            // clear the emulator's shared log buffers or read other apps.
+            string appPid=(await Text(stop,true,"shell","pidof",Package)).Trim();
+            Assert.True(int.TryParse(appPid,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out int pid)&&pid>0);
             bool screenshot=false;
             while(true)
             {
-                string log=await Text(stop,true,"logcat","-d","-s","CistaNASAndroidUi:I","AndroidRuntime:E");
+                string log=await Text(stop,true,"logcat","-d","--pid="+appPid,"-s","CistaNASAndroidUi:I","AndroidRuntime:E");
                 await File.WriteAllTextAsync(Path.Combine(output,"android-ui.log"),log,stop);
                 if(log.Contains("FAIL",StringComparison.Ordinal)||log.Contains("FATAL EXCEPTION",StringComparison.Ordinal))throw new InvalidDataException("Android native fixture failed; inspect isolated log.");
-                if(log.Contains(Edited,StringComparison.Ordinal)&&!screenshot)
+                if(log.Contains(edited,StringComparison.Ordinal)&&!screenshot)
                 {
                     byte[] png=await Exec(stop,null,true,"exec-out","screencap","-p");Assert.True(png.AsSpan().StartsWith(new byte[]{137,80,78,71,13,10,26,10}));
                     await File.WriteAllBytesAsync(Path.Combine(output,"edited-slot.png"),png,stop);screenshot=true;
                 }
-                if(log.Contains(Passed,StringComparison.Ordinal)){Assert.True(screenshot);break;}
+                if(log.Contains(passed,StringComparison.Ordinal)){Assert.True(screenshot);break;}
                 await Task.Delay(250,stop);
             }
-            Console.WriteLine("V8_STANDARD_LOCAL_ACTUAL_ANDROID_SLOT_EDIT_SIGNED_READBACK_SAME_KEM_LOGOUT");
+            Console.WriteLine($"V8_STANDARD_LOCAL_ACTUAL_ANDROID_{phase}_SLOT_EDIT_SIGNED_READBACK_SAME_KEM_LOGOUT");
         }
         finally
         {

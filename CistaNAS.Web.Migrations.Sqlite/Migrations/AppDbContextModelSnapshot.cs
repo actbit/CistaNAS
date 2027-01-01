@@ -1472,6 +1472,29 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("V8SlotAllowedOwners", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotPolicyHistoryRecord", b =>
+                {
+                    b.Property<Guid>("SlotId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PolicyGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("PolicySha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("Registration")
+                        .IsRequired()
+                        .HasMaxLength(393216)
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("SlotId", "PolicyGeneration");
+
+                    b.ToTable("V8SlotPolicyHistory", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotVolume", b =>
                 {
                     b.Property<Guid>("SlotId")
@@ -1490,6 +1513,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("TEXT");
+
+                    b.Property<int?>("PolicyGeneration")
+                        .HasColumnType("INTEGER");
 
                     b.Property<byte[]>("SignedEnvelope")
                         .HasMaxLength(65536)
@@ -2020,6 +2046,15 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .WithMany("AllowedOwners")
                         .HasForeignKey("SlotId")
                         .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotPolicyHistoryRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeSlotRecord", null)
+                        .WithMany()
+                        .HasForeignKey("SlotId")
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
 

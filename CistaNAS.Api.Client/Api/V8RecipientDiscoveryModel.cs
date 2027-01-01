@@ -338,9 +338,16 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
             token.ThrowIfCancellationRequested();
             if (_disposed || revision != _revision) return null;
         }
+        // New servers return the exact policy for this live grant. Older servers
+        // may omit this route: falling back to the already verified CURRENT slot
+        // still requires the live key-envelope route and exact signed owner pin.
+        var bound = await _client.ReadBoundReceivedPolicyAsync(_scope, chosen.VolumeId, chosen.KeyEpoch, slot, token)
+            .ConfigureAwait(false) ?? slot;
+        if (!bound.Policy.Owners.Any(p => p.UserId == trustedOwner.OwnerId
+            && string.Equals(p.Fingerprint, trustedOwner.Pin.Fingerprint, StringComparison.OrdinalIgnoreCase))) return null;
         var expected = new V8SlotGroupKeyScope(_scope.DeploymentId, page.SlotId, chosen.VolumeId, chosen.OwnerId,
-            chosen.KeyEpoch, slot.Policy.Generation, V8SlotSignatures.GetPolicyDigest(slot.Policy));
-        var certified = await _client.ReadReceivedKeyAsync(_scope, expected, slot, trustedOwner.Pin, token)
+            chosen.KeyEpoch, bound.Policy.Generation, V8SlotSignatures.GetPolicyDigest(bound.Policy));
+        var certified = await _client.ReadReceivedKeyAsync(_scope, expected, bound, trustedOwner.Pin, token)
             .ConfigureAwait(false);
         lock (_gate)
         {

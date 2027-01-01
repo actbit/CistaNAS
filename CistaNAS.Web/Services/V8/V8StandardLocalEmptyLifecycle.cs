@@ -80,7 +80,7 @@ internal static class V8StandardLocalEmptyLifecycle
         await claim.Drain.StopAndDrainAsync(ct);
         string location = await RequireContextAsync(layout, legacy, objects, db, ct);
         RequireEmptyBinding(claim.Active, location);
-        if (claim.Active.WriterId is null) throw new InvalidDataException("An active claim is required.");
+        if (claim.Active.WriterId is null || V8SlotHistoryMaintenance.IsWriter(claim.Active.WriterId)) throw new InvalidDataException("An active claim is required.");
         await TransitionAsync(layout, legacy, objects, db, claim.Active, Next(claim.Active, null), ct);
     }
 
@@ -95,7 +95,7 @@ internal static class V8StandardLocalEmptyLifecycle
     {
         string location = await RequireContextAsync(context.Layout, context.Legacy, context.Objects, db, ct);
         RequireEmptyBinding(context.Claim.Active, location);
-        return context.Claim.Active.WriterId is not null;
+        return context.Claim.Active.WriterId is not null && !V8SlotHistoryMaintenance.IsWriter(context.Claim.Active.WriterId);
     }
 
     internal static async Task<bool> ConfirmFirstOwnerClaimInTransactionAsync(FirstOwnerContext context,
@@ -106,7 +106,7 @@ internal static class V8StandardLocalEmptyLifecycle
         if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Transaction required.");
         var expected = context.Claim.Active;
         var row = await Rows(db).SingleOrDefaultAsync(ct);
-        if (row is null || expected.WriterId is null) return false;
+        if (row is null || expected.WriterId is null || V8SlotHistoryMaintenance.IsWriter(expected.WriterId)) return false;
         byte[] exact = V8StandardLocalBindingGate.Encode(expected);
         if (!exact.AsSpan().SequenceEqual(V8StandardLocalBindingGate.Encode(row))
             || !await MarkersMatchAsync(context.Legacy, context.Objects, exact, ct))

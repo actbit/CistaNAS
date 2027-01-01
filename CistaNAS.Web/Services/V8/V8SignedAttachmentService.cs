@@ -84,6 +84,15 @@ internal sealed class V8SignedAttachmentService(V8SigningIdentityRegistry identi
         var registration = await slots.ReadOwnAsync(attachment.RecipientId, deploymentId, slotId, ct);
         if (registration is null) return V8AttachResult.Denied;
 
+        // Current registration is required for every new attachment. Only an
+        // exact existing historical delivery may be acknowledged read-only.
+        // The registry re-verifies that existing signed envelope and bound
+        // policy in the same snapshot; this path cannot publish anything.
+        if (attachment.PolicyGeneration < registration.Policy.Generation)
+            return await slots.ReplayHistoricalAttachmentAsync(deploymentId, authenticatedOwnerId,
+                attachment.RecipientId, slotId, volumeId, attachment.KeyEpoch, attachment.PolicyGeneration,
+                JsonSerializer.SerializeToUtf8Bytes(new V8SignedOwnerAttachment(attachment, signature)), ct);
+
         var owner = (await identities.ReadOwnAsync(deploymentId, authenticatedOwnerId, ct))?.Card;
         var recipient = (await identities.ReadOwnAsync(deploymentId, registration.Policy.RecipientId, ct))?.Card;
         if (owner is null || recipient is null) return V8AttachResult.Denied;

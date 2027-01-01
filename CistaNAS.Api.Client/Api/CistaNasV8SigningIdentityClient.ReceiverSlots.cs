@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V7;
@@ -159,9 +160,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return ReadReceiverSlotPageAsync(offset, ct);
     }
 
-    private int _unusedSlotEditAdvertised;
+    private int _receiverSlotEditCapabilities;
     internal bool CanEditUnusedReceiverSlots => CanWriteExistingVolumeControlPlane
-        && Volatile.Read(ref _unusedSlotEditAdvertised) == 1;
+        && (Volatile.Read(ref _receiverSlotEditCapabilities) & 1) != 0;
+    internal bool CanEditActiveReceiverSlots => CanWriteExistingVolumeControlPlane
+        && (Volatile.Read(ref _receiverSlotEditCapabilities) & 3) == 3;
 
     private async Task<V8ReceiverSlotPage?> ReadReceiverSlotPageAsync(int offset, CancellationToken ct)
     {
@@ -169,7 +172,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new ArgumentOutOfRangeException(nameof(offset));
 
         using var deadline = ReceiverDeadline(ct);
-        Volatile.Write(ref _unusedSlotEditAdvertised, 0);
+        Volatile.Write(ref _receiverSlotEditCapabilities, 0);
         string path = ReceiverSlotsPath + "?offset=" + offset.ToString(CultureInfo.InvariantCulture);
         using var request = CreateRequest(HttpMethod.Get, path);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
@@ -186,9 +189,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 || next > ReceiverSlotMaxOffset || page.Slots.Count != ReceiverSlotPageSize)))
             throw new InvalidDataException("The V8 receiver-slot summary page is invalid.");
 
+        int capabilities = 0;
         if (response.Headers.TryGetValues("X-CistaNAS-V8-Slot-Edit", out var values)
             && values.SequenceEqual(new[] { "unused-v1" }, StringComparer.Ordinal))
-            Volatile.Write(ref _unusedSlotEditAdvertised, 1);
+        {
+            capabilities = 1;
+            if (response.Headers.TryGetValues("X-CistaNAS-V8-Slot-Active-Edit", out var activeValues)
+                && activeValues.SequenceEqual(new[] { "retained-v1" }, StringComparer.Ordinal))
+                capabilities |= 2;
+        }
+        Volatile.Write(ref _receiverSlotEditCapabilities, capabilities);
         return page;
     }
 
@@ -211,6 +221,35 @@ public sealed partial class CistaNasV8SigningIdentityClient
         RequireReceiverSlotShape(registration);
         RequireVerifiedSlot(registration, scope, slotId);
         return registration;
+    }
+
+    // A historic registration is useful only for the selected live grant.
+    // Independently verify both registrations and immutable KEM material; the
+    // caller must still verify the signed envelope against its independent owner pin.
+    internal async Task<V8ReceiverSlotRegistration?> ReadBoundReceivedPolicyAsync(V8ReceiverSlotsSession scope,
+        Guid volumeId, int epoch, V8ReceiverSlotRegistration current, CancellationToken ct)
+    {
+        RequireReceiverScope(scope);
+        var slot = CaptureReceiverSlot(current);
+        RequireVerifiedSlot(slot, scope, slot.Policy.SlotId);
+        if (volumeId == Guid.Empty || epoch < 1) throw new ArgumentException("Exact received volume and epoch required.");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get,
+            $"{ReceiverSlotsPath}/{slot.Policy.SlotId:D}/volumes/{volumeId:D}/bound-policy?epoch={epoch.ToString(CultureInfo.InvariantCulture)}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+        var bound = await ReadReceiverJsonAsync<V8ReceiverSlotRegistration>(response, ReceiverSlotBodyLimit, deadline.Token).ConfigureAwait(false);
+        RequireReceiverSlotShape(bound);
+        RequireVerifiedSlot(bound, scope, slot.Policy.SlotId);
+        if (bound.Policy.Generation > slot.Policy.Generation
+            || bound.Policy.DerivationVersion != slot.Policy.DerivationVersion
+            || !bound.Policy.DerivationSalt.AsSpan().SequenceEqual(slot.Policy.DerivationSalt)
+            || !bound.SlotEncryptionPublicKey.AsSpan().SequenceEqual(slot.SlotEncryptionPublicKey)
+            || (bound.Policy.Generation == slot.Policy.Generation
+                && !CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(bound.Policy), V8SlotSignatures.GetPolicyDigest(slot.Policy))))
+            throw new InvalidDataException("The bound receiver policy disagrees with the current slot.");
+        return bound;
     }
 
     private void RequireReceiverScope(V8ReceiverSlotsSession scope)

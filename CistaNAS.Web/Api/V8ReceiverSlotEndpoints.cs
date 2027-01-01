@@ -91,7 +91,13 @@ internal static class V8ReceiverSlotEndpoints
 
             // Capability belongs to this authenticated recipient-only route. Older
             // clients ignore the header; unsupported/read-only hosts omit it.
-            if (!readOnly && standardEdit) ctx.Response.Headers["X-CistaNAS-V8-Slot-Edit"] = "unused-v1";
+            if (!readOnly && standardEdit)
+            {
+                ctx.Response.Headers["X-CistaNAS-V8-Slot-Edit"] = "unused-v1";
+                // Keep the old capability for old clients. The separate exact
+                // capability means existing attachments retain signed policy history.
+                ctx.Response.Headers["X-CistaNAS-V8-Slot-Active-Edit"] = "retained-v1";
+            }
             var page = await slots.ListOwnAsync(receiver.Id, deploymentId, start, PageSize + 1, ctx.RequestAborted);
             return Results.Ok(new V8ReceiverSlotPage(page.Take(PageSize).ToArray(),
                 page.Count > PageSize ? start + PageSize : null));
