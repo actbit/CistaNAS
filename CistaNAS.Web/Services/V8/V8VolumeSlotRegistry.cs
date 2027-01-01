@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
@@ -69,8 +71,8 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
         return true;
     }
 
-    // Foundation only: never change the policy under a live attachment.
-    // Active attachment preservation requires independently verified signed history.
+    // Candidate: changes future policy while retaining the exact policy bound to
+    // each existing live grant. All publication uses one admitted claim transaction.
     internal async Task<bool> UpdateUnusedOwnAsync(string recipientId, Guid deploymentId,
         Guid slotId, int expectedGeneration, byte[] expectedDigest, V8ReceiverSlotRegistration proposed,
         V8SlotSignerPin pin, byte[] signingPublicKey, CancellationToken ct)
@@ -92,14 +94,17 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         if (!await standard.LockAsync(db, deploymentId, ct)) return false;
         var row = db.V8VolumeSlots.Where(s => s.DeploymentId == deploymentId && s.SlotId == slotId
-            && s.RecipientId == recipientId && s.PolicyGeneration == expectedGeneration && s.VolumeCount == 0);
+            && s.RecipientId == recipientId && s.PolicyGeneration == expectedGeneration);
         if (await row.ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount), ct) != 1)
             return false;
-        // Counter alone is not sufficient. Reject any inconsistent or live link;
-        // valid revoked tombstones remain untouched and cannot be resurrected.
-        if (await db.Set<V8SlotVolume>().AnyAsync(v => v.SlotId == slotId
-            && (!v.IsRevoked || v.SignedEnvelope != null), ct))
-            return false;
+        // Counter alone is not sufficient. Validate the exact link set, including
+        // retained tombstones, before referencing any new history row.
+        var slotCount = await row.Select(s => s.VolumeCount).SingleAsync(ct);
+        var links = await db.Set<V8SlotVolume>().AsNoTracking().Where(v => v.SlotId == slotId)
+            .Take(V8StoppedControlPlaneVerifier.MaxLinks + 1).ToArrayAsync(ct);
+        if (links.Length > V8StoppedControlPlaneVerifier.MaxLinks
+            || links.Count(v => !v.IsRevoked) != slotCount || slotCount > policy.MaxVolumes
+            || links.Any(v => v.IsRevoked && v.SignedEnvelope != null)) return false;
         var current = await ReadOwnAsync(recipientId, deploymentId, slotId, ct);
         if (current is null
             || !V8SlotSignatures.VerifyPolicy(current.Policy, current.PolicySignature, pin, signingPublicKey,
@@ -112,11 +117,79 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
             || !current.Policy.DerivationSalt.AsSpan().SequenceEqual(policy.DerivationSalt)
             || !current.SlotEncryptionPublicKey.AsSpan().SequenceEqual(proposed.SlotEncryptionPublicKey))
             return false;
+        if (!V8SlotPolicyHistoryCodec.VerifyRegistration(current, deploymentId, slotId, pin, signingPublicKey))
+            return false;
+        var history = db.Set<V8SlotPolicyHistoryRecord>();
+        var historySizes = await history.AsNoTracking().Select(h => new { h.SlotId, h.PolicyGeneration,
+            Bytes = h.Registration.Length, DigestBytes = h.PolicySha256.Length })
+            .Take(V8SlotPolicyHistoryCodec.MaxHistoryRecords + 1).ToArrayAsync(ct);
+        if (historySizes.Length > V8SlotPolicyHistoryCodec.MaxHistoryRecords
+            || historySizes.Any(h => h.Bytes is < 1 or > V8SlotPolicyHistoryCodec.MaxRecordBytes || h.DigestBytes != 32)
+            || historySizes.Sum(h => (long)h.Bytes) > V8SlotPolicyHistoryCodec.MaxTotalHistoryBytes
+            || historySizes.Any(h => h.SlotId == slotId && h.PolicyGeneration >= expectedGeneration)) return false;
+        var identities = new V8SigningIdentityRegistry(db);
+        var boundCurrent = new List<Guid>();
+        var historical = new Dictionary<int, V8ReceiverSlotRegistration>();
+        foreach (var link in links.Where(v => !v.IsRevoked))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (link.SignedEnvelope is not { Length: >= 1 and <= 65536 }) return false;
+            V8SignedOwnerAttachment? signed;
+            try { signed = JsonSerializer.Deserialize<V8SignedOwnerAttachment>(link.SignedEnvelope, HistoryEnvelopeJson); }
+            catch (JsonException) { return false; }
+            if (signed?.Attachment is not { } attachment || attachment.OwnerId != link.OwnerId
+                || attachment.RecipientId != recipientId || signed.Signature is not { Length: 3309 }
+                || attachment.SlotPolicySha256 is not { Length: 32 }
+                || !V8SlotGroupKeyEnvelope.HasSupportedShape(attachment.EncryptedKeyEnvelope)) return false;
+            int generation = link.PolicyGeneration ?? expectedGeneration;
+            if (generation < 1 || generation > expectedGeneration || attachment.PolicyGeneration != generation) return false;
+            if (!await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == deploymentId
+                    && v.VolumeId == link.VolumeId && v.OwnerId == link.OwnerId && !v.IsRetired
+                    && v.KeyEpoch == link.Epoch && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
+                    && v.CatalogRevision.HasValue && v.OwnerPasswordWrappedGroupKey != null, ct)) return false;
+            var owner = (await identities.ReadOwnAsync(deploymentId, link.OwnerId, ct))?.Card;
+            if (owner is null) return false;
+            V8ReceiverSlotRegistration? bound = current;
+            if (generation != expectedGeneration && !historical.TryGetValue(generation, out bound))
+            {
+                var previous = await history.AsNoTracking().SingleOrDefaultAsync(h => h.SlotId == slotId
+                    && h.PolicyGeneration == generation, ct);
+                if (previous is null) return false;
+                bound = V8SlotPolicyHistoryCodec.DecodeVerified(previous, deploymentId, slotId, generation,
+                    attachment.SlotPolicySha256, current, pin, signingPublicKey);
+                if (bound is null) return false;
+                historical.Add(generation, bound);
+            }
+            if (bound is null || !V8SlotSignatures.VerifyAttachment(bound.Policy, bound.PolicySignature, pin, signingPublicKey,
+                    attachment, signed.Signature, owner.SigningPublicKey, bound.SlotEncryptionPublicKey,
+                    deploymentId, slotId, link.VolumeId, link.Epoch, generation)) return false;
+            if (generation == expectedGeneration) boundCurrent.Add(link.VolumeId);
+        }
+        V8SlotPolicyHistoryRecord? retained = null;
+        if (boundCurrent.Count > 0)
+        {
+            retained = V8SlotPolicyHistoryCodec.EncodeVerified(current, deploymentId, slotId, pin, signingPublicKey);
+            if (historySizes.Length >= V8SlotPolicyHistoryCodec.MaxHistoryRecords
+                || historySizes.Sum(h => (long)h.Bytes) + retained.Registration.Length > V8SlotPolicyHistoryCodec.MaxTotalHistoryBytes)
+                return false;
+        }
+        // All prior attachments were checked against their exact bound signed
+        // policy. Only null legacy rows referring to the current generation are
+        // updated, and all updates roll back if the policy CAS cannot commit.
+        foreach (var volumeId in boundCurrent)
+        {
+            var live = db.Set<V8SlotVolume>().Where(v => v.SlotId == slotId && v.VolumeId == volumeId
+                && !v.IsRevoked && v.SignedEnvelope != null
+                && (v.PolicyGeneration == null || v.PolicyGeneration == expectedGeneration));
+            if (await live.ExecuteUpdateAsync(u => u.SetProperty(v => v.PolicyGeneration, (int?)expectedGeneration), ct) != 1)
+                return false;
+        }
         if (await row.ExecuteUpdateAsync(u => u.SetProperty(s => s.PolicyGeneration, policy.Generation)
             .SetProperty(s => s.PolicySignature, proposed.PolicySignature)
             .SetProperty(s => s.MaxVolumes, policy.MaxVolumes), ct) != 1)
             return false;
         await db.Set<V8SlotAllowedOwner>().Where(o => o.SlotId == slotId).ExecuteDeleteAsync(ct);
+        if (retained is not null) db.Add(retained);
         db.AddRange(proposed.UserSet.Select(e => new V8SlotAllowedOwner
         {
             SlotId = slotId, OwnerId = e.UserId,
@@ -130,6 +203,9 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
         }
         finally { db.ChangeTracker.Clear(); }
     }
+
+    private static readonly JsonSerializerOptions HistoryEnvelopeJson = new()
+    { MaxDepth = 8, AllowDuplicateProperties = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
 
     internal Task<bool> ExistsOwnAsync(string recipientId, Guid deploymentId, Guid slotId, CancellationToken ct) =>
         OwnSlots(recipientId, deploymentId).AnyAsync(s => s.SlotId == slotId, ct);
@@ -213,7 +289,7 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
         var link = new V8SlotVolume
         {
             SlotId = slotId, VolumeId = volumeId, OwnerId = authenticatedOwnerId,
-            Epoch = epoch, SignedEnvelope = (byte[])signedEnvelope.Clone(),
+            Epoch = epoch, PolicyGeneration = policyGeneration, SignedEnvelope = (byte[])signedEnvelope.Clone(),
         };
         db.Add(link);
         try
@@ -311,6 +387,77 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
             .Select(f => new V8ReceivedFileHint(f.FileId, f.Generation)).ToArrayAsync(ct);
         return new(rows.Take(limit).ToArray(),
             rows.Length > limit && offset + limit <= MaxFileHintOffset ? offset + limit : null);
+    }
+
+    // Read only the signed policy actually bound to this live recipient grant.
+    // The same snapshot includes authority, both enrolled identities, current
+    // immutable slot key, envelope, and the exact historical policy (if any).
+    internal Task<V8ReceiverSlotRegistration?> ReadBoundReceivedPolicyAsync(Guid deploymentId,
+        string recipientId, Guid slotId, Guid volumeId, int expectedEpoch, CancellationToken ct)
+        => V8DeltaCommittedStore.InReadSnapshotAsync<V8ReceiverSlotRegistration?>(db, async () =>
+        {
+            RequireIdentity(recipientId);
+            if (deploymentId == Guid.Empty || slotId == Guid.Empty || volumeId == Guid.Empty || expectedEpoch < 1) return null;
+            var grant = await ReadableReceivedAttachments(deploymentId, recipientId, slotId)
+                .Where(v => v.VolumeId == volumeId && v.Epoch == expectedEpoch
+                    && v.SignedEnvelope!.Length <= 65536).SingleOrDefaultAsync(ct);
+            if (grant?.SignedEnvelope is not { Length: >= 1 and <= 65536 }) return null;
+            var current = await ReadOwnAsync(recipientId, deploymentId, slotId, ct);
+            var identities = new V8SigningIdentityRegistry(db);
+            var recipient = (await identities.ReadOwnAsync(deploymentId, recipientId, ct))?.Card;
+            var owner = (await identities.ReadOwnAsync(deploymentId, grant.OwnerId, ct))?.Card;
+            if (recipient is null || owner is null || current is null) return null;
+            var pin = new V8SlotSignerPin(recipient.UserId, recipient.Fingerprint);
+            if (!V8SlotPolicyHistoryCodec.VerifyRegistration(current, deploymentId, slotId, pin, recipient.SigningPublicKey)) return null;
+            V8SignedOwnerAttachment? signed;
+            try { signed = JsonSerializer.Deserialize<V8SignedOwnerAttachment>(grant.SignedEnvelope, HistoryEnvelopeJson); }
+            catch (JsonException) { return null; }
+            if (signed?.Attachment is not { } attachment || attachment.OwnerId != grant.OwnerId
+                || attachment.RecipientId != recipientId || signed.Signature is not { Length: 3309 }
+                || attachment.SlotPolicySha256 is not { Length: 32 }
+                || !V8SlotGroupKeyEnvelope.HasSupportedShape(attachment.EncryptedKeyEnvelope)) return null;
+            int generation = grant.PolicyGeneration ?? current.Policy.Generation;
+            if (generation < 1 || generation > current.Policy.Generation || generation != attachment.PolicyGeneration) return null;
+            V8ReceiverSlotRegistration? bound = current;
+            if (generation < current.Policy.Generation)
+            {
+                var history = await db.Set<V8SlotPolicyHistoryRecord>().AsNoTracking().Where(h => h.SlotId == slotId
+                    && h.PolicyGeneration == generation && h.Registration.Length <= V8SlotPolicyHistoryCodec.MaxRecordBytes
+                    && h.PolicySha256.Length == 32).SingleOrDefaultAsync(ct);
+                if (history is null) return null;
+                bound = V8SlotPolicyHistoryCodec.DecodeVerified(history, deploymentId, slotId, generation,
+                    attachment.SlotPolicySha256, current, pin, recipient.SigningPublicKey);
+            }
+            if (bound is null || !V8SlotSignatures.VerifyAttachment(bound.Policy, bound.PolicySignature, pin, recipient.SigningPublicKey,
+                    attachment, signed.Signature, owner.SigningPublicKey, bound.SlotEncryptionPublicKey,
+                    deploymentId, slotId, volumeId, expectedEpoch, generation)) return null;
+            return bound;
+        }, ct);
+
+    // An edit changes future admission, not the meaning of a completed
+    // attachment. Historical retry is strictly a read-only, exact-match
+    // observation of an already committed live grant. It can never reserve
+    // quota, insert a row, reattach a revoked grant, or admit an old roster.
+    internal Task<V8AttachResult> ReplayHistoricalAttachmentAsync(Guid deploymentId, string ownerId,
+        string recipientId, Guid slotId, Guid volumeId, int epoch, int generation, byte[] exactEnvelope, CancellationToken ct)
+    {
+        if (standard is null || generation < 1 || epoch < 1 || exactEnvelope is not { Length: >= 1 and <= 65536 })
+            return Task.FromResult(V8AttachResult.Denied);
+        return V8DeltaCommittedStore.InReadSnapshotAsync(db, async () =>
+        {
+            var current = await ReadOwnAsync(recipientId, deploymentId, slotId, ct);
+            if (current is null || generation >= current.Policy.Generation) return V8AttachResult.Denied;
+            var grant = await ReadableReceivedAttachments(deploymentId, recipientId, slotId)
+                .Where(v => v.VolumeId == volumeId && v.OwnerId == ownerId && v.Epoch == epoch
+                    && v.PolicyGeneration == generation && v.SignedEnvelope!.Length <= 65536).SingleOrDefaultAsync(ct);
+            if (grant?.SignedEnvelope is not { Length: >= 1 and <= 65536 }
+                || !CryptographicOperations.FixedTimeEquals(grant.SignedEnvelope, exactEnvelope))
+                return V8AttachResult.Denied;
+            // Same consistent snapshot revalidates both identities, canonical
+            // owner/epoch, retained signed policy, immutable KEM and envelope.
+            var bound = await ReadBoundReceivedPolicyAsync(deploymentId, recipientId, slotId, volumeId, epoch, ct);
+            return bound?.Policy.Generation == generation ? V8AttachResult.AlreadyAttached : V8AttachResult.Denied;
+        }, ct);
     }
 
     internal async Task<byte[]?> ReadEnvelopeAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,

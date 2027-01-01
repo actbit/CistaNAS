@@ -9,7 +9,8 @@ using Npgsql;
 namespace CistaNAS.Web.Services.V8;
 
 /// <summary>Offline PG/S3 admission operator. Never starts an HTTP host, migrates a
-/// DB, runs pg_restore, stops processes, removes a marker, or deletes retained data.
+/// DB except for the explicit one-version stopped slot-history upgrade, never
+/// runs pg_restore, stops processes, removes a marker, or deletes retained data.
 /// Credentials come from environment/configured AWS credential chain, not arguments.
 /// Independent restoration and stopped/drained provider I/O are operator assertions.</summary>
 internal static class V8PostgreSqlWriterOperatorCommand
@@ -17,24 +18,31 @@ internal static class V8PostgreSqlWriterOperatorCommand
     internal const string Prepare = "--v8-prepare-stopped-postgresql-writer";
     internal const string Inspect = "--v8-inspect-stopped-postgresql-writer";
     internal const string Close = "--v8-close-stopped-postgresql-writer";
+    internal const string UpgradeSlotHistory = "--v8-upgrade-stopped-postgresql-slot-history";
+    internal const string ResumeSlotHistory = "--v8-resume-stopped-postgresql-slot-history";
+    private const string UpgradeIntent = "--upgrade-intent";
     private const string Stop = "--confirm-all-writers-stopped-and-drained";
     private const string Retain = "--confirm-source-retained", Restored = "--confirm-retained-db-restored-from-dump";
     private const string Compatible = "--qualify-compatible-s3";
     private const string Bytes = "--max-ciphertext-bytes", Seconds = "--verification-timeout-seconds";
     private const string WriterId = "--expected-writer-id", Revision = "--expected-revision";
     private const string Pair = "--retained-pair", Cuts = "--cuts-json", PriorCuts = "--prior-cuts-json";
-    internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close;
+    internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close or UpgradeSlotHistory or ResumeSlotHistory;
 
     internal static async Task<int> RunAsync(string[] args)
     {
         if (args.Length == 0 || !IsCommand(args[0])) return Refuse("InvalidArguments", 2);
         string action = args[0];
-        string[] required = action == Inspect ? [] : action == Prepare ? [Pair, Cuts] : [Pair, Cuts, WriterId, Revision];
+        bool upgrade = action is UpgradeSlotHistory or ResumeSlotHistory;
+        string[] required = action == Inspect ? [] : action == Prepare ? [Pair, Cuts] :
+            upgrade ? [Pair, Cuts, UpgradeIntent] : [Pair, Cuts, WriterId, Revision];
         if (args is [_, "--help"])
         {
             Console.WriteLine($"{action} {string.Join(" ", required.Select(f => f + " <value>"))} {Stop}" +
                 (action == Inspect ? "" : $" {Retain} {Restored} [{Compatible}] [{Bytes} <bytes> {Seconds} <seconds>]" + (action == Close ? $" [{PriorCuts} <absolute-path>]" : "")));
             Console.WriteLine("Configure target CistaNas__Database__Provider=postgresql, CistaNas__Database__ConnectionString and CistaNas__Storage__Provider=s3, BucketOrContainer, PathPrefix, RegionOrConnectionString, EndpointOverride, EnableImmutableCreate. Use AWS credential chain. Retained connection: CISTANAS_V8_RETAINED_PG_CONNECTION. Never pass credentials on the command line.");
+            if (upgrade)
+                Console.WriteLine("Independently restore the exact old closed dump into three separate PostgreSQL databases. In addition to CISTANAS_V8_RETAINED_PG_CONNECTION use CISTANAS_V8_UPGRADE_CANDIDATE_PG_CONNECTION and CISTANAS_V8_UPGRADE_PROJECTION_PG_CONNECTION. The commands require retained delta history and an independent intent path outside the retained pair. Initial upgrade requires an absent intent; explicit recovery requires the exact existing v2 intent and fresh independent old-schema restores. No writer starts.");
             return 0;
         }
         var fields = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -50,7 +58,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
         }
         if (!flags.Contains(Stop) || action != Inspect && (!flags.Contains(Retain) || !flags.Contains(Restored)))
             return Refuse("OperatorStopDrainRetentionOrRestoreNotConfirmed", 3);
-        if (required.Any(k => !fields.ContainsKey(k)) || required.Where(k => k is Pair or Cuts).Any(k => !Path.IsPathFullyQualified(fields[k]))
+        if (required.Any(k => !fields.ContainsKey(k)) || required.Where(k => k is Pair or Cuts or UpgradeIntent).Any(k => !Path.IsPathFullyQualified(fields[k]))
             || fields.TryGetValue(PriorCuts, out var priorFile) && !Path.IsPathFullyQualified(priorFile))
             return Refuse("InvalidArguments", 2);
         Guid writer = Guid.Empty, revision = Guid.Empty;
@@ -122,6 +130,20 @@ internal static class V8PostgreSqlWriterOperatorCommand
             var retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory)));
             if (mixed is not null)
                 mixed = mixed with { Retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, "legacy-objects"))) };
+            if (upgrade)
+            {
+                if (!options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs
+                    || V8NormalReadAdmission.Within(fields[UpgradeIntent], pair))
+                    return Refuse("ExactRetainedPairAndIndependentUpgradeIntentRequired", 3);
+                await using var upgradedDb = Open(Environment.GetEnvironmentVariable("CISTANAS_V8_UPGRADE_CANDIDATE_PG_CONNECTION"));
+                await using var projectionDb = Open(Environment.GetEnvironmentVariable("CISTANAS_V8_UPGRADE_PROJECTION_PG_CONNECTION"));
+                var history = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair,V8RetainedDeltaHistorySupplement.ObjectsDirectory)));
+                await V8PostgreSqlWriterAdmission.UpgradeSlotHistoryClosedAsync(db,candidate,retainedDb,upgradedDb,projectionDb,
+                    retained,history,cuts,fields[UpgradeIntent],true,budget,flags.Contains(Compatible),mixed,cancel.Token,resumeExactIntent: action == ResumeSlotHistory);
+                Console.WriteLine(JsonSerializer.Serialize(new { upgraded = true, resumed = action == ResumeSlotHistory, closed = true, volumes = cuts.Count,
+                    ordinaryWriterStarted = false, retainedSourceUnchanged = true }));
+                return 0;
+            }
             if (action == Prepare)
                 await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(retainedDb, retained, db, candidate, cuts, true, budget,
                     cancel.Token, flags.Contains(Compatible), options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs, mixed);

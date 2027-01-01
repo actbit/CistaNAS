@@ -42,6 +42,15 @@ public sealed class V8VolumeSlotRecord
             entity.HasOne<V8VolumeSlotRecord>().WithMany(s => s.AllowedOwners)
                 .HasForeignKey(o => o.SlotId).OnDelete(DeleteBehavior.Cascade);
         });
+        builder.Entity<V8SlotPolicyHistoryRecord>(entity =>
+        {
+            entity.ToTable("V8SlotPolicyHistory");
+            entity.HasKey(p => new { p.SlotId, p.PolicyGeneration });
+            entity.Property(p => p.PolicySha256).HasMaxLength(32).IsRequired();
+            entity.Property(p => p.Registration).HasMaxLength(384 * 1024).IsRequired();
+            entity.HasOne<V8VolumeSlotRecord>().WithMany()
+                .HasForeignKey(p => p.SlotId).OnDelete(DeleteBehavior.Restrict);
+        });
         builder.Entity<V8SlotVolume>(entity =>
         {
             entity.ToTable("V8SlotVolumes");
@@ -70,4 +79,18 @@ public sealed class V8SlotVolume
     public int Epoch { get; set; }
     public byte[]? SignedEnvelope { get; set; }
     public bool IsRevoked { get; set; }
+    // Null identifies a pre-history grant. It may be promoted only under the
+    // same claim lock, after verifying its signed envelope against the current policy.
+    public int? PolicyGeneration { get; set; }
+}
+
+
+// Immutable public registration for an earlier policy used by retained grants.
+// New delivery must never authorize against this table.
+public sealed class V8SlotPolicyHistoryRecord
+{
+    public Guid SlotId { get; set; }
+    public int PolicyGeneration { get; set; }
+    public required byte[] PolicySha256 { get; set; }
+    public required byte[] Registration { get; set; }
 }

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V7;
@@ -211,6 +212,35 @@ public sealed partial class CistaNasV8SigningIdentityClient
         RequireReceiverSlotShape(registration);
         RequireVerifiedSlot(registration, scope, slotId);
         return registration;
+    }
+
+    // A historic registration is useful only for the selected live grant.
+    // Independently verify both registrations and immutable KEM material; the
+    // caller must still verify the signed envelope against its independent owner pin.
+    internal async Task<V8ReceiverSlotRegistration?> ReadBoundReceivedPolicyAsync(V8ReceiverSlotsSession scope,
+        Guid volumeId, int epoch, V8ReceiverSlotRegistration current, CancellationToken ct)
+    {
+        RequireReceiverScope(scope);
+        var slot = CaptureReceiverSlot(current);
+        RequireVerifiedSlot(slot, scope, slot.Policy.SlotId);
+        if (volumeId == Guid.Empty || epoch < 1) throw new ArgumentException("Exact received volume and epoch required.");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get,
+            $"{ReceiverSlotsPath}/{slot.Policy.SlotId:D}/volumes/{volumeId:D}/bound-policy?epoch={epoch.ToString(CultureInfo.InvariantCulture)}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+        var bound = await ReadReceiverJsonAsync<V8ReceiverSlotRegistration>(response, ReceiverSlotBodyLimit, deadline.Token).ConfigureAwait(false);
+        RequireReceiverSlotShape(bound);
+        RequireVerifiedSlot(bound, scope, slot.Policy.SlotId);
+        if (bound.Policy.Generation > slot.Policy.Generation
+            || bound.Policy.DerivationVersion != slot.Policy.DerivationVersion
+            || !bound.Policy.DerivationSalt.AsSpan().SequenceEqual(slot.Policy.DerivationSalt)
+            || !bound.SlotEncryptionPublicKey.AsSpan().SequenceEqual(slot.SlotEncryptionPublicKey)
+            || (bound.Policy.Generation == slot.Policy.Generation
+                && !CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(bound.Policy), V8SlotSignatures.GetPolicyDigest(slot.Policy))))
+            throw new InvalidDataException("The bound receiver policy disagrees with the current slot.");
+        return bound;
     }
 
     private void RequireReceiverScope(V8ReceiverSlotsSession scope)

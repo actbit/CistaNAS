@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Services.V8;
 /// requires a newly captured independent DB/object/history pair and exact
 /// source V7/legacy and V8 inventory equality. No physical deletion, credit, active recovery,
 /// upgrade of unrelated roots, or ordinary-host activation here.</summary>
-internal static class V8StandardLocalVerifiedLifecycle
+internal static partial class V8StandardLocalVerifiedLifecycle
 {
     private sealed record ObjectDigest(string Key, long Bytes, string Sha256);
     private sealed record Cut(string Owners, string Digest, string Logical, ObjectDigest[] Inventory,
@@ -27,7 +27,7 @@ internal static class V8StandardLocalVerifiedLifecycle
         await claim.Drain.StopAndDrainAsync(ct);
         string location = await V8StandardLocalEmptyLifecycle.RequireContextAsync(layout, legacy, objects, db, ct);
         var cuts = Freeze(supplied, claim.Active.DeploymentId);
-        if (claim.Active.WriterId is null || claim.Active.StorageIdentitySha256 != location)
+        if (claim.Active.WriterId is null || V8SlotHistoryMaintenance.IsWriter(claim.Active.WriterId) || claim.Active.StorageIdentitySha256 != location)
             throw new InvalidDataException("Exact active local binding required.");
         string backup = RequireNewPair(layout, newIndependentPair);
         V8LocalWriterAdmissionRecord next;
@@ -215,7 +215,7 @@ internal static class V8StandardLocalVerifiedLifecycle
     {
         if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Transaction required.");
         var active = context.Claim.Active;
-        if (active.WriterId is null || context.MaximumVolumes <= context.PriorCuts.Count
+        if (active.WriterId is null || V8SlotHistoryMaintenance.IsWriter(active.WriterId) || context.MaximumVolumes <= context.PriorCuts.Count
             || context.MaximumVolumes > V8QuiescedLocalPair.MaxPairedVolumes
             || OwnerSetDigest(context.PriorCuts, active.DeploymentId) != active.VerifiedOwnerSetSha256
             || !context.PriorCuts.Any(c => c.IndependentlyPinnedOwner == pin))
@@ -242,13 +242,19 @@ internal static class V8StandardLocalVerifiedLifecycle
         return cuts;
     }
 
-    private static async Task<Cut> VerifyAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider storage,
+    private static Task<Cut> VerifyAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider storage,
         V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
+        => VerifyDatabaseAsync(layout, storage, layout.DatabasePath, cuts, budget, ct);
+
+    // Ordinary verification always reads the live DB path. Only the explicit
+    // stopped schema transition may verify a staged migrated candidate instead.
+    private static async Task<Cut> VerifyDatabaseAsync(V8StandardLocalStorageLayout layout, LocalStorageProvider storage,
+        string database, V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(budget.PerVerificationTimeout);
         var stop = deadline.Token;
-        string database = layout.DatabasePath, objectRoot = layout.V8Root;
+        string objectRoot = layout.V8Root;
         string logical = await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(database, stop);
         await using var db = V8LocalWriterAdmission.OpenDatabase(database, readOnly: true);
         if (!(await db.Database.GetAppliedMigrationsAsync(stop)).SequenceEqual(db.Database.GetMigrations()))
@@ -291,11 +297,15 @@ internal static class V8StandardLocalVerifiedLifecycle
         if (logical != await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(database, stop))
             throw new InvalidDataException("The logical stopped database changed.");
         string owners = OwnerSetDigest(cuts, cuts[0].Expected.DeploymentId);
-        string digest = Digest(new { Format = "standard-local-mixed-cut-v2", Owners = owners, Logical = logical, Inventory = inventory, LegacyInventory = legacyInventory,
-            Volumes = reports.Select(r => new { r.Expected, r.Report.CatalogRevision, r.Report.Files, r.Report.CompletedReceipts,
-                r.Report.Objects, r.Report.CiphertextBytes, r.Report.ReferencedCiphertextSetSha256 }) });
+        string digest = CutDigest(owners, logical, inventory, legacyInventory, reports);
         return new(owners, digest, logical, inventory, reports.ToArray(), legacyInventory);
     }
+
+    private static string CutDigest(string owners, string logical, ObjectDigest[] inventory,
+        V8StandardLocalLegacySnapshot.Entry[] legacyInventory, IEnumerable<V8QuiescedLocalPair.VolumeReport> reports)
+        => Digest(new { Format = "standard-local-mixed-cut-v2", Owners = owners, Logical = logical, Inventory = inventory, LegacyInventory = legacyInventory,
+            Volumes = reports.Select(r => new { r.Expected, r.Report.CatalogRevision, r.Report.Files, r.Report.CompletedReceipts,
+                r.Report.Objects, r.Report.CiphertextBytes, r.Report.ReferencedCiphertextSetSha256 }) });
 
     private static string Digest<T>(T data) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(data)));
 

@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Services.V8;
 /// <summary>Stopped, independently verified PostgreSQL/provider writer admission.
 /// This is an internal qualification primitive, not an ordinary Program activation.
 /// The caller establishes external stop and retention; partial claims are never reset.</summary>
-internal static class V8PostgreSqlWriterAdmission
+internal static partial class V8PostgreSqlWriterAdmission
 {
     private const string Version = "v8-postgresql-writer-v1";
     internal sealed record State(Guid DeploymentId, string StorageIdentitySha256, string VerifiedOwnerSetSha256,
@@ -19,6 +19,8 @@ internal static class V8PostgreSqlWriterAdmission
     internal sealed record Claim(State Active, V8SequentialWriterDrain Drain);
     private sealed record DbIdentity(string Name, string Oid);
     private sealed record Cut(string Owners, string Digest, long CiphertextBytes);
+    private sealed record DetailedCut(Cut Cut, string Logical, V8QuiescedLocalPair.VolumeReport[] Reports,
+        V8MixedLegacyCutVerifier.Cut? Legacy);
 
     internal static async Task PrepareStoppedAsync(AppDbContext retainedDb, IStorageProvider retained,
         AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
@@ -99,7 +101,7 @@ internal static class V8PostgreSqlWriterAdmission
         var active = claim.Active;
         IStorageProvider? retainedLegacy = mixed?.RequireRetained(storage, freshBackup);
         string identity = await IndependentlyLocatedAsync(freshBackupDb, freshBackup, db, storage, ct, mixed);
-        if (active.WriterId is null || active.StorageIdentitySha256 != identity || active.DeploymentId != cuts[0].Expected.DeploymentId
+        if (active.WriterId is null || V8SlotHistoryMaintenance.IsWriter(active.WriterId) || active.StorageIdentitySha256 != identity || active.DeploymentId != cuts[0].Expected.DeploymentId
             || !await BothAsync(db, storage, active, ct, mixed)
             // The new retained dump must contain the exact active DB claim;
             // its separate object set contains no writer marker.
@@ -262,6 +264,11 @@ internal static class V8PostgreSqlWriterAdmission
     private static async Task<Cut> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct, bool requireSignedVolumeCreationProofs,
         IStorageProvider? legacy = null, V8PairVerificationBudget? legacyBudget = null)
+        => (await VerifyDetailedAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs, legacy, legacyBudget)).Cut;
+
+    private static async Task<DetailedCut> VerifyDetailedAsync(AppDbContext db, IStorageProvider storage,
+        V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct, bool requireSignedVolumeCreationProofs,
+        IStorageProvider? legacy = null, V8PairVerificationBudget? legacyBudget = null)
     {
         if (!(await db.Database.GetAppliedMigrationsAsync(ct)).SequenceEqual(db.Database.GetMigrations()))
             throw new InvalidDataException("Current PostgreSQL V8 schema required.");
@@ -286,6 +293,15 @@ internal static class V8PostgreSqlWriterAdmission
         if (logical != await V8PostgreSqlLogicalCut.ComputeAsync(db, ct))
             throw new InvalidDataException("PostgreSQL logical cut changed during stopped verification.");
         string owners = OwnerSetDigest(cuts);
+        V8MixedLegacyCutVerifier.Cut? legacyCut = null;
+        if (legacy is not null) legacyCut = await V8MixedLegacyCutVerifier.ComputeAsync(db, legacy, true,
+                legacyBudget ?? throw new InvalidDataException("Explicit mixed legacy verification budget required."), ct);
+        return new(new(owners, CutDigest(owners, logical, reports, legacyCut), bytes), logical, reports.ToArray(), legacyCut);
+    }
+
+    private static string CutDigest(string owners, string logical, IEnumerable<V8QuiescedLocalPair.VolumeReport> reports,
+        V8MixedLegacyCutVerifier.Cut? legacyCut)
+    {
         string digest = Digest(JsonSerializer.SerializeToUtf8Bytes(new
         {
             Format = Version, Owners = owners, Logical = logical,
@@ -293,13 +309,9 @@ internal static class V8PostgreSqlWriterAdmission
                 r.Report.CompletedReceipts, r.Report.Objects, r.Report.CiphertextBytes,
                 r.Report.ReferencedCiphertextSetSha256 }).ToArray(),
         }));
-        if (legacy is not null)
-        {
-            var legacyCut = await V8MixedLegacyCutVerifier.ComputeAsync(db, legacy, true,
-                legacyBudget ?? throw new InvalidDataException("Explicit mixed legacy verification budget required."), ct);
+        if (legacyCut is not null)
             digest = Digest(JsonSerializer.SerializeToUtf8Bytes(new { Format = "v8-postgresql-mixed-cut-v1", V8 = digest, Legacy = legacyCut }));
-        }
-        return new(owners, digest, bytes);
+        return digest;
     }
 
     internal static string OwnerSetDigest(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
