@@ -47,6 +47,17 @@ public static class DatabaseInitializer
             return;
         }
 
+        // SQLite の EF migration lock はプロセス強制終了を跨いで残る場合がある。
+        // 別プロセスの進行中の migration と中断後の残存 lock はここでは区別できない。
+        // どちらも通常起動を拒否し、lock の削除や時間だけに基づく再開は行わない。
+        // EF 自身の migration lock による同時実行制御は変更しない。
+        if (await HasSqliteMigrationLockAsync(db, ct))
+            throw new InvalidOperationException(
+                "SQLITE_MIGRATION_LOCK_PRESENT: SQLite のマイグレーションロックが残っています。"
+                + "進行中または中断された移行があるため起動を中止しました。"
+                + "書き込みを停止し、DB とストレージの整合したバックアップを確認してから管理者が復旧してください。"
+                + "ロックは自動削除していません。");
+
         // レガシー EnsureCreated 由来の DB をベースライン登録
         if (!await history.ExistsAsync(ct) && await HasApplicationTableAsync(db, providerName, ct))
         {
@@ -61,6 +72,25 @@ public static class DatabaseInitializer
         }
 
         await db.Database.MigrateAsync(ct);
+    }
+
+    private static async Task<bool> HasSqliteMigrationLockAsync(AppDbContext db, CancellationToken ct)
+    {
+        var connection = db.Database.GetDbConnection();
+        bool wasClosed = connection.State != ConnectionState.Open;
+        if (wasClosed) await connection.OpenAsync(ct);
+        try
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsLock'";
+            if (Convert.ToInt64(await command.ExecuteScalarAsync(ct)) == 0) return false;
+            command.CommandText = "SELECT EXISTS (SELECT 1 FROM \"__EFMigrationsLock\")";
+            return Convert.ToInt64(await command.ExecuteScalarAsync(ct)) != 0;
+        }
+        finally
+        {
+            if (wasClosed) await connection.CloseAsync();
+        }
     }
 
     private static async Task InitializePostgreSqlDbAsync(
