@@ -133,6 +133,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries, bool riskRandom)
     {
+        string? crashMode = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R264_MODE");
+        if (crashMode is not null)
+        {
+            Assert.True(mixed && !riskBoundaries && !riskRandom
+                && (crashMode is "crash" or "reopen")
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+        }
         bool auditProfile = mixed && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R272_PROFILE_AUDIT") == "1";
         if (auditProfile)
         {
@@ -149,6 +157,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         string letter = Enumerable.Range('T', 'Z' - 'T' + 1).Reverse()
             .Select(c => ((char)c).ToString()).First(c => !occupied.Contains(c));
+        if (crashMode == "reopen")
+        {
+            string exactLetter = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R264_DRIVE") ?? "";
+            Assert.True(exactLetter.Length == 1 && exactLetter[0] is >= 'T' and <= 'Z' && !occupied.Contains(exactLetter));
+            letter = exactLetter;
+        }
         string mount = letter + @":\";
         Assert.False(Directory.Exists(mount));
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is { } legacy)
@@ -211,6 +225,60 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             fixture.Patch.CopyTo(expected, 0);
             fixture.Patch.CopyTo(expected, fixture.Offset);
             Assert.Equal(fixture.ExpectedSha, SHA256.HashData(expected));
+            if (crashMode is not null)
+            {
+                // Read the already committed G3 through the actual normal app
+                // mount; no sacrificial writes or real user files.
+                expected[12345] = 0x55; expected[16 * 1048576 + 7] = 0x77;
+                string expectedG3 = Convert.ToHexString(SHA256.HashData(expected));
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
+                    window.FindControl<TextBox>("DriveLetter")!.Text = letter + ":";
+                    window.FindControl<TextBox>("DriveVolumePassword")!.Text = Encoding.UTF8.GetString(fixture.VolumePassword);
+                    window.FindControl<TextBox>("DriveCommunicationPassword")!.Text = Encoding.UTF8.GetString(fixture.CommunicationPassword);
+                    Click(window, "MountDrive");
+                });
+                await WaitAsync("R264 actual signed native mount", () =>
+                    window!.FindControl<SelectableTextBlock>("DriveMountStatus")!.Text?.StartsWith("読み書き:", StringComparison.Ordinal) == true);
+                Assert.Equal("CistaNAS V8", new DriveInfo(letter).VolumeLabel);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    Assert.True(string.IsNullOrEmpty(window!.FindControl<TextBox>("DriveVolumePassword")!.Text));
+                    Assert.True(string.IsNullOrEmpty(window.FindControl<TextBox>("DriveCommunicationPassword")!.Text));
+                });
+                await using (var file = File.OpenRead(path))
+                {
+                    Assert.Equal(fixture.Size, file.Length);
+                    Assert.Equal(expectedG3, Convert.ToHexString(await SHA256.HashDataAsync(file, fixture.Stop)));
+                }
+                if (crashMode == "crash")
+                {
+                    string readyPath = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R264_READY") ?? "";
+                    Assert.True(Path.IsPathFullyQualified(readyPath)
+                        && Path.GetFileName(readyPath) == "ready.json"
+                        && Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(readyPath)!)
+                            .Equals(Path.TrimEndingDirectorySeparator(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase)
+                        && !File.Exists(readyPath));
+                    string staging = readyPath + ".tmp";
+                    using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] marker = JsonSerializer.SerializeToUtf8Bytes(new { Pid = Environment.ProcessId, Letter = letter, Sha = expectedG3 });
+                        stream.Write(marker); stream.Flush(flushToDisk: true);
+                    }
+                    File.Move(staging, readyPath);
+                    await Task.Delay(Timeout.InfiniteTimeSpan, fixture.Stop);
+                    throw new IOException("Expected isolated parent to terminate the dedicated child.");
+                }
+                Task? crashSignout = null;
+                await Dispatcher.UIThread.InvokeAsync(() => { crashSignout = model!.LogoutCommand.ExecuteAsync(null); });
+                await crashSignout!;
+                await WaitAsync("R264 normal reopened logout", () => !window!.IsVisible && !model!.IsLoggedIn
+                    && !model.IsBusy && model.CurrentV8OwnerSession is null && string.IsNullOrEmpty(model.Password));
+                await WaitDetachedAsync(fixture.Stop);
+                Console.WriteLine($"V8_R264_WINDOWS_REOPEN_G3_FULL_SHA={expectedG3} SAME_DRIVE DETACHED_LOGOUT");
+                return;
+            }
             for (int iteration = 0; iteration < 3; iteration++)
             {
                 if (iteration == 2) await LoginAsync();
