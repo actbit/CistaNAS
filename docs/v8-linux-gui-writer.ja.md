@@ -9,3 +9,7 @@
 - CI は独立した生成 TLS 証明書の実 Program を用いて、所有ボリューム画面から実 Linux マウント、9 MiB G4 ランダム書き込み、解除・再接続、ログアウト解除、独立復元の全 SHA を検証する。実行前のローカルビルドのみを実マウント証明としない。
 
 WebDAV、Windows Dokan、macFUSE、その他クライアント及び V8 の既定化は別の検証対象。
+
+## 現行実試験
+
+実 FUSE 読み書き・再マウント・独立復元に加え、Windows 実 Dokan の資格確認も個別に進んでいます。[現行状況](v8-current-status.ja.md) を参照してください。macFUSE は保留、WebDAV E2EE は対象外。

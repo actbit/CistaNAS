@@ -1,5 +1,7 @@
 # V8 bounded random replacement (private candidate)
 
+> **Scope:** This document records the primitive or earlier restricted profile, not the current product-wide capability. Later verified normal HTTPS writing, signed namespace operations and client mounts are described in [current V8 status (Japanese)](v8-current-status.ja.md). The safety constraints for this primitive remain applicable.
+
 This first general-write step extends the existing explicitly authorized, exact-next-generation
 private localhost FUSE writer. The ordinary signed read path and server publication format are
 unchanged. The new path is opt-in and does not activate normal production mounts.

@@ -1,5 +1,7 @@
 # V8 bounded differential manifest (private integration stage)
 
+> **Scope:** This document records the primitive or earlier restricted profile, not the current product-wide capability. Later verified normal HTTPS writing, signed namespace operations and client mounts are described in [current V8 status (Japanese)](v8-current-status.ja.md). The safety constraints for this primitive remain applicable.
+
 This stage introduces immutable per-chunk references for one named file's
 consecutive transitions originating at generation 2. It provides an explicitly bound private HTTPS writer for one existing owner
 file. It does not register it in normal Program, change the default protocol,
