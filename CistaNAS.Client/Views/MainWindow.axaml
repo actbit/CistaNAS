@@ -21,10 +21,10 @@
             <!-- セットアップ -->
             <StackPanel IsVisible="{Binding !HasUsers}" Spacing="8" Margin="0,8,0,0">
                 <TextBlock Text="初期セットアップ" FontSize="16" FontWeight="SemiBold"/>
-                <TextBox Text="{Binding SetupUsername}" PlaceholderText="ユーザー名" />
-                <TextBox Text="{Binding SetupPassword}" PlaceholderText="パスワード" PasswordChar="*" />
-                <TextBox Text="{Binding SetupConfirmPassword}" PlaceholderText="パスワード（確認）" PasswordChar="*" />
-                <Button Content="セットアップ" Command="{Binding SetupCommand}"
+                <TextBox x:Name="MainSetupUsername" Text="{Binding SetupUsername}" PlaceholderText="ユーザー名" />
+                <TextBox x:Name="MainSetupPassword" Text="{Binding SetupPassword}" PlaceholderText="パスワード" PasswordChar="*" IsUndoEnabled="False" />
+                <TextBox x:Name="MainSetupConfirmPassword" Text="{Binding SetupConfirmPassword}" PlaceholderText="パスワード（確認）" PasswordChar="*" IsUndoEnabled="False" />
+                <Button x:Name="MainSetup" Content="セットアップ" Command="{Binding SetupCommand}"
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
                         IsEnabled="{Binding !IsBusy}" />
             </StackPanel>
@@ -33,7 +33,7 @@
             <StackPanel IsVisible="{Binding HasUsers}" Spacing="8" Margin="0,8,0,0">
                 <TextBlock Text="ログイン" FontSize="16" FontWeight="SemiBold"/>
                 <TextBox x:Name="MainUsername" Text="{Binding Username}" PlaceholderText="ユーザー名" />
-                <TextBox x:Name="MainPassword" Text="{Binding Password}" PlaceholderText="パスワード" PasswordChar="*" />
+                <TextBox x:Name="MainPassword" Text="{Binding Password}" PlaceholderText="パスワード" PasswordChar="*" IsUndoEnabled="False" />
                 <Button x:Name="MainLogin" Content="ログイン" Command="{Binding LoginCommand}"
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
                         IsEnabled="{Binding !IsBusy}" />
@@ -63,10 +63,15 @@
                             <TextBlock x:Name="MainV8VolumeHome" Text="V8 ボリューム" FontSize="20" FontWeight="SemiBold"
                                        IsVisible="{Binding IsV8LimitedControlPlane}" />
                             <TextBlock Text="所有ボリュームまたは受信ボリュームを選び、利用可能な操作を行います。"
-                                       TextWrapping="Wrap" IsVisible="{Binding IsV8LimitedControlPlane}" />
+                                       TextWrapping="Wrap" IsVisible="{Binding IsV8ExistingVolumeHome}" />
+                            <TextBlock Text="初期設定中はファイル操作が無効です。署名 ID と最初の V8 ボリュームを安全に確定します。"
+                                       TextWrapping="Wrap" IsVisible="{Binding IsV8FirstSetup}" />
+                            <TextBlock Text="初期設定用の署名 ID が登録済みです。既存 ID を上書きせず、初回作成結果と通常起動設定を確認してください。"
+                                       TextWrapping="Wrap" IsVisible="{Binding IsV8FirstSetupAlreadyEnrolled}" />
                             <TextBlock Text="新規ボリュームは V8 が既定です。既存の旧方式ボリュームは下の一覧から利用できます。"
                                        TextWrapping="Wrap" IsVisible="{Binding IsV8DefaultCreation}" />
                             <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                <Button x:Name="MainV8FirstSetup" Content="最初の V8 ボリュームを設定" IsVisible="{Binding CanStartV8FirstSetup}" Click="OpenV8FirstSetup" />
                                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
                                 <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
                                 <Button x:Name="MainV8OwnerVolumes" Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
@@ -228,7 +233,7 @@
                 </TabItem>
 
                 <!-- ===== タブ: 設定 ===== -->
-                <TabItem Header="設定">
+                <TabItem x:Name="MainSettingsTab" Header="設定" IsVisible="{Binding !IsV8FirstSetup}">
                     <ScrollViewer Margin="4">
                         <StackPanel Spacing="16">
                             <Button Content="RAMプレビュー設定" Click="OpenPreviewSettings"/>

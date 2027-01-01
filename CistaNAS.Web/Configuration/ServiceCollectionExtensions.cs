@@ -161,12 +161,12 @@ public static class ServiceCollectionExtensions
     }
 
     internal static IServiceCollection AddDedicatedV8OwnerReads(this IServiceCollection services,
-        CistaNasOptions options, IStorageProvider storage)
+        CistaNasOptions options, IStorageProvider storage, bool requireExistingSqlite = false)
     {
         services.AddMemoryCache();
         services.AddSingleton<JwtSecurityStampCache>();
         services.AddSingleton(storage);
-        RegisterDatabaseAndIdentity(services, options, storage);
+        RegisterDatabaseAndIdentity(services, options, storage, requireExistingSqlite);
         services.AddScoped<AccountService>();
         services.AddScoped<AuthService>();
         services.AddScoped<CistaNAS.Web.Services.V8.V8SigningIdentityRegistry>();
@@ -201,7 +201,7 @@ public static class ServiceCollectionExtensions
     private const string PostgreSqlMigrationsAssembly = "CistaNAS.Web.Migrations.PostgreSql";
 
     private static void RegisterDatabaseAndIdentity(
-        IServiceCollection services, CistaNasOptions cista, IStorageProvider storage)
+        IServiceCollection services, CistaNasOptions cista, IStorageProvider storage, bool requireExistingSqlite = false)
     {
         var db = cista.Database;
         string provider = db.Provider.ToLowerInvariant();
@@ -246,7 +246,10 @@ public static class ServiceCollectionExtensions
                 var localPath = db.ConnectionString
                     ?? Path.Combine(cista.DataRoot, "cista.db");
                 services.AddDbContext<AppDbContext>(o =>
-                o.UseSqlite($"Data Source={localPath};Mode=ReadWriteCreate;Cache=Shared",
+                o.UseSqlite(requireExistingSqlite
+                    ? new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = localPath,
+                        Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite, Pooling = false }.ToString()
+                    : $"Data Source={localPath};Mode=ReadWriteCreate;Cache=Shared",
                     b => b.MigrationsAssembly(SqliteMigrationsAssembly)));
                 break;
             }

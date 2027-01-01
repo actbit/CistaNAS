@@ -40,6 +40,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="CistaNAS.Tests" />
     <InternalsVisibleTo Include="CistaNAS.Viewer.Tests" />
+    <InternalsVisibleTo Include="CistaNAS.Viewer.HeadlessTests" />
   </ItemGroup>
 
 </Project>

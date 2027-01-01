@@ -1,0 +1,215 @@
+@page "/v8-first-setup"
+@using System.Security.Cryptography
+@using System.Text
+@using CistaNAS.Client.Api
+@using CistaNAS.Shared.Crypto.V8
+@using CistaNAS.Wasm.Auth
+@using CistaNAS.Wasm.Services
+@implements IDisposable
+@inject WasmAuthStateProvider Auth
+@inject BrowserServingProfile Profile
+@inject NavigationManager Nav
+@inject E2eeInterop E2ee
+
+<PageTitle>V8 初回設定 - CistaNAS</PageTitle>
+<h1>V8 初回設定</h1>
+@if (!Auth.IsLoggedIn)
+{
+    <p><a href="/setup">管理者アカウント作成</a> または <a href="/login">ログイン</a> してください。</p>
+}
+else if (!_checked)
+{
+    <p>初回設定専用の HTTPS 接続を確認してください。</p>
+    <button id="v8-first-connect" class="btn btn-primary" @onclick="ConnectAsync" disabled="@_busy">接続を確認</button>
+}
+else if (_completed && _draft is { } done && _enrollment is { } enrolled)
+{
+    <p id="v8-first-complete" role="status">署名 ID と初回 V8 ボリュームの読み戻しを照合しました。</p>
+    <p>サーバーを正常停止し、初回設定を無効にしてください。独立バックアップの完了を確認後、次の公開設定で通常起動します。</p>
+    <pre id="v8-first-normal-config">@NormalConfig(enrolled, done.VolumeId)</pre>
+    <p>この画面を閉じ、通常起動後にログインしてください。既存 V7 は変更しません。</p>
+}
+else if (_enrollment is { } enrollment)
+{
+    <p>署名指紋（全64桁）を独立した経路で照合してください。</p>
+    <p id="v8-first-fingerprint">@enrollment.Card.Fingerprint</p>
+    <pre id="v8-first-setup-config">@SetupConfig(enrollment)</pre>
+    <p>管理者が独立照合後に上の公開設定を反映し、同じ HTTPS アドレスでサーバーを再起動します。このタブは閉じずにお待ちください。</p>
+    @if (_draft is null)
+    {
+        <label for="v8-first-pin">独立照合済みの署名指紋</label>
+        <input id="v8-first-pin" class="form-control" @bind="_pin" autocomplete="off" disabled="@_busy" />
+        <label for="v8-first-signature-password">通信用署名パスワード（再入力）</label>
+        <input id="v8-first-signature-password" type="password" class="form-control" @bind="_communication" autocomplete="off" disabled="@_busy" />
+        <label for="v8-first-volume-password">ボリュームパスワード（別のパスワード）</label>
+        <input id="v8-first-volume-password" type="password" class="form-control" @bind="_volume" autocomplete="off" disabled="@_busy" />
+        <label for="v8-first-volume-repeat">ボリュームパスワード（確認）</label>
+        <input id="v8-first-volume-repeat" type="password" class="form-control" @bind="_repeat" autocomplete="off" disabled="@_busy" />
+        <button id="v8-first-create" class="btn btn-primary" @onclick="CreateAsync" disabled="@_busy">再起動を確認して作成</button>
+    }
+    else
+    {
+        <p>結果が未確認です。別のボリュームを作成せず、同じ署名済み要求のみ再確認できます。</p>
+        <button id="v8-first-retry" class="btn btn-primary" @onclick="RetryAsync" disabled="@_busy">同じ要求を再確認</button>
+    }
+}
+else
+{
+    <p>通信用署名パスワードはログインとは別に管理してください。変更・再発行できません。</p>
+    <p>導入 ID: @(_state?.DeploymentId) / アカウント ID: @(_state?.UserId)</p>
+    <label for="v8-first-password">通信用署名パスワード</label>
+    <input id="v8-first-password" type="password" class="form-control" @bind="_communication" autocomplete="off" disabled="@_busy" />
+    <label for="v8-first-password-repeat">再入力</label>
+    <input id="v8-first-password-repeat" type="password" class="form-control" @bind="_repeat" autocomplete="off" disabled="@_busy" />
+    <button id="v8-first-prepare" class="btn btn-primary" @onclick="PrepareAsync" disabled="@_busy">公開署名 ID を準備</button>
+}
+@if (_status is not null)
+{
+    <p id="v8-first-status" role="status">@_status</p>
+}
+
+@code {
+    private CistaNasV8SigningIdentityClient? _client;
+    private V8OwnSigningIdentity? _state;
+    private V8IdentityEnrollment? _enrollment;
+    private V8StandardFirstSetupDraft? _draft;
+    private string _communication = "", _repeat = "", _volume = "", _pin = "";
+    private string? _status;
+    private bool _busy, _checked, _completed, _disposed;
+    private long _version;
+    private CancellationTokenSource _life = new();
+
+    protected override void OnInitialized() => Auth.SessionInvalidated += OnInvalidated;
+
+    private bool Current(CancellationToken ct) => !_disposed && !ct.IsCancellationRequested
+        && Auth.IsLoggedIn && Auth.AuthenticationVersion == _version;
+    private bool LoopbackHttps() => new Uri(Nav.BaseUri) is { Scheme: "https" } uri
+        && (uri.Host == "127.0.0.1" || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
+    private string SetupConfig(V8IdentityEnrollment e) =>
+        "CistaNas__V8__StandardLocal__FirstSetup__Enabled=true\n" +
+        "CistaNas__V8__StandardLocal__FirstSetup__PreviousWritersStopped=true\n" +
+        "CistaNas__V8__StandardLocal__FirstSetup__ConfirmNewLocations=false\n" +
+        $"CistaNas__V8__DeploymentId={_state!.DeploymentId:D}\n" +
+        $"CistaNas__V8__StandardLocal__FirstSetup__OwnerId={e.Card.UserId}\n" +
+        $"CistaNas__V8__StandardLocal__FirstSetup__OwnerFingerprint={e.Card.Fingerprint}";
+    private string NormalConfig(V8IdentityEnrollment e, Guid volumeId) =>
+        "CistaNas__V8__StandardLocal__FirstSetup__Enabled=false\n" +
+        $"CistaNas__V8__DeploymentId={_state!.DeploymentId:D}\n" +
+        $"CistaNas__V8__StandardLocal__VolumePins__0__VolumeId={volumeId:D}\n" +
+        $"CistaNas__V8__StandardLocal__VolumePins__0__OwnerId={e.Card.UserId}\n" +
+        $"CistaNas__V8__StandardLocal__VolumePins__0__OwnerFingerprint={e.Card.Fingerprint}";
+
+    private async Task ConnectAsync()
+    {
+        if (_busy || !LoopbackHttps() || !Auth.IsLoggedIn || Auth.Token is not { } token) return;
+        Reset();
+        _busy = true; _version = Auth.AuthenticationVersion;
+        var ct = _life.Token;
+        CistaNasV8SigningIdentityClient? candidate = null;
+        try
+        {
+            Profile.Invalidate();
+            if (!await Profile.IsFirstSetupAsync() || !Current(ct)) throw new InvalidDataException();
+            candidate = V8BrowserOwnerTransport.Open(new Uri(Nav.BaseUri), token, Auth, _version);
+            var state = await candidate.GetOwnAsync(ct);
+            if (!Current(ct)) return;
+            if (state is not { Enrollment: null } || !candidate.IsStandardLocalFirstSetupSession)
+                throw new InvalidDataException();
+            _client = candidate; candidate = null; _state = state; _checked = true;
+        }
+        catch (Exception) { if (Current(ct)) _status = "初回設定用の未登録アカウントを確認できません。"; }
+        finally { candidate?.Dispose(); if (Current(ct)) _busy = false; }
+    }
+
+    private static byte[] Password(string value)
+    {
+        if (value.Length is < 1 or > 1024) throw new ArgumentException();
+        var bytes = new UTF8Encoding(false, true).GetBytes(value);
+        if (bytes.Length > 1024) { CryptographicOperations.ZeroMemory(bytes); throw new ArgumentException(); }
+        return bytes;
+    }
+    private async Task PrepareAsync()
+    {
+        if (_busy || _client is not { } client || _state is not { Enrollment: null } state || _enrollment is not null) return;
+        _busy = true; _status = null; var ct = _life.Token; byte[] a = [], b = [];
+        try
+        {
+            a = Password(_communication); b = Password(_repeat);
+            _communication = _repeat = "";
+            if (!CryptographicOperations.FixedTimeEquals(a, b)) throw new ArgumentException();
+            var enrollment = await E2ee.PrepareV8EnrollmentAsync(client, state, a, ct, firstSetup: true);
+            if (Current(ct)) _enrollment = enrollment;
+        }
+        catch (Exception) { if (Current(ct)) _status = "同じ有効な通信用署名パスワードを入力してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(a); CryptographicOperations.ZeroMemory(b);
+            if (Current(ct)) { _communication = _repeat = ""; _busy = false; }
+        }
+    }
+
+    private async Task CreateAsync()
+    {
+        if (_busy || _client is not { } client || _state is not { } before || _enrollment is not { } enrollment || _draft is not null) return;
+        _busy = true; _status = null; var ct = _life.Token; byte[] communication = [], volume = [], repeat = [];
+        try
+        {
+            if (!V8ContactIdentity.TryConfirmPin(enrollment.Card, before.DeploymentId, before.UserId,
+                _pin.Trim(), out var pin) || pin is null) throw new InvalidDataException();
+            communication = Password(_communication); volume = Password(_volume); repeat = Password(_repeat);
+            _communication = _volume = _repeat = "";
+            if (!CryptographicOperations.FixedTimeEquals(volume, repeat) || CryptographicOperations.FixedTimeEquals(volume, communication))
+                throw new ArgumentException();
+            Profile.Invalidate();
+            if (!await Profile.IsFirstSetupAsync() || !Current(ct)) throw new InvalidDataException();
+            var state = await client.GetOwnAsync(ct);
+            if (!Current(ct)) return;
+            if (state is not { Enrollment: null } || state.DeploymentId != before.DeploymentId || state.UserId != before.UserId
+                || !client.IsStandardLocalFirstSetupSession) throw new InvalidDataException();
+            Guid volumeId = Guid.NewGuid();
+            using var signer = await E2ee.CreateV8ScopedSignerAsync(state.DeploymentId, pin,
+                enrollment.Salt, enrollment.DerivationVersion, communication, ct);
+            var scope = new V8OwnerBootstrapScope(state.DeploymentId, volumeId, state.UserId, 8, 1);
+            var wrap = await E2ee.CreateV8OwnerPasswordWrapAsync(scope, volume, ct);
+            if (!Current(ct)) return;
+            _draft = client.PrepareStandardFirstSetupVolumeWithSigner(state, before.DeploymentId, pin, enrollment, volumeId, wrap, signer);
+            await SubmitAsync(client, _draft, ct);
+        }
+        catch (Exception) { if (Current(ct)) _status = _draft is null ? "指紋、再起動、パスワードを確認してください。新規書き込みは未実行です。" : "結果を確認できません。同じ要求のみ再確認してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(communication); CryptographicOperations.ZeroMemory(volume); CryptographicOperations.ZeroMemory(repeat);
+            if (Current(ct)) { _communication = _volume = _repeat = ""; _busy = false; }
+        }
+    }
+
+    private async Task RetryAsync()
+    {
+        if (_busy || _completed || _client is not { } client || _draft is not { } draft) return;
+        _busy = true; _status = null; var ct = _life.Token;
+        try { await SubmitAsync(client, draft, ct); }
+        catch (Exception) { if (Current(ct)) _status = "結果を確認できません。同じ要求のみ再確認してください。"; }
+        finally { if (Current(ct)) _busy = false; }
+    }
+    private async Task SubmitAsync(CistaNasV8SigningIdentityClient client, V8StandardFirstSetupDraft draft, CancellationToken ct)
+    {
+        if (!Current(ct)) return;
+        var result = await client.CreateStandardFirstSetupVolumeAsync(draft, ct);
+        if (!Current(ct)) return;
+        if (result == V8OwnerVolumeCreation.Conflict)
+        {
+            _status = "初回ボリュームが競合しています。別のボリュームは作成しません。管理者が確認してください。";
+            return;
+        }
+        _completed = true;
+    }
+    private void Reset()
+    {
+        _life.Cancel(); _life.Dispose(); _life = new();
+        _client?.Dispose(); _client = null; _state = null; _enrollment = null; _draft = null;
+        _communication = _repeat = _volume = _pin = ""; _status = null;
+        _busy = _checked = _completed = false;
+    }
+    private void OnInvalidated() { Reset(); if (!_disposed) _ = InvokeAsync(StateHasChanged); }
+    public void Dispose() { _disposed = true; Auth.SessionInvalidated -= OnInvalidated; Reset(); _life.Dispose(); }
+}

@@ -110,12 +110,13 @@ if (canonicalServing)
 
 // A prepared durable writer is never activated by ordinary startup. Only
 // the explicitly qualified isolated local writer profile can acquire it.
-await using var firstCommission = await V8FirstOwnerCommissionServing.TryPrepareAsync(builder.Configuration, cista);
-await using var normalWriter = firstCommission is null ? await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista) : null;
+var firstLocalSetup = await V8StandardLocalFirstSetupServing.TryPrepareAsync(builder.Configuration, cista);
+await using var firstCommission = firstLocalSetup is null ? await V8FirstOwnerCommissionServing.TryPrepareAsync(builder.Configuration, cista) : null;
+await using var normalWriter = firstLocalSetup is null && firstCommission is null ? await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista) : null;
 // A standard local bound deployment is recognized through ordinary startup,
 // not the prepared writer flags or a special listener. It must first acquire
 // the exact closed signed claim and its two matching storage markers.
-var standardWriter = firstCommission is null && normalWriter is null && !cista.V8.NormalReadServing.Enabled
+var standardWriter = firstLocalSetup is null && firstCommission is null && normalWriter is null && !cista.V8.NormalReadServing.Enabled
     && !canonicalCandidate && !canonicalServing && !builder.Configuration.GetSection("PrivateV8OwnerPair").Exists()
     ? await V8StandardLocalServing.TryPrepareBoundAsync(builder.Configuration, cista) : null;
 if (standardWriter is null && cista.V8.StandardLocal.VolumePins.Count != 0)
@@ -123,10 +124,13 @@ if (standardWriter is null && cista.V8.StandardLocal.VolumePins.Count != 0)
 // Explicit verified read serving may consume a detached backup copy with a
 // historical writer DB record, never the actual marked writer root. All other
 // ordinary profiles still refuse either durable marker or DB record.
-if (firstCommission is null && normalWriter is null && standardWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
-await using var normalRead = firstCommission is null && normalWriter is null && standardWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
-await using var pairedOwner = firstCommission is null && normalWriter is null && standardWriter is null && normalRead is null
+if (firstLocalSetup is null && firstCommission is null && normalWriter is null && standardWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
+await using var normalRead = firstLocalSetup is null && firstCommission is null && normalWriter is null && standardWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
+await using var pairedOwner = firstLocalSetup is null && firstCommission is null && normalWriter is null && standardWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
+if (firstLocalSetup is not null)
+    builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, firstLocalSetup.Port,
+        listen => listen.UseHttps(firstLocalSetup.CertificatePath, firstLocalSetup.CertificatePassword)));
 if (firstCommission is not null)
     builder.WebHost.ConfigureKestrel(k => k.Listen(firstCommission.Address, firstCommission.Port,
         listen => listen.UseHttps(firstCommission.CertificatePath, firstCommission.CertificatePassword)));
@@ -270,7 +274,7 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (firstCommission is null && pairedOwner is null && normalRead is null && normalWriter is null)
+if (firstLocalSetup is null && firstCommission is null && pairedOwner is null && normalRead is null && normalWriter is null)
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
@@ -436,6 +440,8 @@ if (normalWriter is not null)
     else builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
     if (normalWriter.VaultClaim is not null) builder.Services.AddScoped<V8PasswordVaultStore>();
 }
+else if (firstLocalSetup is not null)
+    builder.Services.AddDedicatedV8OwnerReads(cista, firstLocalSetup.Storage, requireExistingSqlite: true);
 else if (firstCommission is not null)
     builder.Services.AddDedicatedV8OwnerReads(cista, firstCommission.Storage);
 else if (normalRead is not null)
@@ -500,6 +506,35 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+if (firstLocalSetup is not null)
+{
+    // Only the restricted loopback account/setup surface, never file, mount,
+    // share, legacy mutation, open registration or a second volume.
+    app.Lifetime.ApplicationStopping.Register(firstLocalSetup.Drain.StopAccepting);
+    app.Use(async (ctx, next) =>
+    {
+        if (!ctx.Request.IsHttps || !firstLocalSetup.HostAllowed(ctx.Request.Host.Host)
+            || !IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? IPAddress.None))
+        { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+        using var lease = firstLocalSetup.Drain.TryEnter();
+        if (lease is null || !await firstLocalSetup.ConfirmActiveAsync(ctx.RequestAborted))
+        { ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable; return; }
+        await next(ctx);
+    });
+    app.UseCistaBrowserSecurityHeaders();
+    app.UseWhen(ctx => V8NormalBrowserHosting.IsAssetRequest(ctx.Request), assets =>
+        assets.UseStaticFiles(new StaticFileOptions { ServeUnknownFileTypes = true, DefaultContentType = "application/octet-stream" }));
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseRateLimiter();
+    app.UseAuthorization();
+    app.MapV8StandardLocalFirstSetupPages();
+    app.MapV8StandardLocalFirstSetup(firstLocalSetup);
+    await app.RunAsync();
+    using var setupStop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+    await firstLocalSetup.CloseAfterHostStoppedAsync(setupStop.Token);
+    return;
+}
 if (firstCommission is not null)
 {
     app.Use(async (ctx, next) =>

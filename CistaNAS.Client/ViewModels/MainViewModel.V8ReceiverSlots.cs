@@ -10,7 +10,7 @@ public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
     [ObservableProperty] private bool _isV8NormalReadOnly;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8LimitedControlPlane;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible)), NotifyPropertyChangedFor(nameof(IsV8ExistingVolumeHome))] private bool _isV8LimitedControlPlane;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8DefaultCreation;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _showLegacyCreation;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _v8CreationProfileResolved;
@@ -19,6 +19,11 @@ public partial class MainViewModel
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
     [ObservableProperty] private bool _canEnrollV8Signer;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsV8ExistingVolumeHome)), NotifyPropertyChangedFor(nameof(IsV8FirstSetupAlreadyEnrolled))] private bool _isV8FirstSetup;
+    public bool IsV8ExistingVolumeHome => IsV8LimitedControlPlane && !IsV8FirstSetup;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsV8FirstSetupAlreadyEnrolled))] private bool _canStartV8FirstSetup;
+    public bool IsV8FirstSetupAlreadyEnrolled => IsV8FirstSetup && !CanStartV8FirstSetup;
+    internal DesktopV8ReceiverSession? CurrentV8FirstSetupSession => CanStartV8FirstSetup ? _v8Session : null;
     [ObservableProperty] private bool _canOpenV8PasswordVault;
     internal DesktopV8VaultSession? CurrentV8VaultSession => CanOpenV8PasswordVault ? _v8VaultSession : null;
     private DesktopV8VaultSession? _v8VaultSession;
@@ -67,6 +72,12 @@ public partial class MainViewModel
             if (vault.Client.IsNormalControlPlaneReadOnly) CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault;
             CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
             CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
+            IsV8FirstSetup = vault.Client.IsStandardLocalFirstSetupSession;
+            if (IsV8FirstSetup)
+            {
+                Password = SetupPassword = SetupConfirmPassword = "";
+                CanOpenV8PasswordVault = false;
+            }
             V8CreationProfileResolved = true;
             if (IsV8LimitedControlPlane)
             {
@@ -74,9 +85,11 @@ public partial class MainViewModel
                 Volumes.Clear();
                 SelectedVolume = null;
                 SelectedTabIndex = 0;
-                StatusMessage = IsV8NormalReadOnly ? "V8 読み取り専用で接続しました。" : "V8 に接続しました。";
+                StatusMessage = IsV8FirstSetup ? "V8 初期設定専用で接続しました。" :
+                    IsV8NormalReadOnly ? "V8 読み取り専用で接続しました。" : "V8 に接続しました。";
             }
-            if (state.Enrollment is not null)
+            CanStartV8FirstSetup = IsV8FirstSetup && state.Enrollment is null;
+            if (!IsV8FirstSetup && state.Enrollment is not null)
                 await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }
         catch (Exception e) when (IsV8SessionFailure(e))
@@ -157,6 +170,45 @@ public partial class MainViewModel
         return same ? prepared.Card : null; // Different valid enrollment: no replacement or trusted display.
     }
 
+    // The setup dialog keeps its public draft in memory while the operator
+    // restarts the same loopback host. Reauthenticate explicitly, never send
+    // the previous login password or token automatically to another origin.
+    internal async Task<DesktopV8FirstSetupConnection> ReauthenticateV8FirstSetupAsync(
+        DesktopV8ReceiverSession prior, string username, string loginPassword, CancellationToken ct)
+    {
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(prior.Lifetime, ct);
+        var token = operation.Token;
+        void RequireCurrent()
+        {
+            token.ThrowIfCancellationRequested();
+            if (!IsLoggedIn || !ReferenceEquals(CurrentV8FirstSetupSession, prior)
+                || _v8VaultSession is not { } session || !ReferenceEquals(session.Client, prior.Client))
+                throw new OperationCanceledException("The V8 first setup session is no longer current.", token);
+        }
+        RequireCurrent();
+        Uri origin = _v8VaultSession!.Origin;
+        if (origin.Scheme != Uri.UriSchemeHttps || !System.Net.IPAddress.TryParse(origin.DnsSafeHost, out var address)
+            || !System.Net.IPAddress.IsLoopback(address) || _connectV8 is null
+            || !string.Equals(username, Username, StringComparison.Ordinal))
+            throw new InvalidDataException("The exact local setup origin and account are required.");
+        using var http = _connectV8SetupLogin(origin);
+        if (http.BaseAddress != origin) throw new InvalidDataException("The setup login transport changed its origin.");
+        var api = new CistaNasApiClient(http);
+        string bearer = await api.LoginAsync(username, loginPassword, token);
+        RequireCurrent();
+        var client = _connectV8(origin, bearer);
+        try
+        {
+            var state = await client.GetOwnAsync(token);
+            RequireCurrent();
+            if (!client.IsStandardLocalFirstSetupSession || state is null || state.Enrollment is not null
+                || state.DeploymentId != prior.State.DeploymentId || state.UserId != prior.State.UserId)
+                throw new InvalidDataException("The restarted setup account or deployment differs.");
+            return new(client, state, prior.Lifetime);
+        }
+        catch { client.Dispose(); throw; }
+    }
+
     private void EnsureEnrollSession(DesktopV8ReceiverSession session, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -181,6 +233,7 @@ public partial class MainViewModel
         IsV8DefaultCreation = ShowLegacyCreation = V8CreationProfileResolved = false;
         CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
+        IsV8FirstSetup = CanStartV8FirstSetup = false;
         CanOpenV8PasswordVault = false;
         stop?.Cancel();
         vault?.Client.Dispose();
@@ -192,6 +245,26 @@ internal sealed record DesktopV8ReceiverSession(CistaNasV8SigningIdentityClient 
     V8OwnSigningIdentity State, CancellationToken Lifetime, DesktopV8LinuxMount? LinuxMount = null);
 
 internal sealed record DesktopV8VaultSession(CistaNasV8SigningIdentityClient Client, Uri Origin, CancellationToken Lifetime);
+
+internal sealed class DesktopV8FirstSetupConnection : IDisposable
+{
+    internal CistaNasV8SigningIdentityClient Client { get; }
+    internal V8OwnSigningIdentity State { get; }
+    private readonly CancellationTokenRegistration _loginEnd;
+    private int _disposed;
+
+    internal DesktopV8FirstSetupConnection(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity state, CancellationToken login)
+    {
+        Client = client; State = state;
+        _loginEnd = login.Register(client.Dispose);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _loginEnd.Dispose(); Client.Dispose();
+    }
+}
 
 internal sealed class DesktopV8LinuxMount
 {

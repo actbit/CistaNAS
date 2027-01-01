@@ -99,7 +99,7 @@ internal static class V8StandardLocalEmptyLifecycle
     }
 
     internal static async Task<bool> ConfirmFirstOwnerClaimInTransactionAsync(FirstOwnerContext context,
-        AppDbContext db, string ownerId, CancellationToken ct)
+        AppDbContext db, string ownerId, CancellationToken ct, bool allowUnenrolled = false)
     {
         // Reconcile the durable claim inside the same SQLite transaction as
         // publication, under the live drain lease held by the caller.
@@ -114,7 +114,8 @@ internal static class V8StandardLocalEmptyLifecycle
         await RequireEmptyAsync(context.Layout, context.Legacy, context.Objects, db, bound: true, ct,
             firstOwnerControlPlane: true);
         var identities = await db.V8SigningIdentities.AsNoTracking().Select(i => new { i.DeploymentId, i.UserId }).Take(2).ToArrayAsync(ct);
-        return identities.Length == 1 && identities[0].DeploymentId == expected.DeploymentId && identities[0].UserId == ownerId;
+        return (allowUnenrolled && identities.Length == 0)
+            || (identities.Length == 1 && identities[0].DeploymentId == expected.DeploymentId && identities[0].UserId == ownerId);
     }
 
     internal static IQueryable<V8LocalWriterAdmissionRecord> Rows(AppDbContext db) =>

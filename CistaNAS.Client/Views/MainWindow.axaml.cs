@@ -40,6 +40,14 @@ public partial class MainWindow : Window
     private async void OpenPreviewSettings(object? sender, RoutedEventArgs e)
         => await new PreviewSettingsWindow().ShowDialog(this);
 
+    private async void OpenV8FirstSetup(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel is not { } model || model.CurrentV8FirstSetupSession is not { } session) return;
+        if (await new V8FirstSetupWindow(model, session).ShowDialog<bool>(this)
+            && ReferenceEquals(model.CurrentV8FirstSetupSession, session))
+            await model.LogoutCommand.ExecuteAsync(null);
+    }
+
     private async void OpenV8Enrollment(object? sender, RoutedEventArgs e)
     {
         if (_viewerModel is not { } model || model.CurrentV8EnrollmentSession is not { } session) return;

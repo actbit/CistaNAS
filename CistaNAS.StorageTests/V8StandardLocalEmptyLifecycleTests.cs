@@ -177,6 +177,159 @@ public sealed class V8StandardLocalEmptyLifecycleTests
     }
 
     [Fact]
+    public async Task IncompleteNewSetupIntentRefusesOrdinaryFallbackAndExistingLegacyIsUntouched()
+    {
+        var root = Directory.CreateTempSubdirectory("qa-v8-new-setup-intent-");
+        try
+        {
+            var options = new CistaNasOptions { DataRoot = Path.Combine(root.FullName, "fresh") };
+            var layout = V8StandardLocalStorageLayout.Resolve(options);
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                { ["AllowedHosts"] = "localhost" }).Build();
+            V8StandardLocalSetupIntent.CreateNew(layout);
+            Assert.True(V8StandardLocalSetupIntent.Exists(layout.LegacyRoot));
+            V8StandardLocalSetupIntent.RequireExact(layout);
+            Assert.False(File.Exists(layout.DatabasePath));
+            Assert.False(Directory.Exists(layout.LegacyRoot));
+            Assert.False(Directory.Exists(layout.V8Root));
+            Assert.Throws<InvalidOperationException>(() => V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(options));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(config, options));
+            Assert.Throws<InvalidDataException>(() => V8StandardLocalSetupIntent.CreateNew(layout));
+            V8StandardLocalSetupIntent.RequireExact(layout);
+            Assert.False(File.Exists(layout.DatabasePath));
+
+            var existingOptions = new CistaNasOptions { DataRoot = Path.Combine(root.FullName, "existing-v7") };
+            var existing = V8StandardLocalStorageLayout.Resolve(existingOptions);
+            Directory.CreateDirectory(existing.LegacyRoot);
+            byte[] old = [1, 9, 2, 5];
+            string oldPath = Path.Combine(existing.LegacyRoot, "protected-old-data");
+            await File.WriteAllBytesAsync(oldPath, old);
+            Assert.Throws<InvalidDataException>(() => V8StandardLocalSetupIntent.CreateNew(existing));
+            Assert.Equal(old, await File.ReadAllBytesAsync(oldPath));
+            Assert.False(V8StandardLocalSetupIntent.Exists(existing.LegacyRoot));
+            Assert.False(Directory.Exists(existing.V8Root));
+            Console.WriteLine("V8_STANDARD_FIRST_SETUP_INTENT_INCOMPLETE_ORDINARY_REFUSED_EXISTING_LEGACY_UNCHANGED");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task FirstEnrollmentAndSignedVolumeAreAtomicAndCloseAsIndependentPair()
+    {
+        using var fixture = new Fixture();
+        await using var db = fixture.Open();
+        await db.Database.MigrateAsync();
+        var claim = await V8StandardLocalEmptyLifecycle.CreateFreshAsync(fixture.Layout, fixture.Legacy, fixture.Objects, db, true);
+        Guid deployment = claim.Active.DeploymentId, volume = Guid.NewGuid();
+        const string owner = "qa-standard-atomic-first-owner";
+        db.Users.Add(new ApplicationUser { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+        await db.SaveChangesAsync();
+        // Account setup can stop before any V8 key material is persisted.
+        await V8StandardLocalEmptyLifecycle.CloseEmptyAsync(claim, fixture.Layout, fixture.Legacy, fixture.Objects, db);
+        claim = await V8StandardLocalEmptyLifecycle.AcquireEmptyClosedAsync(fixture.Layout, fixture.Legacy, fixture.Objects, db, true);
+        var context = new V8StandardLocalEmptyLifecycle.FirstOwnerContext(claim, fixture.Layout, fixture.Legacy, fixture.Objects);
+        byte[] phrase = "synthetic atomic first owner communication"u8.ToArray();
+        byte[] password = "synthetic atomic first volume unlock"u8.ToArray();
+        try
+        {
+            var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
+            var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
+            var scope = new V8OwnerBootstrapScope(deployment, volume, owner, 8, 1);
+            using var material = V8OwnerPasswordBootstrap.Create(scope, password);
+            var signed = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, scope, pin, material.PasswordWrap);
+            var bootstrap = new V8VolumeBootstrap(db);
+            async Task AssertStillEmpty()
+            {
+                await using var observer = fixture.Open();
+                Assert.Empty(await observer.V8SigningIdentities.AsNoTracking().ToArrayAsync());
+                Assert.Empty(await observer.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+                Assert.Empty(await observer.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().ToArrayAsync());
+                await fixture.AssertMarkersAsync(observer, claim.Active);
+                Assert.True(await observer.Users.AsNoTracking().AnyAsync(u => u.Id == owner));
+            }
+            Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, new(owner, new string('A', 64)), enrollment, signed));
+            byte[] badSignature = signed.Proof.Signature.ToArray(); badSignature[0] ^= 1;
+            Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, pin, enrollment, signed with { Proof = signed.Proof with { Signature = badSignature } }));
+            await AssertStillEmpty();
+            byte[] exactMarker = V8StandardLocalBindingGate.Encode(claim.Active);
+            byte[] wrongMarker = [6, 7, 8];
+            Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(fixture.Objects, exactMarker, wrongMarker, default));
+            Assert.Equal(V8BootstrapResult.Conflict, await bootstrap.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, pin, enrollment, signed));
+            Assert.Equal(wrongMarker, await V8WriterStorageAdmission.ReadAsync(fixture.Objects, default));
+            Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(fixture.Objects, wrongMarker, exactMarker, default));
+            await AssertStillEmpty();
+
+            // Fail the last insert in a synthetic, isolated SQLite fixture.
+            // If first enrollment and authority are not in that same transaction
+            // either would survive the proof-insert rollback.
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER qa_fail_last_proof BEFORE INSERT ON "V8OwnerVolumeCreationProofs"
+                BEGIN SELECT RAISE(ABORT, 'synthetic last insert refusal'); END;
+                """);
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => bootstrap.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, pin, enrollment, signed));
+            await AssertStillEmpty();
+            Console.WriteLine("V8_STANDARD_FIRST_ENROLLMENT_ATOMIC_LAST_INSERT_FAILURE_ALL_THREE_ABSENT_ACTIVE_CLAIM_RETAINED");
+            await db.Database.ExecuteSqlRawAsync("DROP TRIGGER qa_fail_last_proof");
+            await V8StandardLocalEmptyLifecycle.CloseEmptyAsync(claim, fixture.Layout, fixture.Legacy, fixture.Objects, db);
+            claim = await V8StandardLocalEmptyLifecycle.AcquireEmptyClosedAsync(fixture.Layout, fixture.Legacy, fixture.Objects, db, true);
+            Assert.Equal(deployment, claim.Active.DeploymentId);
+            context = new V8StandardLocalEmptyLifecycle.FirstOwnerContext(claim, fixture.Layout, fixture.Legacy, fixture.Objects);
+            await AssertStillEmpty();
+
+            Assert.Equal(V8BootstrapResult.Created, await bootstrap.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, pin, enrollment, signed));
+            await using var observer2 = fixture.Open();
+            Assert.Single(await observer2.V8SigningIdentities.AsNoTracking().ToArrayAsync());
+            Assert.Single(await observer2.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+            Assert.Single(await observer2.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().ToArrayAsync());
+            var reader = new V8VolumeBootstrap(observer2);
+            Assert.Equal(V8BootstrapResult.AlreadyCreated, await reader.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, volume, pin, enrollment, signed));
+            var nextScope = scope with { VolumeId = Guid.NewGuid() };
+            using var nextMaterial = V8OwnerPasswordBootstrap.Create(nextScope, password);
+            var nextSigned = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, nextScope, pin, nextMaterial.PasswordWrap);
+            Assert.Equal(V8BootstrapResult.Conflict, await reader.CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+                context, owner, nextScope.VolumeId, pin, enrollment, nextSigned));
+            Assert.Single(await observer2.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+
+            var cut = new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, 0), pin);
+            string pair = fixture.PairPath("first-atomic-closed");
+            await V8StandardLocalVerifiedLifecycle.CloseAsync(claim, fixture.Layout, fixture.Legacy, fixture.Objects, observer2,
+                [cut], pair, V8PairVerificationBudget.Default);
+            await using (var restored = V8LocalWriterAdmission.Open(pair, readOnly: true))
+            {
+                var stored = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored).ReadVerifiedCreationAsync(
+                    deployment, volume, pin, default));
+                var savedEnrollment = Assert.IsType<V8IdentityEnrollment>(await new V8SigningIdentityRegistry(restored).ReadOwnAsync(deployment, owner, default));
+                Assert.Equal(enrollment.Card.SigningPublicKey, savedEnrollment.Card.SigningPublicKey);
+                Assert.Equal(enrollment.Signature, savedEnrollment.Signature);
+                using var unlocked = V8OwnerPasswordBootstrap.Open(scope, stored.PasswordWrap, password);
+                Assert.True(material.GroupKey.Borrow().SequenceEqual(unlocked.Borrow()));
+            }
+            fixture.Options.Jwt.SigningKey = "synthetic ordinary first enrollment signing key over 32 bytes";
+            fixture.Options.V8.StandardLocal.VolumePins.Add(new V8StandardLocalOwnerPin
+                { VolumeId = volume, OwnerId = owner, OwnerFingerprint = pin.Fingerprint });
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                { ["AllowedHosts"] = "localhost" }).Build();
+            var runtime = Assert.IsType<V8StandardLocalServing>(await V8StandardLocalServing.TryPrepareBoundAsync(config, fixture.Options));
+            Assert.Equal(deployment, runtime.DeploymentId);
+            Assert.Equal(pin, runtime.FindPinnedOwner(owner));
+            await V8StandardLocalVerifiedLifecycle.CloseAsync(runtime.Claim, fixture.Layout, fixture.Legacy, fixture.Objects,
+                observer2, [cut], fixture.PairPath("first-atomic-reclosed"), V8PairVerificationBudget.Default);
+            Console.WriteLine("V8_STANDARD_FIRST_ENROLLMENT_ATOMIC_EXACT_REPLAY_SECOND_REFUSED_INDEPENDENT_PAIR_ORDINARY_REOPEN");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(phrase);
+            CryptographicOperations.ZeroMemory(password);
+        }
+    }
+
+    [Fact]
     public async Task NonemptyClaimClosesOnlyWithIndependentRestoredSignedPairAndReopensExactCut()
     {
         using var fixture = new Fixture();
@@ -362,7 +515,17 @@ public sealed class V8StandardLocalEmptyLifecycleTests
             await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(configuration, fixture.Options));
             await fixture.AssertMarkersAsync(db, closed);
             fixture.Options.V8.StandardLocal.VolumePins[0].OwnerFingerprint = pin.Fingerprint;
+            fixture.Options.V8.StandardLocal.VerificationMaxCiphertextBytes = V8PairVerificationBudget.Default.MaxCiphertextBytes;
+            // A too-small explicit verifier budget must not activate even the
+            // existing writer: it could acknowledge data it cannot close.
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(configuration, fixture.Options));
+            await fixture.AssertMarkersAsync(db, closed);
+            long oneVolume = V8NormalWriterAdmissionLimits.Default.RequiredFutureCiphertextHeadroom(1);
+            fixture.Options.V8.StandardLocal.VerificationMaxCiphertextBytes =
+                checked(oneVolume + Math.Min(oneVolume / 4, 64L * 1024 * 1024));
             var runtime = Assert.IsType<V8StandardLocalServing>(await V8StandardLocalServing.TryPrepareBoundAsync(configuration, fixture.Options));
+            Assert.False(runtime.DynamicSignedVolumeCreation); // sufficient existing-volume headroom, but not another
+            Assert.Equal(V8StandardLocalServing.OwnerMode, runtime.OwnerModeForAccount(owner));
             Assert.True(runtime.HostAllowed("localhost")); Assert.False(runtime.HostAllowed("unrelated.example"));
             Assert.Equal(pin, runtime.FindPinnedOwner(owner)); Assert.Null(runtime.FindPinnedOwner("other"));
             Assert.Equal(fixture.Legacy.RecoveryIdentity, runtime.Legacy.RecoveryIdentity);
@@ -374,6 +537,139 @@ public sealed class V8StandardLocalEmptyLifecycleTests
             await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(configuration, fixture.Options));
             await V8StandardLocalVerifiedLifecycle.CloseAsync(runtime.Claim, fixture.Layout, fixture.Legacy, fixture.Objects, db,
                 [cut], fixture.PairPath("next-closed"), V8PairVerificationBudget.Default);
+        }
+        finally { CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(password); }
+    }
+
+    [Fact]
+    public async Task OrdinarySignedExtensionRejectsChangedBindingPriorSetAndClosedProof()
+    {
+        using var fixture = new Fixture();
+        await using var db = fixture.Open();
+        await db.Database.MigrateAsync();
+        var firstClaim = await V8StandardLocalEmptyLifecycle.CreateFreshAsync(fixture.Layout, fixture.Legacy, fixture.Objects, db, true);
+        Guid deployment = firstClaim.Active.DeploymentId, firstId = Guid.NewGuid(), secondId = Guid.NewGuid();
+        const string owner = "qa-standard-extension-guard-owner";
+        db.Users.Add(new ApplicationUser { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+        await db.SaveChangesAsync();
+        byte[] phrase = "synthetic extension guard communication"u8.ToArray();
+        byte[] password = "synthetic extension guard volume password"u8.ToArray();
+        try
+        {
+            var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
+            var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
+            Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(db).RegisterOwnAsync(deployment, owner, enrollment, default));
+
+            V8SignedOwnerVolumeBootstrap Sign(Guid id)
+            {
+                var scope = new V8OwnerBootstrapScope(deployment, id, owner, 8, 1);
+                using var m = V8OwnerPasswordBootstrap.Create(scope, password);
+                return V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, scope, pin, m.PasswordWrap);
+            }
+            var first = Sign(firstId);
+            var second = Sign(secondId);
+            var firstContext = new V8StandardLocalEmptyLifecycle.FirstOwnerContext(firstClaim, fixture.Layout, fixture.Legacy, fixture.Objects);
+            Assert.Equal(V8BootstrapResult.Created, await new V8VolumeBootstrap(db)
+                .CreateFirstSignedUnderStandardLocalClaimAsync(firstContext, owner, firstId, pin, first));
+            var firstCut = new V8QuiescedLocalPair.VolumeCut(new(deployment, firstId, 1, 0), pin);
+            await V8StandardLocalVerifiedLifecycle.CloseAsync(firstClaim, fixture.Layout, fixture.Legacy, fixture.Objects,
+                db, [firstCut], fixture.PairPath("extension-initial"), V8PairVerificationBudget.Default);
+
+            fixture.Options.Jwt.SigningKey = "synthetic standard local extension guard signing key";
+            fixture.Options.V8.StandardLocal.VolumePins.Add(new V8StandardLocalOwnerPin
+                { VolumeId = firstId, OwnerId = owner, OwnerFingerprint = pin.Fingerprint });
+            long perVolume = V8NormalWriterAdmissionLimits.Default.RequiredFutureCiphertextHeadroom(1);
+            long bytes = checked(perVolume * 2 + Math.Min(perVolume / 4, 64L * 1024 * 1024));
+            fixture.Options.V8.StandardLocal.VerificationMaxCiphertextBytes = bytes;
+            var budget = new V8PairVerificationBudget(bytes, TimeSpan.FromMinutes(1));
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                { ["AllowedHosts"] = "localhost" }).Build();
+            var runtime = Assert.IsType<V8StandardLocalServing>(await V8StandardLocalServing.TryPrepareBoundAsync(config, fixture.Options));
+            Assert.True(runtime.DynamicSignedVolumeCreation);
+            await using var activeDb = fixture.Open();
+            var writer = new V8VolumeBootstrap(activeDb);
+
+            // A wrong independent prior set cannot authorize an extension.
+            var falsePrior = new V8QuiescedLocalPair.VolumeCut(new(deployment, Guid.NewGuid(), 1, 0), pin);
+            var falseContext = new V8StandardLocalVerifiedLifecycle.ActiveOwnerContext(runtime.Claim,
+                fixture.Layout, fixture.Legacy, fixture.Objects, [falsePrior], 2);
+            Assert.Equal(V8BootstrapResult.Conflict, await writer.CreateSignedUnderStandardLocalActiveClaimAsync(
+                falseContext, owner, secondId, pin, second));
+            Assert.Single(await activeDb.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+
+            // A deliberately changed marker in this disposable fixture must
+            // refuse publication while preserving existing signed authority.
+            byte[] exact = V8StandardLocalBindingGate.Encode(runtime.Claim.Active);
+            byte[] alteredMarker = [42];
+            Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(fixture.Objects, exact, alteredMarker, default));
+            Assert.Equal(V8BootstrapResult.Conflict, await runtime.CreateSignedVolumeAsync(writer, owner, secondId, second, default));
+            Assert.Equal(alteredMarker, await V8WriterStorageAdmission.ReadAsync(fixture.Objects, default));
+            Assert.Single(await activeDb.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+            Assert.Single(await activeDb.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().ToArrayAsync());
+            Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(fixture.Objects, alteredMarker, exact, default));
+            await fixture.AssertMarkersAsync(activeDb, runtime.Claim.Active);
+
+            Assert.Equal(V8BootstrapResult.Created, await runtime.CreateSignedVolumeAsync(writer, owner, secondId, second, default));
+            Assert.Equal(V8BootstrapResult.AlreadyCreated, await runtime.CreateSignedVolumeAsync(writer, owner, secondId, second, default));
+            var cuts = await V8StandardLocalVerifiedLifecycle.ReadPinnedCutsAsync(activeDb, deployment, [firstCut], default);
+            Assert.Equal(2, cuts.Length);
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalVerifiedLifecycle.CloseAsync(
+                runtime.Claim, fixture.Layout, fixture.Legacy, fixture.Objects, activeDb, cuts,
+                fixture.PairPath("wrong-prior"), budget, priorBoundCuts: [falsePrior]));
+            Assert.False(runtime.Drain.IsAccepting);
+            await fixture.AssertMarkersAsync(activeDb, runtime.Claim.Active);
+            Assert.Equal(V8BootstrapResult.Conflict, await runtime.CreateSignedVolumeAsync(writer, owner, secondId, second, default));
+
+            string pair = fixture.PairPath("extension-closed");
+            await V8StandardLocalVerifiedLifecycle.CloseAsync(runtime.Claim, fixture.Layout, fixture.Legacy, fixture.Objects,
+                activeDb, cuts, pair, budget, priorBoundCuts: [firstCut]);
+            var closed = await V8StandardLocalEmptyLifecycle.Rows(activeDb).SingleAsync();
+            Assert.Null(closed.WriterId);
+            await fixture.AssertMarkersAsync(activeDb, closed);
+            await using (var copy = V8LocalWriterAdmission.Open(pair, readOnly: true))
+            {
+                var proof = await new V8VolumeBootstrap(copy).ReadVerifiedCreationAsync(deployment, secondId, pin, default);
+                Assert.NotNull(proof);
+                Assert.Equal(second.Proof.WrapSha256, proof!.Proof.WrapSha256);
+            }
+
+            // A validly signed but unexpected offline authority is still not
+            // part of the exact closed cut. Simulate that isolated DB change
+            // and prove startup refuses rather than silently adopting it.
+            Guid unexpected = Guid.NewGuid();
+            Assert.Equal(V8BootstrapResult.Created, await new V8VolumeBootstrap(activeDb).CreateSignedAsync(
+                deployment, owner, unexpected, pin, Sign(unexpected)));
+            var unexpectedRefusal = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                V8StandardLocalServing.TryPrepareBoundAsync(config, fixture.Options));
+            Assert.Contains("exact closed signed authority cut", unexpectedRefusal.Message);
+            await fixture.AssertMarkersAsync(activeDb, closed);
+            Assert.True(await activeDb.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.VolumeId == unexpected));
+            // Remove only the empty synthetic rows inserted in this fixture;
+            // the independently retained old two volumes are untouched.
+            Assert.Equal(1, await activeDb.Set<V8OwnerVolumeCreationProofRecord>().Where(p =>
+                p.DeploymentId == deployment && p.VolumeId == unexpected).ExecuteDeleteAsync());
+            Assert.Equal(1, await activeDb.V8VolumeAuthorities.Where(v =>
+                v.DeploymentId == deployment && v.VolumeId == unexpected).ExecuteDeleteAsync());
+
+            // Tampering with a closed extension proof must not cause a fallback
+            // or a rewritten claim. Restore only the original synthetic bytes.
+            byte[] proofBytes = (await activeDb.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking()
+                .SingleAsync(p => p.DeploymentId == deployment && p.VolumeId == secondId)).Proof;
+            byte[] damaged = proofBytes.ToArray(); damaged[0] ^= 1;
+            Assert.Equal(1, await activeDb.Set<V8OwnerVolumeCreationProofRecord>().Where(p =>
+                p.DeploymentId == deployment && p.VolumeId == secondId).ExecuteUpdateAsync(u => u.SetProperty(p => p.Proof, damaged)));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(config, fixture.Options));
+            await fixture.AssertMarkersAsync(activeDb, closed);
+            Assert.Equal(damaged, (await activeDb.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking()
+                .SingleAsync(p => p.DeploymentId == deployment && p.VolumeId == secondId)).Proof);
+            Assert.Equal(1, await activeDb.Set<V8OwnerVolumeCreationProofRecord>().Where(p =>
+                p.DeploymentId == deployment && p.VolumeId == secondId).ExecuteUpdateAsync(u => u.SetProperty(p => p.Proof, proofBytes)));
+            var resumed = Assert.IsType<V8StandardLocalServing>(await V8StandardLocalServing.TryPrepareBoundAsync(config, fixture.Options));
+            Assert.False(resumed.DynamicSignedVolumeCreation);
+            await fixture.AssertMarkersAsync(activeDb, resumed.Claim.Active);
+            await V8StandardLocalVerifiedLifecycle.CloseAsync(resumed.Claim, fixture.Layout, fixture.Legacy, fixture.Objects,
+                activeDb, cuts, fixture.PairPath("extension-reopened-closed"), budget, priorBoundCuts: cuts);
+            Console.WriteLine("V8_STANDARD_LOCAL_SIGNED_EXTENSION_GUARDS_MARKER_PRIOR_PROOF_REFUSED_EXACT_CLOSED_PAIR_REOPENED");
         }
         finally { CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(password); }
     }

@@ -26,11 +26,12 @@ internal static class V8OwnerVolumeEndpoints
             throw new InvalidOperationException("First-owner commissioning requires its isolated signed-only route and drain.");
         if (standardWriter is not null && (!readOnly || dynamicWriter is not null || firstCommission is not null
             || writerDrain != standardWriter.Drain || deploymentId != standardWriter.DeploymentId))
-            throw new InvalidOperationException("The standard local owner mode requires the exact admitted, signed-only read route.");
+            throw new InvalidOperationException("The standard local owner mode requires the exact admitted, signed-only owner route.");
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
-        if (!readOnly || dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null)
+        if (!readOnly || dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null
+            || standardWriter is { DynamicSignedVolumeCreation: true })
             V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapMethods("/capability", [HttpMethods.Head], async (UserManager<ApplicationUser> accounts,
@@ -45,7 +46,7 @@ internal static class V8OwnerVolumeEndpoints
                 return Results.NotFound();
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
             if (firstCommission is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8FirstOwnerCommissionServing.OwnerMode;
-            else if (standardWriter is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8StandardLocalServing.OwnerMode;
+            else if (standardWriter is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = standardWriter.OwnerModeForAccount(owner.Id);
             else if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             else if (dynamicWriter?.VaultOwnerMode is { } vaultMode) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = vaultMode;
@@ -98,7 +99,8 @@ internal static class V8OwnerVolumeEndpoints
         }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
 
         // Separate signed-only route: the legacy password-wrap-only PUT remains absent in normal mode.
-        if (dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null)
+        if (dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null
+            || standardWriter is { DynamicSignedVolumeCreation: true })
         {
             routes.MapPut("/{volumeId:guid}/signed-creation", async (Guid volumeId, V8SignedOwnerVolumeBootstrap? request,
                 UserManager<ApplicationUser> accounts, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
@@ -107,10 +109,13 @@ internal static class V8OwnerVolumeEndpoints
                 if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
                 var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
                 if (owner is null) return Results.Unauthorized();
-                if ((firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id)) is null) return Results.NotFound();
+                if ((firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id)
+                    ?? standardWriter?.FindPinnedOwner(owner.Id)) is null) return Results.NotFound();
                 var created = firstCommission is not null
                     ? await firstCommission.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted)
-                    : await dynamicWriter!.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted);
+                    : standardWriter is not null
+                        ? await standardWriter.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted)
+                        : await dynamicWriter!.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted);
                 return created switch
                 {
                     V8BootstrapResult.Created => Results.Created($"{Route}/{volumeId:D}/signed-creation", value: null),

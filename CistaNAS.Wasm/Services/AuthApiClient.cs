@@ -2,6 +2,7 @@ using System.Text.Json;
 using CistaNAS.Shared;
 using System.Net.Http.Json;
 using CistaNAS.Wasm.Models;
+using Microsoft.AspNetCore.Components.WebAssembly.Http;
 
 namespace CistaNAS.Wasm.Services;
 
@@ -20,7 +21,8 @@ public sealed class AuthApiClient
     /// <summary>ログイン。成功時は JWT レスポンス、失敗時は null。</summary>
     public async Task<LoginResponse?> LoginAsync(string username, string password, CancellationToken ct = default)
     {
-        using var response = await _http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(username, password), ct);
+        using var request = AuthRequest("/api/v1/auth/login", new LoginRequest(username, password));
+        using var response = await _http.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) return null;
         LoginRateLimitException.ThrowIfRateLimited(response);
         response.EnsureSuccessStatusCode();
@@ -30,10 +32,20 @@ public sealed class AuthApiClient
     /// <summary>初期セットアップ。管理者アカウント作成。</summary>
     public async Task<bool> SetupAsync(string username, string password, CancellationToken ct = default)
     {
-        using var response = await _http.PostAsJsonAsync("/api/v1/auth/setup", new SetupRequest(username, password), ct);
+        using var request = AuthRequest("/api/v1/auth/setup", new SetupRequest(username, password));
+        using var response = await _http.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.Conflict) return false;
         response.EnsureSuccessStatusCode();
         return true;
+    }
+
+    private static HttpRequestMessage AuthRequest<T>(string path, T body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+        request.SetBrowserRequestOption("redirect", "error");
+        request.SetBrowserRequestOption("credentials", "omit");
+        request.SetBrowserRequestOption("cache", "no-store");
+        return request;
     }
 
     /// <summary>パスワード変更。</summary>

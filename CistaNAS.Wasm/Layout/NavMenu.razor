@@ -25,13 +25,21 @@
                 <span class="bi bi-house-door-fill" aria-hidden="true"></span> Home
             </NavLink>
         </div>
-        @if (!_hasUsers)
+        @if (!_known)
+        {
+            <div class="nav-item px-3">接続方式を確認中</div>
+        }
+        else if (!_hasUsers)
         {
             <div class="nav-item px-3">
                 <NavLink class="nav-link" href="setup">
                     <span class="bi bi-gear-fill" aria-hidden="true"></span> 初期設定
                 </NavLink>
             </div>
+        }
+        else if (Auth.IsLoggedIn && _firstSetup)
+        {
+            <div class="nav-item px-3"><NavLink class="nav-link" href="v8-first-setup">V8 初回設定</NavLink></div>
         }
         else if (Auth.IsLoggedIn)
         {
@@ -94,17 +102,19 @@
 @code {
     private bool _hasUsers = true;
     private bool _preparedNormal;
-    private bool _existingControls;
+    private bool _existingControls, _firstSetup, _known;
 
     protected override async Task OnInitializedAsync()
     {
         Auth.StateChanged += OnAuthStateChanged;
         _preparedNormal = await Profile.IsPreparedNormalAsync();
+        _firstSetup = await Profile.IsFirstSetupAsync();
+        _known = await Profile.IsCreationProfileKnownAsync();
         _existingControls = await Profile.HasExistingVolumeControlAsync();
         // A prepared normal V8 profile already requires a verified existing account DB.
         // Setup is not mapped there; probing on every reconstructed layout only consumes
         // the shared authentication request budget needed for login.
-        if (!_preparedNormal)
+        if (_known && !_preparedNormal)
         {
             try { _hasUsers = await AuthApi.HasAnyUsersAsync(); } catch { }
         }
@@ -122,7 +132,7 @@
         catch { /* JS 未初期化時は無視 */ }
     }
 
-    private void OnAuthStateChanged() => StateHasChanged();
+    private void OnAuthStateChanged() { if (Auth.IsLoggedIn) _hasUsers = true; StateHasChanged(); }
 
     public void Dispose() => Auth.StateChanged -= OnAuthStateChanged;
 }

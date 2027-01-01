@@ -207,6 +207,8 @@ internal static class V8LocalWriterAdmission
     // even SQLite read-only opens may create coordination sidecars.
     internal static void RefuseOrdinaryRootMarkers(CistaNasOptions options)
     {
+        if (V8StandardLocalSetupIntent.Exists(options.DataRoot))
+            throw new InvalidOperationException("An existing standard local setup intent requires verified standard admission.");
         RefuseWriterRootMarker(options.DataRoot);
         if (string.Equals(options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase))
             RefuseWriterRootMarker(Path.GetDirectoryName(Path.GetFullPath(options.Database.ConnectionString

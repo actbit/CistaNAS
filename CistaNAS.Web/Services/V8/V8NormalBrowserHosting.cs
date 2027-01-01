@@ -35,6 +35,24 @@ internal static class V8NormalBrowserHosting
             });
     }
 
+    internal static void MapV8StandardLocalFirstSetupPages(this WebApplication app)
+    {
+        app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-local-first-setup-v1";
+            return Results.NoContent();
+        });
+        foreach (string page in new[] { "/", "/login", "/setup", "/v8-first-setup" })
+            app.MapMethods(page, [HttpMethods.Get, HttpMethods.Head], (HttpContext ctx) =>
+            {
+                var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
+                if (!index.Exists || index.PhysicalPath is null) return Results.NotFound();
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.File(index.PhysicalPath, "text/html; charset=utf-8");
+            });
+    }
+
     internal static void MapV8MixedBrowserFallback(this WebApplication app)
     {
         app.MapFallback(async ctx =>
