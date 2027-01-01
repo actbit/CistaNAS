@@ -15,7 +15,7 @@ internal sealed record V8ReceivedFileHintPage(V8ReceivedFileHint[] Items, int? N
 internal enum V8AttachResult { Added, AlreadyAttached, Denied, LimitReached, Conflict }
 
 /// <summary>Internal recipient slot registry. Does not expose HTTP routes.</summary>
-internal sealed class V8VolumeSlotRegistry(AppDbContext db)
+internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalControlPlane? standard = null)
 {
     internal async Task<bool> DefineAsync(string authenticatedRecipientId, Guid expectedDeploymentId,
         V8SlotPolicy policy, byte[] policySignature, V8SlotSignerPin trustedRecipient,
@@ -48,9 +48,17 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
                 SigningFingerprint = e.Fingerprint.ToUpperInvariant(), EntrySignature = (byte[])e.Signature.Clone()
             }).ToList(),
         };
+        await using var registrationTx = standard is null ? null : await db.Database.BeginTransactionAsync(ct);
+        if (standard is not null && !await standard.LockAsync(db, expectedDeploymentId, ct)) return false;
         if (await db.V8VolumeSlots.AnyAsync(s => s.SlotId == slotId, ct)) return false;
+        if (standard is not null && await db.V8VolumeSlots.CountAsync(ct) >= V8StoppedControlPlaneVerifier.MaxSlots)
+            return false;
         db.Add(row);
-        try { await db.SaveChangesAsync(ct); }
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            if (registrationTx is not null) await registrationTx.CommitAsync(ct);
+        }
         catch (DbUpdateException)
         {
             db.ChangeTracker.Clear();
@@ -103,6 +111,7 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         string ownerFingerprint = ownerSigningFingerprint.ToUpperInvariant();
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (standard is not null && !await standard.LockAsync(db, deploymentId, ct)) return V8AttachResult.Denied;
         // A matched update holds the authoritative row until commit. It is the first
         // DB operation in the transaction (including SQLite). Epoch changes/retirement
         // update that same row, so they cannot interleave with quota publication.
@@ -126,6 +135,10 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         var existing = await sameVolume.SingleOrDefaultAsync(ct);
         if (existing is not null) return Replay(existing, authenticatedOwnerId, epoch, signedEnvelope);
 
+        // Retained revoked links also consume the stopped-verification bound.
+        // Exact replay was resolved before checking this bound.
+        if (standard is not null && await db.Set<V8SlotVolume>().CountAsync(ct) >= V8StoppedControlPlaneVerifier.MaxLinks)
+            return V8AttachResult.LimitReached;
         // Every attach locks this slot's DB row before consuming capacity. The signed
         // envelope insert is in the same transaction; faults/duplicates roll it back.
         int reserved = await permitted.Where(s => s.VolumeCount < s.MaxVolumes)
@@ -168,6 +181,7 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         RequireIdentity(authenticatedRecipientId);
         if (deploymentId == Guid.Empty || slotId == Guid.Empty || volumeId == Guid.Empty) return false;
         await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (standard is not null && !await standard.LockAsync(db, deploymentId, ct)) return false;
         var slot = db.V8VolumeSlots.Where(s => s.DeploymentId == deploymentId && s.SlotId == slotId && s.RecipientId == authenticatedRecipientId);
 
         // Serialize with all attachment changes using the slot authority row,

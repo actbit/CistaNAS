@@ -35,3 +35,7 @@ dotnet CistaNAS.Web.dll --v8-rebind-stopped-local-writer --retained-pair <絶対
 ```
 
 再バインドは作業候補の新しい閉じた権限を準備するだけで、起動も物理削除・容量解放・旧原本の解除もしません。運用環境の実際の全ファイル読み戻し・独立復元検証は別途必要です。
+
+## 準備済み標準ローカル構成との区別
+
+現行の StandardLocal は初回署名済み作成・V7/V8 共存・通常 Program 起動の別経路です。上記の限定専用 pair と同じ運用手順ではありません。[標準構成の現在の運用条件](v8-current-status.ja.md#標準-sqlitelocal-の運用) を参照してください。

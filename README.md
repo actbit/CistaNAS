@@ -10,6 +10,14 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 
 > **The web UI is not recommended beyond initial setup, initial administrator registration, and sign-in.** Existing web features remain available, but use the [desktop viewer](docs/desktop-viewer.md) or Android app for routine file operations and previews, especially for sensitive files.
 
+## V8 status
+
+New group-volume creation defaults to V8 in the desktop, Android and browser clients, including on an unprepared server. The client shows preparation guidance when V8 creation is unavailable; legacy creation requires an explicit separate choice. Existing V7 volumes remain usable on the same server without automatic migration. Prepared mixed-writer deployments expose signed V8 creation and ordinary HTTPS file writes. Standard SQLite/local and explicitly qualified PostgreSQL/S3 require different preparation and independent recovery checks. An unprepared deployment must not silently fall back to unsafe writes. Prepared Standard SQLite/local now permits signature registration, receiver-slot definition, and attachment changes/revocation through ordinary HTTPS subject to the active writer claim and both storage markers. The standard optional vault and independent PG/S3 recovery activation remain work in progress.
+
+- [V8 design (Japanese)](docs/CistaNAS-v8-volume-slots-design.md)
+- [Current capabilities, admission and recovery constraints (Japanese)](docs/v8-current-status.ja.md)
+- [Documentation index](docs/README.md)
+
 ## E2EE: local storage rules
 
 - **No implicit plaintext writes.** Opening or previewing an E2EE file in CistaNAS must not persist decrypted content to a local file, temporary directory, or disk cache. Performance and compatibility are not exceptions: if a viewer needs a plaintext file, that preview is unsupported.

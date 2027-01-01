@@ -33,16 +33,24 @@ else
             <button class="btn btn-outline-secondary ms-2" @onclick="RefreshCreationProfileAsync">再確認</button>
         </div>
     }
-    @if (_creationProfileKnown && _v8DefaultCreation)
+    @if (_creationProfileKnown)
     {
         <div class="card mb-4">
             <div class="card-body">
-                <a href="/v8-owner" class="btn btn-primary">V8 ボリュームを作成・管理</a>
+                <p>新規作成は V8 が既定です。</p>
+                @if (_v8DefaultCreation)
+                {
+                    <a href="/v8-owner" class="btn btn-primary">V8 ボリュームを作成・管理</a>
+                }
+                else
+                {
+                    <p>このサーバーでは V8 新規作成の準備が必要です。管理者に初期設定を依頼してください。</p>
+                }
                 <button class="btn btn-outline-secondary ms-2" @onclick="() => _showLegacyCreation = !_showLegacyCreation">旧方式で作成（任意）</button>
             </div>
         </div>
     }
-    @if (_creationProfileKnown && (!_v8DefaultCreation || _showLegacyCreation))
+    @if (_creationProfileKnown && _showLegacyCreation)
     {
     <!-- 従来方式の明示的な作成 -->
     <div class="card mb-4">
@@ -594,7 +602,7 @@ else
 
     private async Task HandleCreate()
     {
-        if (_isCreating || !_creationProfileKnown || _v8DefaultCreation && !_showLegacyCreation) return;
+        if (_isCreating || !_creationProfileKnown || !_showLegacyCreation) return;
         _isCreating = true;
         _createError = null;
 
@@ -1225,6 +1233,7 @@ else
 
     private void ClearSessionState()
     {
+        _showLegacyCreation = false;
         _volumes = null;
         _volumeStats.Clear();
         CloseMountDialog();

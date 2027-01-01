@@ -14,6 +14,8 @@ public sealed class BrowserServingProfileTests
     [InlineData("standard-mixed-existing-v1", false, true, false, true)]
     [InlineData("standard-mixed-signed-create-v1", false, true, false, true)]
     [InlineData("standard-mixed-signed-create-v1", true, false, false, false)]
+    [InlineData("standard-mixed-signed-create-control-v1", true, true, false, true)]
+    [InlineData("standard-mixed-signed-create-control-v1", false, false, false, false)]
     [InlineData("future-profile", true, false, false, false)]
     public async Task OnlyExplicitMixedProfileDefaultsV8WithoutHidingLegacy(string mode, bool controls,
         bool v8Default, bool exclusive, bool mixed)
@@ -25,7 +27,7 @@ public sealed class BrowserServingProfileTests
         Assert.Equal(exclusive, await profile.IsPreparedNormalAsync());
         Assert.Equal(mixed, await profile.IsMixedAsync());
         Assert.Equal(v8Default && controls, await profile.HasExistingVolumeControlAsync());
-        Assert.Equal(v8Default && (mode == "prepared-mixed-strict-v1" || mode == "standard-mixed-signed-create-v1"), await profile.HasSignedVolumeCreationAsync());
+        Assert.Equal(v8Default && (mode == "prepared-mixed-strict-v1" || mode == "standard-mixed-signed-create-v1" || mode == "standard-mixed-signed-create-control-v1"), await profile.HasSignedVolumeCreationAsync());
         Assert.Equal(v8Default, await profile.IsCreationProfileKnownAsync());
         Assert.Equal(1, handler.Calls);
     }
