@@ -114,6 +114,7 @@ try {
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
     if ($qaRef -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $qaRef -eq 'refs/heads/master') {
         $env:CISTANAS_QA_PG_R129_ACTIVE_CAPTURE = '1'
+        $env:CISTANAS_QA_PG_R139_RESTORE_AUTH = '1'
     }
     if ($qaRef -eq 'refs/heads/test/v8-risk-cross-volume') {
         $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME = '1'
@@ -172,6 +173,7 @@ try {
     }
     $report = Get-Content (Join-Path $results 'pg-stock-windows.trx') -Raw
     if ($qaRef -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $qaRef -eq 'refs/heads/master') {
+        if (-not $report.Contains('V8_R139_PG_INDEPENDENT_CLOSED_RESTORE EXACT_PAIRED_DATA COPIED_CLAIM_PREPARE_REFUSED ORDINARY_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED')) { throw 'Missing independent restored closed claim refusal proof.' }
         if (-not $report.Contains('V8_R129_PG_ACTUAL_G2_FIRST_ORDINAL_ACK_HELD G1_CURRENT NO_READY_NO_RECEIPT OPERATOR_STOP_NOT_CONFIRMED NO_CAPTURE DB_BOTH_STORES_CLAIM_UNCHANGED')) {
             throw 'Missing actual in-flight backup refusal and unchanged DB, stores and claim proof.'
         }
