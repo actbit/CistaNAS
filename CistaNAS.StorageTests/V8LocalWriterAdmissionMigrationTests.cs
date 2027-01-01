@@ -145,6 +145,10 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         var drafts = db.Set<V8InitialOverlayDraftRecord>().Where(r => r.FileId == file);
         Assert.Equal(1, await drafts.ExecuteUpdateAsync(u => u.SetProperty(r => r.MaxCandidates, 2048)
             .SetProperty(r => r.ReservedCiphertextBytes, V8InitialOverlayWriteLimits.Charge(gib, 2048))));
+        // SQLite can commit an unrelated empty migration rollback before the
+        // expanded-overlay guard refuses. Isolate the guarded migration itself.
+        await migrator.MigrateAsync(expandedOverlayMigration);
+        Assert.Equal(new[] { slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         var withExpandedOverlay = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(terminalMigration));
         Assert.Equal(withExpandedOverlay, await db.Database.GetAppliedMigrationsAsync());
