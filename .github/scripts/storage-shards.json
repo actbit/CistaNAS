@@ -249,7 +249,8 @@
         "CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedUnknownLengthInitialOverlayPublication",
         "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume",
         "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSignedPairRestoresFullFileAndEmptyName",
-        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs"
+        "CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs",
+        "CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryUnusedReceiverSlotEditThroughActualAndroidAndIndependentBackups"
       ]
     }
   },
