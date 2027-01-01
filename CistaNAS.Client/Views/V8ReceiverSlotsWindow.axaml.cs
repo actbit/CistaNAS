@@ -31,6 +31,7 @@ public partial class V8ReceiverSlotsWindow : Window
     private V8ReceiverSlotWorkspace? _workspace;
     private V8PreparedReceiverSlot? _pending;
     private V8ReceiverSlotRegistration? _edit;
+    private bool _editWasActive;
     private IReadOnlyList<V8ReceiverSlotSummary> _listed = [];
     private Guid _deployment;
     private int? _nextOffset;
@@ -215,17 +216,18 @@ public partial class V8ReceiverSlotsWindow : Window
         if (_workspace is not { } workspace || !workspace.CanEditUnusedSlots || _pending is not null || _edit is not null
             || SlotRows.SelectedIndex < 0 || SlotRows.SelectedIndex >= _listed.Count) return;
         var selection = _listed[SlotRows.SelectedIndex];
-        if (selection.ActiveVolumes != 0) { Result.Text = "利用中のスロットは編集できません。"; return; }
+        if (!workspace.CanEditSlot(selection)) { Result.Text = "このサーバーは利用中のスロットの編集に対応していません。"; return; }
         var proof = await workspace.ReadAsync(selection.SlotId, _cancel);
         if (!IsCurrent || proof is null) return;
         ClearEdit();
         _edit = proof;
+        _editWasActive = selection.ActiveVolumes != 0;
         MaxVolumes.Text = proof.Policy.MaxVolumes.ToString(CultureInfo.InvariantCulture);
         ReviewedPolicy.Text = $"スロット {proof.Policy.SlotId:D} / 世代 {proof.Policy.Generation} / 現在の上限 {proof.Policy.MaxVolumes}\n"
             + string.Join("\n", proof.Policy.Owners.Select(o => $"{o.UserId} · {o.Fingerprint}"));
         EditPanel.IsVisible = SubmitSlotEdit.IsVisible = true;
         CreateTitle.IsVisible = SlotPassword.IsVisible = CreateSlotButton.IsVisible = VaultCreateActions.IsVisible = BeginSlotEdit.IsVisible = false;
-        Result.Text = "署名済みの現在設定を照合しました。変更後の設定を入力してください。";
+        Result.Text = "署名済みの現在設定を照合しました。変更は今後の添付に適用され、既存の添付は解除されません。";
     });
 
     private void CancelEditClick(object? sender, RoutedEventArgs args)
@@ -235,7 +237,7 @@ public partial class V8ReceiverSlotsWindow : Window
 
     private void ClearEdit()
     {
-        _edit = null; ReviewedPolicy.Text = "";
+        _edit = null; _editWasActive = false; ReviewedPolicy.Text = "";
         _owners.Clear(); OwnerRows.ItemsSource = null; ClearQr();
         OwnerCard.Text = OwnerId.Text = OwnerFingerprint.Text = ""; MaxVolumes.Text = "1";
         ClearPasswords();
@@ -247,7 +249,7 @@ public partial class V8ReceiverSlotsWindow : Window
 
     private async void SubmitEditClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        if (_workspace is not { } workspace || _edit is not { } proof || !workspace.CanEditUnusedSlots) return;
+        if (_workspace is not { } workspace || _edit is not { } proof || !workspace.CanEditUnusedSlots || (_editWasActive && !workspace.CanEditActiveSlots)) return;
         byte[] phrase = [];
         bool exact = false, accepted = false;
         try

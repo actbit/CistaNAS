@@ -43,7 +43,7 @@ public sealed class V8StandardLocalSlotEditStockTests
             string results = Path.Combine(repository.FullName, "artifacts", "test-results", "standardlocal-slot-edit");
             Directory.CreateDirectory(results);
             string fixture = Assert.Single(Directory.GetDirectories(proof, "native-v8-setup-browser-*"));
-            foreach (string name in new[] { "05-slot-reviewed.png", "06-slot-updated.png" })
+            foreach (string name in new[] { "05-slot-reviewed.png", "06-slot-updated.png", "07-active-slot-reviewed.png", "08-active-slot-updated.png" })
             {
                 string image = Path.Combine(fixture, name);
                 Assert.True(File.Exists(image));

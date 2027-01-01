@@ -86,17 +86,34 @@ public sealed class V8NativeFirstSetupIndependentRestoreTests
                     if (editedSlot.HasValue)
                     {
                         var slot = Assert.IsType<V8ReceiverSlotRegistration>(await new V8VolumeSlotRegistry(db).ReadOwnAsync(owner,deployment,editedSlot.Value,ct));
-                        Assert.Equal(2,proof.GetProperty("slotGeneration").GetInt32());
-                        Assert.Equal(4,proof.GetProperty("slotMaxVolumes").GetInt32());
-                        Assert.Equal(2,slot.Policy.Generation); Assert.Equal(4,slot.Policy.MaxVolumes);
+                        bool activeEdited = proof.TryGetProperty("activeBoundGeneration", out var boundGeneration);
+                        int expectedGeneration = activeEdited ? 3 : 2;
+                        int expectedMax = activeEdited ? 3 : 4;
+                        Assert.Equal(expectedGeneration,proof.GetProperty("slotGeneration").GetInt32());
+                        Assert.Equal(expectedMax,proof.GetProperty("slotMaxVolumes").GetInt32());
+                        Assert.Equal(expectedGeneration,slot.Policy.Generation); Assert.Equal(expectedMax,slot.Policy.MaxVolumes);
                         Assert.Equal(pin,Assert.Single(slot.Policy.Owners));
-                        Assert.True(V8SlotSignatures.VerifyPolicy(slot.Policy,slot.PolicySignature,pin,enrollment.Card.SigningPublicKey,deployment,editedSlot.Value,2));
+                        Assert.True(V8SlotSignatures.VerifyPolicy(slot.Policy,slot.PolicySignature,pin,enrollment.Card.SigningPublicKey,deployment,editedSlot.Value,expectedGeneration));
                         Assert.True(V8SlotSignatures.MatchesSlotEncryptionKey(slot.Policy,slot.SlotEncryptionPublicKey));
                         Assert.True(V8SlotSignatures.VerifyUserSetEntry(slot.Policy,Assert.Single(slot.UserSet),pin,enrollment.Card.SigningPublicKey));
                         Assert.Equal(proof.GetProperty("slotPolicySha").GetString(),Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(slot.Policy)));
                         Assert.Equal(proof.GetProperty("slotKeySha").GetString(),Convert.ToHexString(SHA256.HashData(slot.SlotEncryptionPublicKey)));
                         Assert.Equal(proof.GetProperty("slotSignatureSha").GetString(),Convert.ToHexString(SHA256.HashData(slot.PolicySignature)));
-                        Console.WriteLine("V8_STANDARD_LOCAL_INDEPENDENT_UNUSED_EDIT_EXACT_SIGNED_POLICY");
+                        if (activeEdited)
+                        {
+                            var registry = new V8VolumeSlotRegistry(db);
+                            var bound = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadBoundReceivedPolicyAsync(deployment, owner, editedSlot.Value, volume, 1, ct));
+                            Assert.Equal(2, boundGeneration.GetInt32()); Assert.Equal(2, bound.Policy.Generation);
+                            Assert.Equal(proof.GetProperty("activeBoundPolicySha").GetString(), Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(bound.Policy)));
+                            Assert.Equal(proof.GetProperty("activeBoundSignatureSha").GetString(), Convert.ToHexString(SHA256.HashData(bound.PolicySignature)));
+                            var attachment = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(Assert.IsType<byte[]>(await registry.ReadEnvelopeAsync(deployment, owner, editedSlot.Value, volume, 1, ct))));
+                            var shareScope = new V8SlotGroupKeyScope(deployment,editedSlot.Value,volume,owner,1,bound.Policy.Generation,V8SlotSignatures.GetPolicyDigest(bound.Policy));
+                            byte[] receiverGroup = V8SlotGroupKeyEnvelope.OpenForRecipient("synthetic independent slot password"u8,shareScope,bound.Policy,bound.PolicySignature,pin,enrollment.Card.SigningPublicKey,bound.SlotEncryptionPublicKey,attachment.Attachment,attachment.Signature,enrollment.Card.SigningPublicKey);
+                            try { Assert.Equal(group,receiverGroup); }
+                            finally { CryptographicOperations.ZeroMemory(receiverGroup); }
+                            Console.WriteLine("V8_STANDARD_LOCAL_INDEPENDENT_ACTIVE_EDIT_EXACT_RETAINED_SIGNED_POLICY_AND_GROUP");
+                        }
+                        else Console.WriteLine("V8_STANDARD_LOCAL_INDEPENDENT_UNUSED_EDIT_EXACT_SIGNED_POLICY");
                     }
                     Assert.Equal(2, names.CatalogRevision);
                     Assert.Equal(2, names.Entries.Count);

@@ -246,6 +246,66 @@ public sealed class V8StandardLocalFirstSetupBrowserTests
             await Assertions.Expect(page.Locator("#v8-slots-comm")).ToHaveValueAsync("");
             await Screenshot("06-slot-updated");
             Console.WriteLine("V8_BROWSER_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
+            // Seed an actual signed attachment to this synthetic account's own
+            // test volume; the policy edit itself must be through the real WASM UI.
+            var shareTarget = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                await verifier.ReadShareTargetAsync(login, slotId, verifiedPin, ct));
+            byte[] ownerPassword = System.Text.Encoding.UTF8.GetBytes(volumePassword);
+            byte[] communicationPassword = System.Text.Encoding.UTF8.GetBytes(signing);
+            byte[] slotSecret = System.Text.Encoding.UTF8.GetBytes(slotPassword);
+            var oldPolicy = updated;
+            try
+            {
+                var delivery = verifier.PreparePasswordOwnerDelivery(login, Guid.Parse(volumeId), volume, shareTarget, ownerPassword, communicationPassword, ct);
+                Assert.Equal(V8OwnerDeliveryResult.Shared, await verifier.SendOwnerDeliveryAsync(login, delivery, ct));
+                var listed = Assert.Single((await slotWorkspace.ListAsync(ct: ct))!.Slots);
+                Assert.Equal(1, listed.ActiveVolumes);
+                Assert.True(slotWorkspace.CanEditActiveSlots && slotWorkspace.CanEditSlot(listed));
+                await page.GetByRole(AriaRole.Button, new() { Name = "更新", Exact = true }).ClickAsync();
+                await Assertions.Expect(page.Locator("#v8-slots-list")).ToContainTextAsync("1 / 4");
+                await Assertions.Expect(editButton).ToBeEnabledAsync();
+                await editButton.ClickAsync();
+                await page.Locator("#v8-slots-edit-reviewed").WaitForAsync();
+                await Screenshot("07-active-slot-reviewed");
+                await ConfirmOwner();
+                await Fill("#v8-slots-max", "3"); await Fill("#v8-slots-comm", signing);
+                await page.Locator("#v8-slots-edit-submit").ClickAsync();
+                await Assertions.Expect(page.Locator("#v8-slots-status")).ToContainTextAsync("署名済み内容を照合しました");
+                updated = Assert.IsType<V8ReceiverSlotRegistration>(await slotWorkspace.ReadAsync(slotId, ct));
+                Assert.Equal(3, updated.Policy.Generation); Assert.Equal(3, updated.Policy.MaxVolumes);
+                Assert.Equal(oldPolicy.SlotEncryptionPublicKey, updated.SlotEncryptionPublicKey);
+                Assert.Equal(oldPolicy.Policy.DerivationSalt, updated.Policy.DerivationSalt);
+                Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await verifier.SendOwnerDeliveryAsync(login, delivery, ct));
+                var recipient = verifier.BindReceiverSlots(own, Guid.Parse(deployment), verifiedPin);
+                var bound = Assert.IsType<V8ReceiverSlotRegistration>(await verifier.ReadBoundReceivedPolicyAsync(recipient, Guid.Parse(volumeId), 1, updated, ct));
+                Assert.Equal(2, bound.Policy.Generation); Assert.Equal(oldPolicy.PolicySignature, bound.PolicySignature);
+                var recipientScope = new V8SlotGroupKeyScope(Guid.Parse(deployment), slotId, Guid.Parse(volumeId), stableOwner, 1, bound.Policy.Generation, V8SlotSignatures.GetPolicyDigest(bound.Policy));
+                var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                    await verifier.ReadReceivedKeyAsync(recipient, recipientScope, bound, verifiedPin, ct));
+                var receivedNames = Assert.IsType<V8VerifiedNamespace>(await verifier.ListVerifiedReceiverNamespaceAsync(recipient, received, slotSecret, ct));
+                var receivedEntry = Assert.Single(receivedNames.Entries, n => n.RelativePath == fileName);
+                using var reader = await verifier.OpenRecipientPinnedFileAsync(recipient, received, Assert.IsType<V8PinnedReadScope>(receivedEntry.FileScope), receivedEntry.VerifiedMetadata!, slotSecret, ct);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] buffer = new byte[64 * 1024];
+                try
+                {
+                    for (long offset = 0; offset < reader.Length;)
+                    {
+                        int count = await reader.ReadAsync(offset, buffer, ct);
+                        Assert.True(count > 0); hash.AppendData(buffer.AsSpan(0, count)); offset += count;
+                    }
+                    Assert.Equal(expectedSha, Convert.ToHexString(hash.GetHashAndReset()));
+                }
+                finally { CryptographicOperations.ZeroMemory(buffer); }
+                await Screenshot("08-active-slot-updated");
+                Console.WriteLine("V8_BROWSER_STANDARD_LOCAL_ACTIVE_EDIT_RETAINED_SIGNED_POLICY_FULL_RECIPIENT_SHA " + expectedSha);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(ownerPassword);
+                CryptographicOperations.ZeroMemory(communicationPassword);
+                CryptographicOperations.ZeroMemory(slotSecret);
+            }
             await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
             await page.CloseAsync();
             await child.StopAsync(ct); await child.DisposeAsync(); child = null;
@@ -254,7 +314,9 @@ public sealed class V8StandardLocalFirstSetupBrowserTests
                 slotId = updated.Policy.SlotId, slotGeneration = updated.Policy.Generation, slotMaxVolumes = updated.Policy.MaxVolumes,
                 slotPolicySha = Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(updated.Policy)),
                 slotKeySha = Convert.ToHexString(SHA256.HashData(updated.SlotEncryptionPublicKey)),
-                slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)) }), ct);
+                slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)),
+                activeBoundGeneration = oldPolicy.Policy.Generation, activeBoundPolicySha = Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(oldPolicy.Policy)),
+                activeBoundSignatureSha = Convert.ToHexString(SHA256.HashData(oldPolicy.PolicySignature)) }), ct);
             await V8NativeFirstSetupIndependentRestoreTests.VerifyClosedFixtureAsync(root);
             Console.WriteLine("V8_BROWSER_FIRST_SETUP_REAL_WASM_NORMAL_WRITE_INDEPENDENT_SHA " + expectedSha);
         }

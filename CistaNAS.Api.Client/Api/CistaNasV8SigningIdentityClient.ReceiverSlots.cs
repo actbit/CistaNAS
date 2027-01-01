@@ -160,9 +160,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return ReadReceiverSlotPageAsync(offset, ct);
     }
 
-    private int _unusedSlotEditAdvertised;
+    private int _receiverSlotEditCapabilities;
     internal bool CanEditUnusedReceiverSlots => CanWriteExistingVolumeControlPlane
-        && Volatile.Read(ref _unusedSlotEditAdvertised) == 1;
+        && (Volatile.Read(ref _receiverSlotEditCapabilities) & 1) != 0;
+    internal bool CanEditActiveReceiverSlots => CanWriteExistingVolumeControlPlane
+        && (Volatile.Read(ref _receiverSlotEditCapabilities) & 3) == 3;
 
     private async Task<V8ReceiverSlotPage?> ReadReceiverSlotPageAsync(int offset, CancellationToken ct)
     {
@@ -170,7 +172,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new ArgumentOutOfRangeException(nameof(offset));
 
         using var deadline = ReceiverDeadline(ct);
-        Volatile.Write(ref _unusedSlotEditAdvertised, 0);
+        Volatile.Write(ref _receiverSlotEditCapabilities, 0);
         string path = ReceiverSlotsPath + "?offset=" + offset.ToString(CultureInfo.InvariantCulture);
         using var request = CreateRequest(HttpMethod.Get, path);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
@@ -187,9 +189,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 || next > ReceiverSlotMaxOffset || page.Slots.Count != ReceiverSlotPageSize)))
             throw new InvalidDataException("The V8 receiver-slot summary page is invalid.");
 
+        int capabilities = 0;
         if (response.Headers.TryGetValues("X-CistaNAS-V8-Slot-Edit", out var values)
             && values.SequenceEqual(new[] { "unused-v1" }, StringComparer.Ordinal))
-            Volatile.Write(ref _unusedSlotEditAdvertised, 1);
+        {
+            capabilities = 1;
+            if (response.Headers.TryGetValues("X-CistaNAS-V8-Slot-Active-Edit", out var activeValues)
+                && activeValues.SequenceEqual(new[] { "retained-v1" }, StringComparer.Ordinal))
+                capabilities |= 2;
+        }
+        Volatile.Write(ref _receiverSlotEditCapabilities, capabilities);
         return page;
     }
 

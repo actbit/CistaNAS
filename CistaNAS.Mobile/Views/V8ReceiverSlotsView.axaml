@@ -37,7 +37,7 @@
                   <WrapPanel>
                     <TextBlock Text="{Binding ActiveVolumes, StringFormat='利用中: {0}'}" Margin="0,0,12,0" />
                     <TextBlock Text="{Binding MaxVolumes, StringFormat='上限: {0}'}" />
-                    <Button Content="未使用スロットを編集" IsVisible="{Binding $parent[ItemsControl].DataContext.CanEditUnusedSlots}" Command="{Binding $parent[ItemsControl].DataContext.BeginSlotEditCommand}" CommandParameter="{Binding}" />
+                    <Button Content="スロットを編集" IsVisible="{Binding $parent[ItemsControl].DataContext.CanEditUnusedSlots}" Command="{Binding $parent[ItemsControl].DataContext.BeginSlotEditCommand}" CommandParameter="{Binding}" />
                     <Button Content="このスロットの受信候補" Command="{Binding $parent[ItemsControl].DataContext.ShowReceivedVolumesCommand}" CommandParameter="{Binding}" />
                   </WrapPanel>
                 </StackPanel>
@@ -103,9 +103,9 @@
           <StackPanel Spacing="8" IsVisible="{Binding CanCreateSlot}">
             <TextBlock IsVisible="{Binding !IsEditingSlot}" Text="新しい受け取りスロット" FontWeight="SemiBold" />
             <StackPanel IsVisible="{Binding IsEditingSlot}" Spacing="6">
-              <TextBlock Text="未使用スロットの設定変更" FontWeight="SemiBold" />
+              <TextBlock Text="スロットの設定変更（既存の添付は保持）" FontWeight="SemiBold" />
               <SelectableTextBlock Text="{Binding EditSummary}" TextWrapping="Wrap" />
-              <TextBlock Text="変更後の所有者を全員照合してください。スロットパスワードと暗号鍵は変わりません。利用中スロットは変更できません。" TextWrapping="Wrap" />
+              <TextBlock Text="変更後の所有者を全員照合してください。スロットパスワードと暗号鍵は変わりません。既存の添付は保持され、解除には別の操作が必要です。上限は利用中の数以上にしてください。" TextWrapping="Wrap" />
               <Button Content="変更を中止" Command="{Binding CancelSlotEditCommand}" />
             </StackPanel>
             <TextBlock Text="所有者の公開連絡先カードを貼り付け、カードとは別の信頼できる経路で確認したアカウント ID と完全なフィンガープリントを入力してください。" TextWrapping="Wrap" />
