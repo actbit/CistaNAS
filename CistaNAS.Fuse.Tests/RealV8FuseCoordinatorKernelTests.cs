@@ -100,6 +100,8 @@ public sealed class RealV8FuseCoordinatorKernelTests
                 {
                     Assert.Equal(0, await ExecAsync("fusermount3", "-u", mount.FullName));
                     await loop.WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.Equal(32, await ExecAsync("mountpoint", "-q", mount.FullName)); // Kernel unmounted and foreground loop returned.
+                    Console.WriteLine("V8_KERNEL_COORDINATOR_PACKAGED_LIFECYCLE_UNMOUNT_LOOP_EXIT");
                 }
             }
         }
