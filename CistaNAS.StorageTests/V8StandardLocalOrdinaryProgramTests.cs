@@ -4,6 +4,8 @@ using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Configuration;
@@ -35,7 +37,11 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     public Task OrdinaryProgramMovesRenamesAndRemovesWithIndependentRetainedBackups()
         => VerifyAsync(namespaceMutations: true);
 
-    private static async Task VerifyAsync(bool namespaceMutations)
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryProgramPreservesV7GroupWritesDuringV8WritesAndIndependentRestarts()
+        => VerifyAsync(namespaceMutations: false, v7Group: true);
+
+    private static async Task VerifyAsync(bool namespaceMutations, bool v7Group = false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -52,6 +58,11 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         byte[] password = "synthetic standard program volume key"u8.ToArray();
         byte[]? group = null;
         byte[] oldLegacy = [2, 5, 4, 1, 7];
+        const string v7GroupName = "qa-standard-v7-group", v7Volume = "group__" + v7GroupName,
+            v7Password = "synthetic-v7-volume-password", v7Name = "retained-v7.bin";
+        byte[] v7Master = v7Group ? E2eeCrypto.GenerateMasterKey() : [];
+        byte[] v7Oracle = v7Group ? Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 13 + 11)).ToArray() : [];
+        string? v7FileId = null;
         Guid volume = Guid.NewGuid();
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var ct = deadline.Token;
@@ -174,6 +185,42 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     else await api.MountVolumeAsync(legacyName, legacyPassword, ct);
                     Assert.Contains(await api.ListVolumesAsync(ct), v => v.Name == legacyName);
                     Assert.Equal(oldLegacy, await api.DownloadFileAsync(legacyName, "preserved.bin"));
+                    if (v7Group)
+                    {
+                        if (phase == 1)
+                        {
+                            await api.CreateGroupAsync(v7GroupName);
+                            byte[] salt = RandomNumberGenerator.GetBytes(16);
+                            byte[] kek = E2eeCrypto.DeriveKek(owner, v7Password, salt, 600000);
+                            (byte[] Nonce, byte[] Ciphertext, byte[] Tag) wrap;
+                            try { wrap = E2eeCrypto.WrapMasterKey(v7Master, kek); }
+                            finally { CryptographicOperations.ZeroMemory(kek); }
+                            var v7 = await api.CreateV7GroupVolumeAsync(v7GroupName, wrap.Nonce, wrap.Ciphertext, wrap.Tag,
+                                salt, KdfInfo.LegacyPbkdf2(600000), ct: ct);
+                            Assert.Equal(v7Volume, v7.Name);
+                            Assert.True(v7.RequiresV7GroupTransport && v7.UsesChaCha20Chunks);
+                            await api.MountV7GroupAsync(v7GroupName, ct);
+                            v7FileId = await WriteV7Async(api, v7Volume, v7Name, v7Master, v7Oracle, ct);
+                        }
+                        else
+                        {
+                            var v7 = Assert.Single(await api.ListVolumesAsync(ct), v => v.Name == v7Volume);
+                            Assert.True(v7.RequiresV7GroupTransport && v7.UsesChaCha20Chunks);
+                            await api.MountV7GroupAsync(v7GroupName, ct);
+                        }
+                        var wrapped = await api.GetV7GroupE2eeKeyAsync(v7GroupName, ct);
+                        byte[] loginKek = E2eeCrypto.DeriveKek(owner, v7Password, wrapped.KdfSalt, wrapped.KdfIterations);
+                        try
+                        {
+                            byte[] unlocked = E2eeCrypto.UnwrapMasterKey(wrapped.WrappedNonce, wrapped.WrappedCiphertext,
+                                wrapped.WrappedTag, loginKek);
+                            try { Assert.Equal(v7Master, unlocked); }
+                            finally { CryptographicOperations.ZeroMemory(unlocked); }
+                        }
+                        finally { CryptographicOperations.ZeroMemory(loginKek); }
+                        Assert.NotNull(v7FileId);
+                        await VerifyV7Async(api, v7Volume, v7FileId!, v7Name, v7Master, v7Oracle, ct);
+                    }
                     using var client = new CistaNasV8SigningIdentityClient(origin, token, Trust());
                     var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
                     Assert.True(client.IsVerifiedNormalWriterSession && client.IsVerifiedMixedV8WriterSession && client.RequiresSignedOwnerVolumeProof);
@@ -260,6 +307,17 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         Assert.Empty(ns.Entries);
                     }
                     Assert.Equal(oldLegacy, await api.DownloadFileAsync(legacyName, "preserved.bin"));
+                    if (v7Group)
+                    {
+                        await VerifyV7Async(api, v7Volume, v7FileId!, v7Name, v7Master, v7Oracle, ct);
+                        if (phase == 2)
+                        {
+                            v7Oracle[123] ^= 0x39;
+                            await ReplaceV7FirstChunkAsync(api, v7Volume, v7FileId!, v7Master, v7Oracle, ct);
+                            await VerifyV7Async(api, v7Volume, v7FileId!, v7Name, v7Master, v7Oracle, ct);
+                        }
+                        Console.WriteLine($"V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE={phase} FULL_SHA={Convert.ToHexString(SHA256.HashData(v7Oracle))}");
+                    }
                     if (OperatingSystem.IsWindows())
                     {
                         await child.StandardInput.WriteLineAsync("CISTANAS_FIXTURE_STOP");
@@ -292,6 +350,37 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 }
                 await using var restored = V8LocalWriterAdmission.Open(pair, readOnly: true);
                 var copyStorage = new LocalStorageProvider(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), true);
+                if (v7Group)
+                {
+                    var copiedLegacyStore = new LocalStorageProvider(copiedLegacy, true);
+                    Assert.True(await restored.Groups.AsNoTracking().AnyAsync(g => g.GroupName == v7GroupName && g.OwnerUser == owner, ct));
+                    var header = Assert.IsType<CistaNAS.Web.Volume.VolumeHeader>(await new VolumeMetadataStore(copiedLegacyStore).LoadAsync(v7Volume, ct));
+                    Assert.True(header.RequiresV7GroupTransport && header.UsesChaCha20Chunks);
+                    var catalogBytes = Assert.IsType<byte[]>(await copiedLegacyStore.ReadAsync(v7Volume + "/catalog-e2ee.json", ct));
+                    var v7Catalog = Assert.IsType<CistaNAS.Web.Models.E2eeCatalog>(JsonSerializer.Deserialize<CistaNAS.Web.Models.E2eeCatalog>(
+                        catalogBytes, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }));
+                    var v7Entry = v7Catalog.Files[v7FileId!];
+                    Assert.False(v7Entry.UploadPending);
+                    Assert.Equal(v7Name, E2eeCrypto.DecryptFilename(v7Entry.EncryptedName, v7Master));
+                    await using var restoredV7 = new MemoryStream();
+                    byte[]? v7Salt = null, v7Key = null;
+                    try
+                    {
+                        for (int i = 0; i < v7Entry.ChunkCount; i++)
+                        {
+                            string objectId = v7Entry.ChunkObjectIds.Count > i && !string.IsNullOrEmpty(v7Entry.ChunkObjectIds[i])
+                                ? v7Entry.ChunkObjectIds[i] : v7FileId!;
+                            byte[] chunk = Assert.IsType<byte[]>(await new S3ChunkStore(copiedLegacyStore).ReadChunkAsync(v7Volume, objectId, i, ct));
+                            if (i == 0) { v7Salt = chunk.AsSpan(0, 16).ToArray(); v7Key = E2eeCrypto.DeriveFileKey(v7Master, v7Salt); }
+                            byte[] plain = E2eeCrypto.DecryptChunk(chunk, v7Key!, i, v7Salt!,
+                                v7Entry.ChunkRevisions.Count > i ? v7Entry.ChunkRevisions[i] : 0, E2eeCrypto.ChunkAlgorithm(true));
+                            await restoredV7.WriteAsync(plain, ct); CryptographicOperations.ZeroMemory(plain);
+                        }
+                        Assert.Equal(v7Oracle, restoredV7.ToArray());
+                        Console.WriteLine($"V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE={phase} FULL_SHA={Convert.ToHexString(SHA256.HashData(restoredV7.ToArray()))}");
+                    }
+                    finally { if (v7Key is not null) CryptographicOperations.ZeroMemory(v7Key); }
+                }
                 var verifiedVolume = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored)
                     .ReadVerifiedCreationAsync(deployment, volume, pin, ct));
                 using var localKey = V8OwnerPasswordBootstrap.Open(verifiedVolume.Proof.Scope, verifiedVolume.PasswordWrap, password);
@@ -364,14 +453,90 @@ public sealed class V8StandardLocalOrdinaryProgramTests
             }
             Console.WriteLine(namespaceMutations
                 ? "V8_STANDARD_ORDINARY_NAMESPACE_HTTPS_MOVE_RENAME_REMOVE_RESTART_INDEPENDENT_RETAINED_PAIR_LEGACY_FILE_PRESERVED"
+                : v7Group ? "V8_STANDARD_ORDINARY_V7_GROUP_AND_V8_SAME_HTTPS_THREE_RESTARTS_INDEPENDENT_BOTH_SHA"
                 : "V8_STANDARD_ORDINARY_PROGRAM_HTTPS_LOGIN_THREE_SAVES_THREE_RESTARTS_LEGACY_FILE_RETAINED");
         }
         finally
         {
             CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(password);
             if (group is not null) CryptographicOperations.ZeroMemory(group);
+            CryptographicOperations.ZeroMemory(v7Master);
             root.Delete(recursive: true);
         }
+    }
+
+    private static async Task<string> WriteV7Async(CistaNasApiClient api, string volume, string name,
+        byte[] master, byte[] data, CancellationToken ct)
+    {
+        byte[] salt = RandomNumberGenerator.GetBytes(16), key = E2eeCrypto.DeriveFileKey(master, salt);
+        const int chunkSize = 1048576;
+        var chunks = new List<byte[]>();
+        try
+        {
+            for (int ordinal = 0; ordinal < E2eeCrypto.ComputeChunkCount(data.Length, chunkSize); ordinal++)
+            {
+                int offset = ordinal * chunkSize;
+                chunks.Add(E2eeCrypto.EncryptChunk(data.AsSpan(offset, Math.Min(chunkSize, data.Length - offset)).ToArray(),
+                    key, ordinal, salt, ordinal == 0, algorithm: E2eeCrypto.ChunkAlgorithm(true)));
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+        var (id, lease) = await api.CreateFileAsync(volume, E2eeCrypto.EncryptFilename(name, master),
+            chunks.Sum(x => (long)x.Length), chunks.Count);
+        try
+        {
+            foreach (var (chunk, index) in chunks.Select((b, i) => (b, i)))
+                await api.UploadChunkAsync(volume, id, index, chunk, lease);
+            var stage = await api.ListEntriesAsync(volume, ct);
+            await api.FinalizeFileAsync(volume, id, chunks.Sum(x => (long)x.Length), lease, chunks.Count, stage.Revision);
+            return id;
+        }
+        finally { await api.ReleaseWriteLeaseAsync(volume, id, lease); }
+    }
+
+    private static async Task ReplaceV7FirstChunkAsync(CistaNasApiClient api, string volume, string id,
+        byte[] master, byte[] replacement, CancellationToken ct)
+    {
+        var before = Assert.Single((await api.ListEntriesAsync(volume, ct)).Files, x => x.FileId == id);
+        var old = await api.DownloadChunkAsync(volume, id, 0, ct, contentGeneration: before.ContentGeneration);
+        byte[] salt = old.Data.AsSpan(0, 16).ToArray(), key = E2eeCrypto.DeriveFileKey(master, salt);
+        byte[] changed;
+        try { changed = E2eeCrypto.EncryptChunk(replacement.AsSpan(0, 1048576).ToArray(), key, 0, salt, true,
+            checked(old.Revision + 1), E2eeCrypto.ChunkAlgorithm(true)); }
+        finally { CryptographicOperations.ZeroMemory(key); }
+        Assert.Equal(old.Data.Length, changed.Length);
+        string lease = await api.AcquireWriteLeaseAsync(volume, id);
+        try
+        {
+            await api.UploadChunkAsync(volume, id, 0, changed, lease, replace: true, revision: old.Revision + 1);
+            var stage = await api.ListEntriesAsync(volume, ct);
+            await api.FinalizeFileAsync(volume, id, before.EncryptedLength, lease, before.ChunkCount, stage.Revision,
+                expectedContentGeneration: before.ContentGeneration);
+            var after = Assert.Single((await api.ListEntriesAsync(volume, ct)).Files, x => x.FileId == id);
+            Assert.True(after.ContentGeneration > before.ContentGeneration);
+        }
+        finally { await api.ReleaseWriteLeaseAsync(volume, id, lease); }
+    }
+
+    private static async Task VerifyV7Async(CistaNasApiClient api, string volume, string id, string name,
+        byte[] master, byte[] expected, CancellationToken ct)
+    {
+        var entry = Assert.Single((await api.ListEntriesAsync(volume, ct)).Files, x => x.FileId == id);
+        Assert.Equal(name, E2eeCrypto.DecryptFilename(entry.EncryptedName, master));
+        await using var output = new MemoryStream();
+        byte[]? salt = null, key = null;
+        try
+        {
+            for (int i = 0; i < entry.ChunkCount; i++)
+            {
+                var chunk = await api.DownloadChunkAsync(volume, id, i, ct, contentGeneration: entry.ContentGeneration);
+                if (i == 0) { salt = chunk.Data.AsSpan(0, 16).ToArray(); key = E2eeCrypto.DeriveFileKey(master, salt); }
+                byte[] plain = E2eeCrypto.DecryptChunk(chunk.Data, key!, i, salt!, chunk.Revision, E2eeCrypto.ChunkAlgorithm(true));
+                await output.WriteAsync(plain, ct); CryptographicOperations.ZeroMemory(plain);
+            }
+            Assert.Equal(expected, output.ToArray());
+        }
+        finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
     }
 
     private static async Task<byte[]> HashAsync(V8PinnedFileReader reader, CancellationToken ct)

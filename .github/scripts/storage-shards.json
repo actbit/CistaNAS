@@ -122,6 +122,7 @@
         "CistaNAS.StorageTests.V8StandardLocalEmptyLifecycleTests.NonemptyClaimClosesOnlyWithIndependentRestoredSignedPairAndReopensExactCut",
         "CistaNAS.StorageTests.V8StandardLocalEmptyLifecycleTests.OrdinarySelectionReopensAnEmptySignedVolumeWithoutPreparedWriterFlags",
         "CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryProgramMovesRenamesAndRemovesWithIndependentRetainedBackups",
+        "CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryProgramPreservesV7GroupWritesDuringV8WritesAndIndependentRestarts",
         "CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryProgramReopensSignedVolumeAndWritesThreeGenerationsWithIndependentBackups",
         "CistaNAS.StorageTests.V8StandardLocalEmptyLifecycleTests.FreshInitializationRefusesExistingOrUnconfirmedState(scenario: \"authority\")",
         "CistaNAS.StorageTests.V8StandardLocalEmptyLifecycleTests.FreshInitializationRefusesExistingOrUnconfirmedState(scenario: \"foreign-marker\")",
