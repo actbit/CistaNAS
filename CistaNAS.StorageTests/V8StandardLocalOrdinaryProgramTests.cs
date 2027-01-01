@@ -767,12 +767,12 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
                                 if (slotEdit)
                                 {
-                                    var before = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    var policyBeforeActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     var later = await workspace.PrepareUpdateAsync(recipientSlot, [verifiedOwner], 3, recipientPhrase, ct);
                                     Assert.False(await workspace.SubmitUpdateAsync(later, ct)); // active grant must not become orphaned
-                                    var after = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
-                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(before.Policy), V8SlotSignatures.GetPolicyDigest(after.Policy));
-                                    Assert.Equal(before.PolicySignature, after.PolicySignature);
+                                    var policyAfterActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(policyBeforeActiveEdit.Policy), V8SlotSignatures.GetPolicyDigest(policyAfterActiveEdit.Policy));
+                                    Assert.Equal(policyBeforeActiveEdit.PolicySignature, policyAfterActiveEdit.PolicySignature);
                                     Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE_REFUSED POLICY_UNCHANGED");
                                 }
                             }
