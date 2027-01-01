@@ -277,6 +277,21 @@ internal static class V8StockPgNativeGuiQualification
         Set("LOGIN_PASSWORD", loginPassword);
         Set("COMMUNICATION_PASSWORD", Convert.ToBase64String(communicationPassword));
         Set("VOLUME_PASSWORD", Convert.ToBase64String(volumePassword));
+        string? auditTemp = null;
+        if (mixedWindows && !crossPeer.HasValue && !NativeRandomRequested && !NativeBoundaryRequested && !LegacyNativeRequested)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            auditTemp = Directory.CreateTempSubdirectory("qa-cistanas-r272-windows-").FullName;
+            start.Environment["TEMP"] = auditTemp; start.Environment["TMP"] = auditTemp;
+            Set("R272_PROFILE_AUDIT", "1");
+            Set("R272_TEMP_ROOT", auditTemp);
+        }
+        else
+        {
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_R272_PROFILE_AUDIT");
+            start.Environment.Remove("CISTANAS_QA_PG_GUI_R272_TEMP_ROOT");
+        }
         using var child = Process.Start(start) ?? throw new IOException("Native GUI fixture could not start.");
         var stdout = child.StandardOutput.ReadToEndAsync(ct);
         var stderr = child.StandardError.ReadToEndAsync(ct);
@@ -346,6 +361,21 @@ internal static class V8StockPgNativeGuiQualification
             {
                 Assert.Contains("V8_MIXED_WINDOWS_DEFAULT_V7_ROW_VISIBLE LEGACY_CREATE_EXPLICIT", evidence, StringComparison.Ordinal);
                 Assert.Contains("V8_MIXED_WINDOWS_DOKAN_G1_G2_G3", evidence, StringComparison.Ordinal);
+                if (auditTemp is not null)
+                {
+                    Assert.Contains("V8_R272_WINDOWS_APP_PROFILE_NUMERIC_ONLY POST_LOGIN_SIGNED_MOUNT_LOGOUT NO_OTHER_APP_FILES", evidence, StringComparison.Ordinal);
+                    // The entire app/test child temp root is independently dedicated.
+                    // Never follow reparse points or print/upload possible residual content.
+                    var pending = new Stack<string>(); pending.Push(auditTemp);
+                    while (pending.TryPop(out string? directory))
+                    {
+                        Assert.False((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0);
+                        Assert.False(Directory.EnumerateFiles(directory).Any(),
+                            "Unexpected file in isolated child temporary root.");
+                        foreach (string sub in Directory.EnumerateDirectories(directory)) pending.Push(sub);
+                    }
+                    Console.WriteLine("V8_R272_WINDOWS_ISOLATED_TEMP_AFTER_PROCESS_EXIT NO_FILES");
+                }
                 Console.WriteLine($"V8_MIXED_NATIVE_WINDOWS_DOKAN_G1_G2_G3_RELOGIN EXPECTED_SHA={sha}");
             }
             else if (dense)
@@ -373,6 +403,9 @@ internal static class V8StockPgNativeGuiQualification
                 child.Kill(entireProcessTree: true);
                 await child.WaitForExitAsync();
             }
+            if (auditTemp is not null && child.HasExited
+                && Directory.Exists(auditTemp) && !Directory.EnumerateFileSystemEntries(auditTemp).Any())
+                Directory.Delete(auditTemp);
         }
     }
 }
