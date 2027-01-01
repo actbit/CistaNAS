@@ -32,8 +32,15 @@ internal static class V8PasswordVaultConsentEndpoints
         app.MapV8PasswordVaultEnvelope(deploymentId, drain, active);
     }
 
+    internal static void MapStandardV8PasswordVault(this IEndpointRouteBuilder app, V8StandardLocalServing writer)
+    {
+        if (writer.Claim.Active.WriterId is null) throw new InvalidOperationException("Exact active standard vault claim required.");
+        app.MapV8PasswordVaultConsent(writer.DeploymentId, writer.Drain, modeForAccount: writer.OwnerModeForAccount);
+        app.MapV8PasswordVaultEnvelope(writer.DeploymentId, writer.Drain, strictStandard: true);
+    }
+
     private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain writerDrain,
-        V8PostgreSqlWriterAdmission.State? active = null, string? mode = null)
+        V8PostgreSqlWriterAdmission.State? active = null, string? mode = null, Func<string, string>? modeForAccount = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));
@@ -49,7 +56,8 @@ internal static class V8PasswordVaultConsentEndpoints
             var account = await V8PasswordVaultAccount.ResolveAsync(true, deploymentId, ctx, users);
             if (account is null) return Results.Unauthorized();
             var consent = await store.ReadConsentAsync(account, ctx.RequestAborted);
-            if (mode is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = mode;
+            string? authenticatedMode = modeForAccount?.Invoke(account.AccountId) ?? mode;
+            if (authenticatedMode is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = authenticatedMode;
             return Results.Ok(new ConsentResponse(deploymentId, account.AccountId, consent.Revision, consent.Enabled));
         });
 

@@ -40,7 +40,7 @@ internal sealed record V8PasswordVaultConsent(long Revision, bool Enabled);
 
 /// <summary>No route, no auto-enrollment, no encryption or interpretation of payload here.
 /// An authenticated caller must explicitly opt in and pass only client-encrypted bytes.</summary>
-internal sealed class V8PasswordVaultStore(AppDbContext db)
+internal sealed class V8PasswordVaultStore(AppDbContext db, V8StandardLocalControlPlane? standard = null)
 {
     internal const int MaxEnvelopeBytes = 32 * 1024;
     // A bounded opaque blob, not a server assertion that the bytes are valid encrypted vault data.
@@ -57,7 +57,13 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
         if (expectedConsentRevision is < 0 or long.MaxValue || (expectedConsentRevision == 0 && !enabled))
             return false;
         RequireStandaloneWrite();
-        return await SetConsentCoreAsync(account, expectedConsentRevision, enabled, ct);
+        if (standard is null) return await SetConsentCoreAsync(account, expectedConsentRevision, enabled, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (!await standard.LockAsync(db, account.DeploymentId, ct)) return false;
+        if (expectedConsentRevision == 0 && await db.Set<V8PasswordVaultConsentRecord>().CountAsync(ct) >= V8StoppedVaultVerifier.MaxAccounts) return false;
+        bool written = await SetConsentCoreAsync(account, expectedConsentRevision, enabled, ct);
+        if (written) await transaction.CommitAsync(ct);
+        return written;
     }
 
     internal async Task<bool> TrySetVerifiedConsentAsync(V8PasswordVaultAccount account, long expectedConsentRevision,
@@ -117,7 +123,7 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
     internal async Task<V8PasswordVaultWrite> WriteAsync(V8PasswordVaultAccount account, long expectedRevision,
         ReadOnlyMemory<byte> envelope, CancellationToken ct = default)
     {
-        if (expectedRevision is < 0 or long.MaxValue || envelope.Length is < MinEnvelopeBytes or > MaxEnvelopeBytes)
+        if (standard is not null || expectedRevision is < 0 or long.MaxValue || envelope.Length is < MinEnvelopeBytes or > MaxEnvelopeBytes)
             return V8PasswordVaultWrite.Invalid;
         RequireStandaloneWrite();
         return await WriteEnvelopeAsync(account, expectedRevision, envelope.ToArray(), ct);
@@ -129,6 +135,8 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
     {
         if (active is not null && (!db.Database.IsNpgsql() || active.WriterId is null || active.DeploymentId != account.DeploymentId
             || !V8VaultEnvelopeWire.IsSupportedShape(envelope.Span))) return V8PasswordVaultWrite.Invalid;
+        if (standard is not null && (active is not null || !V8VaultEnvelopeWire.IsSupportedShape(envelope.Span)))
+            return V8PasswordVaultWrite.Invalid;
         if (expectedConsentRevision <= 0 || expectedRevision is < 0 or long.MaxValue
             || envelope.Length is < MinEnvelopeBytes or > MaxEnvelopeBytes)
             return V8PasswordVaultWrite.Invalid;
@@ -136,6 +144,11 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
         byte[] snapshot = envelope.ToArray();
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         if (active is not null && await V8PostgreSqlWriterAdmission.LockActiveDbAsync(db, active, ct) != 1)
+            return V8PasswordVaultWrite.Conflict;
+        if (standard is not null && !await standard.LockAsync(db, account.DeploymentId, ct))
+            return V8PasswordVaultWrite.Conflict;
+        if (standard is not null && expectedRevision == 0 &&
+            await db.Set<V8PasswordVaultRecord>().CountAsync(ct) >= V8StoppedVaultVerifier.MaxAccounts)
             return V8PasswordVaultWrite.Conflict;
         // Hold the same consent row lock used by TrySetConsentAsync until the envelope commits.
         int guarded = await ConsentRows(account).Where(v => v.Enabled && v.Revision == expectedConsentRevision)
