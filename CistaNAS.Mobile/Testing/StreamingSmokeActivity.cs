@@ -414,10 +414,12 @@ public sealed class StreamingSmokeActivity : Activity
                         // and native lifecycle, never system security relaxation.
                         var keyguard = (KeyguardManager?)GetSystemService(KeyguardService)
                             ?? throw new InvalidOperationException("Missing keyguard service");
+                        var power = (Android.OS.PowerManager?)GetSystemService(PowerService)
+                            ?? throw new InvalidOperationException("Missing power service");
                         bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
                             & Android.Views.WindowManagerFlags.Secure) != 0;
                         if (keyguard.IsDeviceSecure || keyguard.IsKeyguardSecure ||
-                            keyguard.IsKeyguardLocked || !Secure() || !player.IsPlaying)
+                            keyguard.IsKeyguardLocked || !power.IsInteractive || !Secure() || !player.IsPlaying)
                             throw new IOException("Unexpected initial synthetic swipe-keyguard viewer state");
                         Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCK_READY");
                         string? lastLockState = null;
@@ -427,13 +429,13 @@ public sealed class StreamingSmokeActivity : Activity
                             bool locked = keyguard.IsKeyguardLocked;
                             bool resumed = Field<bool>(viewer, "_resumed");
                             bool playing = player.IsPlaying;
-                            string state = $"KEYGUARD={locked} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
+                            string state = $"KEYGUARD={locked} INTERACTIVE={power.IsInteractive} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
                             if (state != lastLockState)
                             {
                                 lastLockState = state;
                                 Log.Info("CistaNASSmoke", "V8_R283_NATIVE_LOCK_OBSERVED " + state);
                             }
-                            if (!resumed && !playing && !sleepPauseObserved)
+                            if (!power.IsInteractive && !resumed && !playing && !sleepPauseObserved)
                             {
                                 if (!Secure() || Field<bool>(viewer, "_mediaFailed")
                                     || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
@@ -441,13 +443,24 @@ public sealed class StreamingSmokeActivity : Activity
                                 sleepPauseObserved = true;
                                 Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_SLEEP_PAUSED SECURE_FLAG_RETAINED");
                             }
-                            return sleepPauseObserved && locked && !resumed && !playing;
+                            return sleepPauseObserved && !power.IsInteractive && !resumed && !playing;
                         });
-                        if (!Secure() || Field<bool>(viewer, "_mediaFailed")
+                        // The host has not sent the swipe key yet. Observe actual wake
+                        // and a still-locked paused viewer before publishing its marker.
+                        await WaitUntilAsync(() => power.IsInteractive && keyguard.IsKeyguardLocked
+                            && !Field<bool>(viewer, "_resumed") && !player.IsPlaying);
+                        await Task.Delay(500);
+                        if (!power.IsInteractive || !keyguard.IsKeyguardLocked || Field<bool>(viewer, "_resumed")
+                            || player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
                             || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
                             throw new IOException("Lock did not preserve expected private viewer state");
-                        Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED");
-                        await WaitUntilAsync(() => !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed"));
+                        Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED DISPLAY_AWAKE");
+                        await WaitUntilAsync(() =>
+                        {
+                            string state = $"KEYGUARD={keyguard.IsKeyguardLocked} INTERACTIVE={power.IsInteractive} RESUMED={Field<bool>(viewer, "_resumed")} PLAYING={player.IsPlaying} SECURE={Secure()}";
+                            if (state != lastLockState) { lastLockState = state; Log.Info("CistaNASSmoke", "V8_R283_NATIVE_UNLOCK_OBSERVED " + state); }
+                            return power.IsInteractive && !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed");
+                        });
                         if (player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
                             || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
                             throw new IOException("Unlock unexpectedly resumed or replaced the native viewer");
