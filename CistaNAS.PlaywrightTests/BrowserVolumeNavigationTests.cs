@@ -7,6 +7,23 @@ namespace CistaNAS.PlaywrightTests;
 
 public partial class E2eeBrowserTests
 {
+    [Fact]
+    public async Task LegacyServerDoesNotDefaultNewVolumeCreationToLegacy()
+    {
+        await using var context = await fixture.CreateAnonymousContextAsync();
+        var page = await context.NewPageAsync();
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
+        var toggle = page.GetByRole(AriaRole.Button, new() { Name = "旧方式で作成（任意）", Exact = true });
+        await toggle.WaitForAsync();
+        await Assertions.Expect(page.GetByText("新規作成は V8 が既定です。", new() { Exact = true })).ToBeVisibleAsync();
+        var legacy = page.GetByText("ボリューム作成", new() { Exact = true });
+        await Assertions.Expect(legacy).ToHaveCountAsync(0);
+        await toggle.ClickAsync();
+        await Assertions.Expect(legacy).ToBeVisibleAsync();
+        await toggle.ClickAsync();
+        await Assertions.Expect(legacy).ToHaveCountAsync(0);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

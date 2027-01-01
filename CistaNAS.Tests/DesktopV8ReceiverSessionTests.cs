@@ -353,8 +353,12 @@ public sealed class DesktopV8ReceiverSessionTests
         Assert.Single(model.Volumes, v => v.Name == "legacy-v7");
         await model.RetryV8CreationProfileCommand.ExecuteAsync(null);
         Assert.True(model.V8CreationProfileResolved);
+        Assert.True(model.V8CreationUnavailable);
+        Assert.False(model.LegacyCreationVisible);
+        model.ShowLegacyCreation = true;
         Assert.True(model.LegacyCreationVisible);
         await model.LogoutCommand.ExecuteAsync(null);
+        Assert.False(model.ShowLegacyCreation);
         Assert.False(model.V8CreationProfileResolved);
     }
 

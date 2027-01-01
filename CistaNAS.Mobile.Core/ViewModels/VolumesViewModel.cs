@@ -413,22 +413,18 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [RelayCommand]
     private void CreateVolume()
     {
-        if (!V8CreationProfileResolved && app.Session.BaseAddress?.Scheme != Uri.UriSchemeHttp) return;
-        if (IsV8DefaultCreation)
-        {
-            // Do not silently fall back to a V7 creation if V8 enrollment or
-            // the signed owner route has not completed its capability probe.
-            if (HasV8OwnerVolumes) OpenV8OwnerVolumes();
-            else if (HasV8SigningIdentity) OpenV8SigningIdentity();
-            return;
-        }
-        if (!IsV8LimitedControlPlane) app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
+        if (!V8CreationProfileResolved || IsV8LimitedControlPlane) return;
+        // Default action is V8, including on an explicitly legacy server.
+        // An unprepared server never silently creates a legacy volume.
+        if (IsV8DefaultCreation && HasV8OwnerVolumes) OpenV8OwnerVolumes();
+        else if (IsV8DefaultCreation && HasV8SigningIdentity) OpenV8SigningIdentity();
+        else Error = "V8 新規作成にはサーバーの準備が必要です。旧方式で作成する場合は別のボタンを選んでください。";
     }
 
     [RelayCommand]
     private void CreateLegacyVolume()
     {
-        if (V8CreationProfileResolved && IsV8DefaultCreation && !IsV8LimitedControlPlane)
+        if (V8CreationProfileResolved && !IsV8LimitedControlPlane)
             app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
     }
 

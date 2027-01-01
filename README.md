@@ -12,7 +12,7 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 
 ## V8 status
 
-The intended default for new group volumes is V8; existing V7 volumes remain usable on the same server without automatic migration. Prepared mixed-writer deployments expose signed V8 creation and ordinary HTTPS file writes. Standard SQLite/local and explicitly qualified PostgreSQL/S3 require different preparation and independent recovery checks. An unprepared deployment must not silently fall back to unsafe writes. Standard SQLite slot mutations and the optional vault, and independent PG/S3 recovery activation, remain work in progress.
+New group-volume creation defaults to V8 in the desktop, Android and browser clients, including on an unprepared server. The client shows preparation guidance when V8 creation is unavailable; legacy creation requires an explicit separate choice. Existing V7 volumes remain usable on the same server without automatic migration. Prepared mixed-writer deployments expose signed V8 creation and ordinary HTTPS file writes. Standard SQLite/local and explicitly qualified PostgreSQL/S3 require different preparation and independent recovery checks. An unprepared deployment must not silently fall back to unsafe writes. Standard SQLite slot mutations and the optional vault, and independent PG/S3 recovery activation, remain work in progress.
 
 - [V8 design (Japanese)](docs/CistaNAS-v8-volume-slots-design.md)
 - [Current capabilities, admission and recovery constraints (Japanese)](docs/v8-current-status.ja.md)
