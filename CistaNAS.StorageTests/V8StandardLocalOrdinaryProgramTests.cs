@@ -81,9 +81,59 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     public Task ExplicitLowBackupBudgetRefusesBeforeActiveClaimThenAdequateBudgetWritesAndRestores()
         => VerifyAsync(namespaceMutations: false, lowBudgetGuard: true);
 
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedAccountRotationPreservesV7V8AndRevokesOldSession()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, accountRotation: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedLegacyWrapBlocksAccountRotationWithoutDataLoss()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, accountRotation: true, blockedRotation: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedLogAuditKeepsSyntheticSecretsOutOfRealFailuresAndWriteLogs()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, logAudit: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedV8StoreUnavailableDuringFinalDoesNotWriteLegacyAndCanRetryExactFinal()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, v8StoreOutage: true);
+
+    private sealed class OutageFinalObserver(HttpMessageHandler inner,
+        Func<Func<Task<HttpResponseMessage>>,CancellationToken,Task<HttpResponseMessage>> fault) : DelegatingHandler(inner)
+    {
+        internal int Stages,Finals; internal string? FinalSha;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            Assert.True(request.RequestUri is {IsLoopback:true,Scheme:"https"});
+            if (request.Method==HttpMethod.Post && request.RequestUri!.AbsolutePath.Contains("/stage/",StringComparison.Ordinal)) Stages++;
+            if(request.Method==HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/final-compact",StringComparison.Ordinal))
+            {
+                string digest=Convert.ToHexString(SHA256.HashData(await request.Content!.ReadAsByteArrayAsync(ct)));
+                FinalSha ??= digest;Assert.Equal(FinalSha,digest);
+                if(++Finals==1)return await fault(()=>base.SendAsync(request,ct),ct);
+            }
+            return await base.SendAsync(request,ct);
+        }
+    }
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedMissingReferencedLegacyObjectMustRefuseClosedBackup()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, legacyMissingChunk: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedShortReferencedLegacyObjectMustRefuseClosedBackup()
+        => VerifyAsync(namespaceMutations:false,v7Group:true,legacyMissingChunk:true,legacyCorruption:"short");
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedAlteredReferencedLegacyObjectMustRefuseClosedBackup()
+        => VerifyAsync(namespaceMutations:false,v7Group:true,legacyMissingChunk:true,legacyCorruption:"sha");
+
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryMixedMissingLegacyCatalogMustRefuseClosedBackup()
+        => VerifyAsync(namespaceMutations:false,v7Group:true,legacyMissingChunk:true,legacyCorruption:"catalog");
+
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false)
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing")
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -96,6 +146,9 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         string interruptionPath = Path.Combine(layout.LegacyRoot, interruptionObject);
         string? interruptionSha = null;
         const string loginName = "qa-standard-program-owner", loginPassword = "synthetic-normal-login9!", name = "standard.bin";
+        const string changedLoginPassword = "synthetic-rotated-login9!";
+        const string plaintextMarker = "QA_PLAINTEXT_SENTINEL_20261231_CISTANAS_8";
+        const string wrongLoginMarker = "QA_WRONG_LOGIN_SENTINEL_20261231!";
         string owner = loginName;
         const string legacyName = "standard-legacy", legacyPassword = "synthetic-legacy-unlock9!";
         byte[] phrase = "synthetic standard program communication"u8.ToArray();
@@ -190,16 +243,31 @@ public sealed class V8StandardLocalOrdinaryProgramTests
             }
 
             byte[] oracle = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 19 + 7)).ToArray();
+            if (logAudit) System.Text.Encoding.UTF8.GetBytes(plaintextMarker).CopyTo(oracle,123);
             V8PinnedReadScope? previous = null;
             long catalog = 0;
             string? retainedCiphertextSet = null;
             int retainedObjects = 0;
             for (int phase = 1; phase <= (namespaceMutations ? 5 : 3); phase++)
             {
+                byte[]? priorOracle = v8StoreOutage && phase==2 ? oracle.ToArray() : null;
                 if (phase is 2 or 3) oracle[^phase] ^= (byte)(0x20 + phase);
                 var before = Directory.GetDirectories(backups).ToHashSet(StringComparer.Ordinal);
                 bool interruptNow = interruptMixedBackup && phase == 2;
-                var priorBackupInventory = interruptNow ? before.Order(StringComparer.Ordinal).ToDictionary(
+                bool missingNow=legacyMissingChunk && phase==2;
+                string? removedLegacy=null, heldLegacy=null, removedSha=null, alteredSha=null;
+                void RestoreLegacyFault()
+                {
+                    if(heldLegacy is null || !File.Exists(heldLegacy))return;
+                    if(File.Exists(removedLegacy!))
+                    {
+                        if(alteredSha is null || FileSha(removedLegacy!)!=alteredSha)throw new IOException("Unexpected fixture object reappeared; do not overwrite it.");
+                        File.Move(removedLegacy!,Path.Combine(root.FullName,"isolated-altered-v7-object-"+Guid.NewGuid().ToString("N")));
+                    }
+                    File.Move(heldLegacy,removedLegacy!);
+                    Assert.Equal(removedSha,FileSha(removedLegacy!));
+                }
+                var priorBackupInventory = (interruptNow || missingNow) ? before.Order(StringComparer.Ordinal).ToDictionary(
                     path => path, PairInventory, StringComparer.Ordinal) : null;
                 string? interruptedPath = null;
                 bool exposedFinal = false;
@@ -233,6 +301,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 config.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "false";
                 config.Environment["CistaNas__Backup__Enabled"] = "false";
                 config.Environment["CistaNas__Jwt__SigningKey"] = "synthetic-standard-program-jwt-fixture-over-32-bytes";
+                if (logAudit && phase == 1) config.Environment["CistaNas__Auth__AuthRateLimitPerMinute"]="2";
                 config.Environment["CistaNas__V8__StandardLocal__VolumePins__0__VolumeId"] = volume.ToString("D");
                 config.Environment["CistaNas__V8__StandardLocal__VolumePins__0__OwnerId"] = owner;
                 config.Environment["CistaNas__V8__StandardLocal__VolumePins__0__OwnerFingerprint"] = pin.Fingerprint;
@@ -303,6 +372,11 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 }
                 using var child = new Process { StartInfo = config, EnableRaisingEvents = true };
                 var lines = new ConcurrentQueue<string>();
+                var auditMarkers = new List<string>();
+                if(logAudit) auditMarkers.AddRange([loginPassword,legacyPassword,v7Password,plaintextMarker,wrongLoginMarker,
+                    System.Text.Encoding.UTF8.GetString(phrase),System.Text.Encoding.UTF8.GetString(password),
+                    "synthetic-standard-program-jwt-fixture-over-32-bytes",
+                    Convert.ToBase64String(group!),Convert.ToHexString(group!),Convert.ToBase64String(v7Master),Convert.ToHexString(v7Master)]);
                 var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
                 void Receive(string? line)
                 {
@@ -329,13 +403,14 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         Assert.False(profile.Headers.Contains("X-CistaNAS-V8-Control-Plane"));
                     }
                     var api = new CistaNasApiClient(transport);
-                    string token = await api.LoginAsync(loginName, loginPassword, ct);
+                    string token = await api.LoginAsync(loginName, accountRotation && !blockedRotation && phase > 1 ? changedLoginPassword : loginPassword, ct);
                     api.SetToken(token);
+                    if(logAudit) auditMarkers.Add(token);
                     if (phase == 1)
                     {
                         if (actualFirstSetup && createSecondVolume)
                             await api.CreateUserAsync(otherOwner, otherLogin);
-                        await api.CreateVolumeAsync(legacyName, loginName, legacyPassword, encrypted: true, ct: ct);
+                        await api.CreateVolumeAsync(legacyName, loginName, legacyPassword, encrypted: !accountRotation || blockedRotation, ct: ct);
                         await api.UploadFileAsync(legacyName, "preserved.bin", oldLegacy);
                     }
                     else await api.MountVolumeAsync(legacyName, legacyPassword, ct);
@@ -377,7 +452,83 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         Assert.NotNull(v7FileId);
                         await VerifyV7Async(api, v7Volume, v7FileId!, v7Name, v7Master, v7Oracle, ct);
                     }
-                    using var client = new CistaNasV8SigningIdentityClient(origin, token, Trust());
+                    int stagesBeforeRetry=0;
+                    OutageFinalObserver? outage = null;
+                    if(v8StoreOutage && phase==2)
+                    {
+                        outage=new(Trust(),async (send,stop)=>
+                        {
+                            Assert.NotNull(previous);Assert.NotNull(v7FileId);Assert.NotNull(priorOracle);
+                            string fixture=Path.GetFullPath(root.FullName)+Path.DirectorySeparatorChar;
+                            string live=Path.GetFullPath(layout.V8Root);
+                            string held=Path.GetFullPath(Path.Combine(root.FullName,"v8-unavailable-exact-fixture"));
+                            var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+                            Assert.StartsWith(fixture,live,comparison);Assert.StartsWith(fixture,held,comparison);
+                            Assert.False(Directory.Exists(held));Assert.False(File.Exists(held));
+                            Assert.True(Directory.Exists(live));
+                            string dbPath=Path.GetFullPath(layout.DatabasePath);
+                            // This exact synthetic V7 catalog coordination file can be
+                            // briefly held exclusively by the live product after a response.
+                            // Observe it after release, never unlock, omit, or change it.
+                            string catalogLock=Path.GetFullPath(Path.Combine(layout.LegacyRoot,"catalog-e2ee",Uri.EscapeDataString(v7Volume)));
+                            async Task<string[]> LegacyObjectsAsync()
+                            {
+                                var rows=new List<string>();
+                                foreach(string path in Directory.EnumerateFiles(layout.LegacyRoot,"*",SearchOption.AllDirectories)
+                                    .Where(p=>!new[]{dbPath,dbPath+"-wal",dbPath+"-shm",dbPath+"-journal"}.Contains(Path.GetFullPath(p),OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal)))
+                                {
+                                    string digest;
+                                    int attempts=0;
+                                    while(true)
+                                    {
+                                        try { digest=FileSha(path);break; }
+                                        catch(IOException) when(string.Equals(Path.GetFullPath(path),catalogLock,comparison) && attempts++<100)
+                                        { await Task.Delay(50,stop); }
+                                    }
+                                    if(attempts>0)Console.WriteLine($"V8_R226_OBSERVER_WAITED_FOR_EXACT_CATALOG_LOCK RETRIES={attempts}");
+                                    rows.Add($"{Path.GetRelativePath(layout.LegacyRoot,path)}:{new FileInfo(path).Length}:{digest}");
+                                }
+                                return rows.Order(StringComparer.Ordinal).ToArray();
+                            }
+                            string[] oldObjects=PairInventory(live);string[] oldLegacyObjects=await LegacyObjectsAsync();
+                            string oldDb=await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath,stop);
+                            // Move only the dedicated synthetic V8 object root
+                            // out of the product's configured path. No real or
+                            // shared store, no deletion or security changes.
+                            Directory.Move(live,held);
+                            HttpResponseMessage? reply=null;
+                            try
+                            {
+                                reply=await send();
+                                Assert.Equal(HttpStatusCode.Conflict,reply.StatusCode);
+                                Assert.False(Directory.Exists(live));Assert.False(File.Exists(live));
+                                Assert.Equal(oldObjects,PairInventory(held));
+                                Assert.Equal(oldLegacyObjects,await LegacyObjectsAsync());
+                                Assert.Equal(oldDb,await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath,stop));
+                                await using(var check=V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath,readOnly:true))
+                                {
+                                    Assert.False(await check.Set<V8SaveOperationReceipt>().AnyAsync(r=>r.FileId==previous!.File.FileId && r.CompletedGeneration==2,stop));
+                                    var current=await check.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r=>r.FileId==previous!.File.FileId,stop);
+                                    Assert.Equal(1,current.Generation);
+                                }
+                                // V7 actual read while V8 store remains absent.
+                                await VerifyV7Async(api,v7Volume,v7FileId!,v7Name,v7Master,v7Oracle,stop);
+                                Assert.False(Directory.Exists(live));Assert.Equal(oldObjects,PairInventory(held));
+                                Console.WriteLine($"V8_R226_REAL_LOCAL_STORE_ABSENT_FINAL_409 G1_CURRENT NO_G2_RECEIPT V7_STORE_NO_WRITE_AT_FINAL V7_FULL_SHA={Convert.ToHexString(SHA256.HashData(v7Oracle))}");
+                                return reply;
+                            }
+                            catch{reply?.Dispose();throw;}
+                            finally
+                            {
+                                // Preserve any unexpected newly-created fixture
+                                // object separately, never overwrite it.
+                                if(Directory.Exists(live))Directory.Move(live,Path.Combine(root.FullName,"unexpected-v8-root-"+Guid.NewGuid().ToString("N")));
+                                if(File.Exists(live))File.Move(live,Path.Combine(root.FullName,"unexpected-v8-file-"+Guid.NewGuid().ToString("N")));
+                                Directory.Move(held,live);
+                            }
+                        });
+                    }
+                    using var client = new CistaNasV8SigningIdentityClient(origin, token, outage is not null ? outage : Trust());
                     var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
                     Assert.True(client.IsVerifiedNormalWriterSession && client.IsVerifiedMixedV8WriterSession && client.RequiresSignedOwnerVolumeProof);
                     Assert.False(client.IsExclusiveV8VolumeHome);
@@ -410,7 +561,24 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         using var draft = await client.PrepareNormalOwnerStreamAsync(session, ownVolume, enrollment.Card, name,
                             oracle.Length, previous is null ? null : name, previous, catalog, password, phrase, ct, ct);
                         using var contents = new MemoryStream(oracle, writable: false);
-                        var saved = await draft.SaveAsync(contents, ct);
+                        V8PinnedReadScope saved;
+                        if(outage is not null)
+                        {
+                            var rejected=await Assert.ThrowsAsync<HttpRequestException>(()=>draft.SaveAsync(contents,ct));
+                            Assert.Equal(HttpStatusCode.Conflict,rejected.StatusCode);
+                            Assert.True(draft.CanConfirmFinal);Assert.Equal(1,outage.Finals);stagesBeforeRetry=outage.Stages;Assert.True(stagesBeforeRetry>0);
+                            var current=await ListAsync();
+                            var old=Assert.Single(current.Entries,e=>e.RelativePath==name);
+                            Assert.Equal(previous,old.FileScope);
+                            using(var r=await client.OpenVerifiedOwnerPinnedFileAsync(session,previous!,old.VerifiedMetadata!,group!,ct))
+                                Assert.Equal(SHA256.HashData(priorOracle!),await HashAsync(r,ct));
+                            saved=await draft.SaveAsync(null,ct);
+                            Assert.Equal(2,outage.Finals);Assert.Equal(stagesBeforeRetry,outage.Stages);
+                            await using var check=V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath,readOnly:true);
+                            Assert.Equal(1,await check.Set<V8SaveOperationReceipt>().CountAsync(r=>r.SaveId==draft.Operation && r.CompletedGeneration==2,ct));
+                            Console.WriteLine($"V8_R226_RESTORED_EXACT_OBJECT_ROOT SAME_FINAL_SHA={outage.FinalSha} STAGES={outage.Stages} NO_RESTAGE G2_RECEIPT_ONE");
+                        }
+                        else saved = await draft.SaveAsync(contents, ct);
                         Assert.Equal(phase, saved.ContentGeneration);
                         if (previous is not null) Assert.Equal(previous.File, saved.File);
                         previous = saved;
@@ -547,6 +715,168 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         }
                         Console.WriteLine($"V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE={phase} FULL_SHA={Convert.ToHexString(SHA256.HashData(v7Oracle))}");
                     }
+                    if (logAudit && phase == 1)
+                    {
+                        // Two-request configured normal auth budget: one valid
+                        // login already occurred, now one ordinary failed login
+                        // and one real server-side 429. Only test-owned loopback.
+                        Assert.True(origin.IsLoopback);
+                        using var rejectedHttp=new HttpClient(Trust()){BaseAddress=origin};
+                        async Task CheckNoSecretResponse(HttpResponseMessage response)
+                        {
+                            string body=await response.Content.ReadAsStringAsync(ct);
+                            Assert.False(auditMarkers.Any(secret=>body.Contains(secret,StringComparison.Ordinal)),"A synthetic secret marker appeared in a response.");
+                            Assert.DoesNotContain("accessToken",body,StringComparison.OrdinalIgnoreCase);
+                        }
+                        using(var denied=await rejectedHttp.PostAsJsonAsync("/api/v1/auth/login",new{username=loginName,password=wrongLoginMarker},ct))
+                        {
+                            Assert.Equal(HttpStatusCode.Unauthorized,denied.StatusCode);
+                            await CheckNoSecretResponse(denied);
+                        }
+                        string beforeLimit=await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath,ct);
+                        string[] objects=PairInventory(layout.V8Root);
+                        using(var limited=await rejectedHttp.PostAsJsonAsync("/api/v1/auth/login",new{username=loginName,password=loginPassword},ct))
+                        {
+                            Assert.Equal(HttpStatusCode.TooManyRequests,limited.StatusCode);
+                            Assert.NotNull(limited.Headers.RetryAfter);
+                            await CheckNoSecretResponse(limited);
+                        }
+                        Assert.Equal(beforeLimit,await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath,ct));
+                        Assert.Equal(objects,PairInventory(layout.V8Root));
+                        var verified=await ListAsync();
+                        var entry=Assert.Single(verified.Entries,e=>e.RelativePath==name);
+                        Assert.Equal(previous,entry.FileScope);
+                        using var read=await client.OpenVerifiedOwnerPinnedFileAsync(session,previous!,entry.VerifiedMetadata!,group!,ct);
+                        Assert.Equal(SHA256.HashData(oracle),await HashAsync(read,ct));
+                        Console.WriteLine("V8_R345_ACTUAL_WRONG_LOGIN_401_REAL_RATE_LIMIT_429_NO_SECRET_IN_BODY_G1_UNCHANGED");
+                    }
+                    if (accountRotation && phase == 1)
+                    {
+                        Assert.True(v7Group);Assert.NotNull(previous);Assert.NotNull(v7FileId);
+                        string beforeRotation = await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath, ct);
+                        string[] beforeV8Objects = PairInventory(layout.V8Root);
+                        // The SQLite files are separately covered by the
+                        // authoritative logical digest. Exclude precisely their
+                        // known paths; retain every ordinary legacy object.
+                        // Only this fixture's mounted plain volume has a persistent writer handle.
+                        // Windows requires a read-only observer to share that existing write access.
+                        // No production lock, backup gate, or other object hash is relaxed.
+                        string mountedLegacyPath=Path.GetFullPath(Path.Combine(layout.LegacyRoot,legacyName,"volume.dat"));
+                        string StableLegacySha(string p)
+                        {
+                            if (!string.Equals(Path.GetFullPath(p),mountedLegacyPath,OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+                                return FileSha(p);
+                            var before=new FileInfo(p);
+                            long length=before.Length;
+                            var modified=before.LastWriteTimeUtc;
+                            using var stream=new FileStream(p,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);
+                            Assert.Equal(length,stream.Length);
+                            byte[] first=SHA256.HashData(stream);
+                            Assert.Equal(length,stream.Position);
+                            stream.Position=0;
+                            byte[] second=SHA256.HashData(stream);
+                            Assert.Equal(length,stream.Position);
+                            Assert.Equal(first,second);
+                            Assert.Equal(length,stream.Length);
+                            before.Refresh();
+                            Assert.Equal(length,before.Length);
+                            Assert.Equal(modified,before.LastWriteTimeUtc);
+                            return Convert.ToHexString(first);
+                        }
+                        string dbPath=Path.GetFullPath(layout.DatabasePath);
+                        string[] LegacyObjects()=>Directory.EnumerateFiles(layout.LegacyRoot,"*",SearchOption.AllDirectories)
+                            .Where(p=>!new[]{dbPath,dbPath+"-wal",dbPath+"-shm",dbPath+"-journal"}.Contains(Path.GetFullPath(p),OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal))
+                            .Select(p=>$"{Path.GetRelativePath(layout.LegacyRoot,p)}:{new FileInfo(p).Length}:{StableLegacySha(p)}")
+                            .Order(StringComparer.Ordinal).ToArray();
+                        string[] beforeLegacyCipher=LegacyObjects();
+                        using var staleHttp = new HttpClient(Trust()) { BaseAddress = origin };
+                        staleHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",token);
+                        using (var valid = await staleHttp.GetAsync("/api/v8/signing-identity",ct))
+                            Assert.Equal(HttpStatusCode.OK,valid.StatusCode);
+                        if (blockedRotation)
+                        {
+                            var denied = await Assert.ThrowsAsync<HttpRequestException>(()=>api.ChangePasswordAsync(loginPassword,changedLoginPassword));
+                            Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                            Assert.Equal(beforeRotation,await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath,ct));
+                        }
+                        else await api.ChangePasswordAsync(loginPassword,changedLoginPassword);
+                        Assert.Equal(beforeV8Objects,PairInventory(layout.V8Root));
+                        // Compare unchanged legacy objects before any fresh read or
+                        // mount changes the valid V7 transport-accounting state.
+                        Assert.Equal(beforeLegacyCipher,LegacyObjects());
+                        using (var previousLogin = await staleHttp.GetAsync("/api/v8/signing-identity",ct))
+                            Assert.Equal(blockedRotation ? HttpStatusCode.OK : HttpStatusCode.Unauthorized,previousLogin.StatusCode);
+                        using var freshHttp=new HttpClient(Trust()){BaseAddress=origin};
+                        var freshApi=new CistaNasApiClient(freshHttp);
+                        var wrong=await Assert.ThrowsAsync<HttpRequestException>(()=>freshApi.LoginAsync(loginName,
+                            blockedRotation ? changedLoginPassword : loginPassword,ct));
+                        Assert.Equal(HttpStatusCode.Unauthorized,wrong.StatusCode);
+                        string fresh=await freshApi.LoginAsync(loginName,blockedRotation ? loginPassword : changedLoginPassword,ct);
+                        Assert.NotEqual(token,fresh);
+                        freshApi.SetToken(fresh);
+                        await freshApi.MountV7GroupAsync(v7GroupName,ct);
+                        await VerifyV7Async(freshApi,v7Volume,v7FileId!,v7Name,v7Master,v7Oracle,ct);
+                        using var freshClient=new CistaNasV8SigningIdentityClient(origin,fresh,Trust());
+                        var freshOwn=Assert.IsType<V8OwnSigningIdentity>(await freshClient.GetOwnAsync(ct));
+                        var freshScope=freshClient.BindOwnerVolumes(freshOwn,deployment,pin);
+                        var freshVolume=Assert.IsType<V8OwnOwnerVolume>(await freshClient.ReadOwnOwnerVolumeAsync(freshScope,volume,ct));
+                        using var unlock=V8OwnerPasswordBootstrap.Open(freshVolume.Scope,freshVolume.PasswordWrap,password);
+                        byte[] freshGroup=unlock.Borrow().ToArray();
+                        try
+                        {
+                            Assert.Equal(group,freshGroup);
+                            var current=Assert.IsType<V8VerifiedNamespace>(await freshClient.ListVerifiedOwnerNamespaceAsync(freshScope,enrollment.Card,volume,1,freshGroup,ct));
+                            var item=Assert.Single(current.Entries,e=>e.RelativePath==name);
+                            Assert.Equal(previous,item.FileScope);
+                            using var read=await freshClient.OpenVerifiedOwnerPinnedFileAsync(freshScope,previous!,item.VerifiedMetadata!,freshGroup,ct);
+                            Assert.Equal(SHA256.HashData(oracle),await HashAsync(read,ct));
+                        }
+                        finally{CryptographicOperations.ZeroMemory(freshGroup);}
+                        Console.WriteLine($"V8_R179_ORDINARY_ROTATION {(blockedRotation?"LEGACY_WRAP_409_OLD_CREDENTIALS_RETAINED":"ACCOUNT_ROTATED_OLD_TOKEN_AND_PASSWORD_401")} NEW_VALID_LOGIN V7_SHA={Convert.ToHexString(SHA256.HashData(v7Oracle))} V8_SHA={Convert.ToHexString(SHA256.HashData(oracle))} OBJECTS_UNCHANGED_AT_ROTATION");
+                    }
+                    if(missingNow)
+                    {
+                        Assert.NotNull(previous);Assert.NotNull(v7FileId);
+                        // Read the actual current V7 catalogue and choose its
+                        // referenced second chunk, not an orphan or arbitrary key.
+                        var cp=Path.Combine(layout.LegacyRoot,v7Volume,"catalog-e2ee.json");
+                        var cat=Assert.IsType<CistaNAS.Web.Models.E2eeCatalog>(JsonSerializer.Deserialize<CistaNAS.Web.Models.E2eeCatalog>(
+                            await File.ReadAllBytesAsync(cp,ct),new JsonSerializerOptions{PropertyNameCaseInsensitive=true}));
+                        var ent=cat.Files[v7FileId!];Assert.False(ent.UploadPending);Assert.True(ent.ChunkCount>=2);
+                        string objectId=ent.ChunkObjectIds.Count>1 && !string.IsNullOrEmpty(ent.ChunkObjectIds[1])?ent.ChunkObjectIds[1]:v7FileId!;
+                        string live=legacyCorruption=="catalog"?Path.GetFullPath(cp):Path.GetFullPath(Path.Combine(layout.LegacyRoot,v7Volume,"chunks",objectId,"00001"));
+                        string hold=Path.GetFullPath(Path.Combine(root.FullName,"isolated-missing-v7-chunk"));
+                        var comp=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+                        Assert.StartsWith(Path.GetFullPath(root.FullName)+Path.DirectorySeparatorChar,live,comp);
+                        Assert.StartsWith(Path.GetFullPath(root.FullName)+Path.DirectorySeparatorChar,hold,comp);
+                        Assert.True(File.Exists(live));Assert.False(File.Exists(hold));
+                        removedLegacy=live;heldLegacy=hold;removedSha=FileSha(live);
+                        File.Move(live,hold);
+                        if(legacyCorruption is "short" or "sha")
+                        {
+                            byte[] changed=await File.ReadAllBytesAsync(hold,ct);
+                            Assert.True(changed.Length>1);
+                            if(legacyCorruption=="short")changed=changed[..^1];
+                            else changed[0]^=1;
+                            try
+                            {
+                                alteredSha=Convert.ToHexString(SHA256.HashData(changed));
+                                await using var output=new FileStream(live,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                                await output.WriteAsync(changed,ct);output.Flush(flushToDisk:true);
+                            }
+                            finally{CryptographicOperations.ZeroMemory(changed);}
+                        }
+                        // Real existing V7 read should no longer produce its full
+                        // plaintext SHA; the synthetic missing bytes are preserved.
+                        var unavailable=await Record.ExceptionAsync(()=>VerifyV7Async(api,v7Volume,v7FileId!,v7Name,v7Master,v7Oracle,ct));
+                        Assert.NotNull(unavailable);
+                        Assert.Equal(removedSha,FileSha(hold));
+                        var ns=await ListAsync();var entry=Assert.Single(ns.Entries,e=>e.RelativePath==name);
+                        Assert.Equal(previous,entry.FileScope);
+                        using var reader=await client.OpenVerifiedOwnerPinnedFileAsync(session,previous!,entry.VerifiedMetadata!,group!,ct);
+                        Assert.Equal(SHA256.HashData(oracle),await HashAsync(reader,ct));
+                        Console.WriteLine($"V8_R225_REAL_V7_REFERENCE_FAULT={legacyCorruption} V7_READ_FAILED V8_G2_FULL_SHA="+Convert.ToHexString(SHA256.HashData(oracle)));
+                    }
                     if (interruptNow)
                     {
                         // All actual saves are acknowledged before asking the child
@@ -620,6 +950,28 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     else
                     {
                         await child.WaitForExitAsync(ct); child.WaitForExit();
+                        if(missingNow)
+                        {
+                            string[] fresh=Directory.GetDirectories(backups).Where(p=>!before.Contains(p)).ToArray();
+                            foreach(var old in priorBackupInventory!) Assert.Equal(old.Value,PairInventory(old.Key));
+                            await using var actualDb=V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath,readOnly:true);
+                            var claim=await actualDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(ct);
+                            int incompletePublished=0;
+                            foreach(string output in fresh)
+                            {
+                                string relative=Path.GetRelativePath(layout.LegacyRoot,removedLegacy!);
+                                string copied=Path.Combine(output,V8StandardLocalLegacySnapshot.ObjectsDirectory,relative);
+                                if(File.Exists(Path.Combine(output,V8QuiescedLocalPair.ReceiptFile))
+                                    && (!File.Exists(copied) || FileSha(copied)!=removedSha))
+                                    incompletePublished++;
+                            }
+                            Assert.Equal(removedSha,FileSha(heldLegacy!));
+                            RestoreLegacyFault();
+                            Console.WriteLine($"V8_R225_ACTUAL_STOP FAULT={legacyCorruption} EXIT={child.ExitCode} NEW_FINALS={fresh.Length} INCOMPLETE_PUBLISHED={incompletePublished} ACTIVE_WRITER={claim.WriterId.HasValue} PRIOR_PAIRS_UNCHANGED SOURCE_CHUNK_RESTORED");
+                            Assert.True(child.ExitCode!=0 && fresh.Length==0 && claim.WriterId.HasValue,
+                                "A missing referenced legacy chunk must not publish a closed verified mixed backup.");
+                            return;
+                        }
                         Assert.Equal(0, child.ExitCode);
                         if (OperatingSystem.IsWindows())
                             Assert.Contains(lines, line => line == "V8_STANDARD_WINDOWS_FIXTURE_GRACEFUL_STOP_REQUESTED");
@@ -628,7 +980,20 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 finally
                 {
                     if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
-                    if (child.ExitCode != 0 || previous is null) Console.WriteLine(string.Join("\n", lines.TakeLast(30)));
+                    if(missingNow)RestoreLegacyFault();
+                    if(logAudit)
+                    {
+                        child.WaitForExit();
+                        Assert.All(auditMarkers, marker=>Assert.False(string.IsNullOrEmpty(marker)));
+                        // Report only count and pass/fail, never print captured
+                        // lines or markers even if the check fails.
+                        var logLines=lines.ToArray();
+                        Assert.NotEmpty(logLines);
+                        Assert.False(logLines.Any(line=>auditMarkers.Any(secret=>line.Contains(secret,StringComparison.OrdinalIgnoreCase))),
+                            "A synthetic secret marker appeared in server logs.");
+                        Console.WriteLine($"V8_R345_SECRET_LOG_AUDIT PHASE={phase} LINES={logLines.Length} MARKERS={auditMarkers.Count} MATCHES=0");
+                    }
+                    else if (child.ExitCode != 0 || previous is null) Console.WriteLine(string.Join("\n", lines.TakeLast(30)));
                 }
                 if (interruptNow)
                 {
