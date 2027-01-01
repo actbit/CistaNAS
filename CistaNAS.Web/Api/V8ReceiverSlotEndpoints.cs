@@ -14,7 +14,7 @@ internal static class V8ReceiverSlotEndpoints
     private const string Route = "/api/v8/receiver-slots";
     private const int PageSize = 25;
 
-    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false, bool useMetadataReadRateLimit = false)
+    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false, bool useMetadataReadRateLimit = false, bool standardEdit = false)
     {
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
@@ -30,7 +30,7 @@ internal static class V8ReceiverSlotEndpoints
             if (receiver is null) return Results.Unauthorized();
             var invalid = Results.BadRequest(new { code = "v8_invalid_receiver_slot" });
             if (!HasValidShape(request) || request is null
-                || request.Policy.DeploymentId != deploymentId
+                || request.Policy.Generation != 1 || request.Policy.DeploymentId != deploymentId
                 || !string.Equals(request.Policy.RecipientId, receiver.Id, StringComparison.Ordinal))
                 return invalid;
 
@@ -50,6 +50,33 @@ internal static class V8ReceiverSlotEndpoints
                 return await slots.ExistsOwnAsync(receiver.Id, deploymentId, request.Policy.SlotId, ctx.RequestAborted)
                     ? Results.Conflict(new { code = "v8_receiver_slot_already_registered" }) : invalid;
             return Results.Created($"{Route}/{request.Policy.SlotId:D}", new { slotId = request.Policy.SlotId });
+        }).WithMetadata(new RequestSizeLimitAttribute(384 * 1024));
+
+        if (!readOnly && standardEdit) routes.MapPut("/{slotId:guid}", async (Guid slotId,
+            V8ReceiverSlotUpdate? update, UserManager<ApplicationUser> accounts,
+            V8SigningIdentityRegistry identities, V8VolumeSlotRegistry slots, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var receiver = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (receiver is null) return Results.Unauthorized();
+            var invalid = Results.BadRequest(new { code = "v8_invalid_receiver_slot_update" });
+            if (update is null || update.ExpectedGeneration < 1 || update.ExpectedGeneration == int.MaxValue
+                || update.ExpectedPolicySha256?.Length != 32 || !HasValidShape(update.Registration)
+                || update.Registration.Policy.SlotId != slotId
+                || update.Registration.Policy.Generation != update.ExpectedGeneration + 1
+                || update.Registration.Policy.DeploymentId != deploymentId
+                || update.Registration.Policy.RecipientId != receiver.Id) return invalid;
+            var identity = await identities.ReadOwnAsync(deploymentId, receiver.Id, ctx.RequestAborted);
+            if (identity is null) return Results.Conflict(new { code = "v8_signing_identity_required" });
+            try
+            {
+                return await slots.UpdateUnusedOwnAsync(receiver.Id, deploymentId, slotId,
+                    update.ExpectedGeneration, update.ExpectedPolicySha256, update.Registration,
+                    new(receiver.Id, identity.Card.Fingerprint), identity.Card.SigningPublicKey, ctx.RequestAborted)
+                    ? Results.NoContent() : Results.Conflict(new { code = "v8_slot_update_conflict" });
+            }
+            catch (ArgumentException) { return invalid; }
         }).WithMetadata(new RequestSizeLimitAttribute(384 * 1024));
 
         routes.MapGet("", async (int? offset, UserManager<ApplicationUser> accounts, V8VolumeSlotRegistry slots,
@@ -92,7 +119,7 @@ internal static class V8ReceiverSlotEndpoints
 
     private static bool HasValidShape(V8ReceiverSlotRegistration? request)
     {
-        if (request?.Policy is not { Generation: 1 } policy
+        if (request?.Policy is not { Generation: > 0 } policy
             || policy.SlotId == Guid.Empty || policy.MaxVolumes is < 1 or > 1024
             || policy.SlotPublicKeySha256?.Length != 32 || policy.DerivationSalt?.Length != V8SlotIdentity.SaltSize
             || policy.Owners is null || policy.Owners.Count > 64

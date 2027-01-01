@@ -44,6 +44,17 @@ public sealed class V8PreparedReceiverSlot
     public int AllowedOwnerCount => Registration.Policy.Owners.Count;
 }
 
+/// <summary>A separate public, signed edit bound to the verified old generation and digest.</summary>
+public sealed class V8PreparedReceiverSlotUpdate
+{
+    internal V8PreparedReceiverSlotUpdate(object workspace, V8ReceiverSlotUpdate update)
+        => (Workspace, Update) = (workspace, update);
+    internal object Workspace { get; }
+    internal V8ReceiverSlotUpdate Update { get; }
+    public Guid SlotId => Update.Registration.Policy.SlotId;
+    public int Generation => Update.Registration.Policy.Generation;
+}
+
 /// <summary>The selected vault entry or its current consent cannot be used to create this slot.</summary>
 public sealed class V8SlotVaultUnavailableException : InvalidOperationException
 {
@@ -194,6 +205,46 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
         if (pins.Count == 0)
             throw new ArgumentException("At least one confirmed owner is required.", nameof(allowedOwners));
         return pins;
+    }
+
+    /// <summary>Reads the current signed policy through this verified session.
+    /// The caller must confirm the owner pins again and clear its communication
+    /// passphrase buffer. No slot passphrase or key rotation is involved.</summary>
+    public async Task<V8PreparedReceiverSlotUpdate> PrepareUpdateAsync(Guid slotId,
+        IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
+        ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        if (!_client.CanWriteExistingVolumeControlPlane) throw new NotSupportedException("The V8 control plane is read-only.");
+        var pins = ValidateOwners(allowedOwners, maxVolumes);
+        RequirePassphrase(communicationPassphraseUtf8.Span, nameof(communicationPassphraseUtf8));
+        var current = await _client.ReadReceiverSlotAsync(_scope, slotId, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("The current verified receiver slot is unavailable.");
+        var old = current.Policy;
+        if (old.Generation == int.MaxValue) throw new InvalidOperationException("The receiver slot generation is exhausted.");
+        var replacement = old with { Generation = checked(old.Generation + 1), MaxVolumes = maxVolumes,
+            Owners = pins.ToArray() };
+        token.ThrowIfCancellationRequested();
+        var signed = await Task.Run(() => V8CommunicationIdentity.SignPolicy(communicationPassphraseUtf8.Span,
+            _signingSalt, _signingDerivationVersion, _scope.DeploymentId, _scope.TrustedPin, replacement), token)
+            .ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return new V8PreparedReceiverSlotUpdate(_workspace, new V8ReceiverSlotUpdate(old.Generation,
+            V8SlotSignatures.GetPolicyDigest(old), new V8ReceiverSlotRegistration(replacement, signed.Signature,
+                current.SlotEncryptionPublicKey, signed.UserSet)));
+    }
+
+    /// <summary>One explicit submit; a conflict leaves the old registration in place.</summary>
+    public async Task<bool> SubmitUpdateAsync(V8PreparedReceiverSlotUpdate prepared, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!ReferenceEquals(prepared.Workspace, _workspace))
+            throw new ArgumentException("The prepared receiver slot update belongs to another workspace.", nameof(prepared));
+        var result = await _client.UpdateUnusedReceiverSlotAsync(_scope, prepared.Update, operation.Token).ConfigureAwait(false);
+        operation.Token.ThrowIfCancellationRequested();
+        return result;
     }
 
     /// <summary>Explicitly uses only this recipient's communication entry to prepare one public slot draft.

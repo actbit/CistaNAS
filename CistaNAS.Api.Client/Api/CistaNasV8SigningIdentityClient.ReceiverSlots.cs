@@ -76,6 +76,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         RequireReceiverScope(scope);
         var captured = CaptureReceiverSlot(registration);
         RequireReceiverSlotShape(captured);
+        if (captured.Policy.Generation != 1) throw new InvalidDataException("A new receiver slot requires generation one.");
         RequireVerifiedSlot(captured, scope, captured.Policy.SlotId);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(captured, ReceiverSlotJson);
         if (json.Length > ReceiverSlotBodyLimit)
@@ -101,6 +102,40 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 return V8ReceiverSlotCreation.AlreadyRegistered;
             if (conflict.Code == "v8_signing_identity_required")
                 return V8ReceiverSlotCreation.SigningIdentityRequired;
+        }
+        throw UnexpectedReceiverStatus(response.StatusCode);
+    }
+
+    // A caller supplies a previously verified current revision and a separately
+    // signed replacement. Never retry automatically after an ambiguous result.
+    internal async Task<bool> UpdateUnusedReceiverSlotAsync(V8ReceiverSlotsSession scope,
+        V8ReceiverSlotUpdate update, CancellationToken ct = default)
+    {
+        RequireReceiverScope(scope);
+        ArgumentNullException.ThrowIfNull(update);
+        if (!CanWriteExistingVolumeControlPlane) throw new NotSupportedException("The V8 control plane is read-only.");
+        var captured = CaptureReceiverSlot(update.Registration);
+        if (update.ExpectedGeneration < 1 || update.ExpectedGeneration == int.MaxValue
+            || update.ExpectedPolicySha256?.Length != 32
+            || captured.Policy.Generation != update.ExpectedGeneration + 1)
+            throw new InvalidDataException("The V8 receiver-slot update generation is invalid.");
+        RequireVerifiedSlot(captured, scope, captured.Policy.SlotId);
+        var requestBody = new V8ReceiverSlotUpdate(update.ExpectedGeneration,
+            update.ExpectedPolicySha256.ToArray(), captured);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(requestBody, ReceiverSlotJson);
+        if (json.Length > ReceiverSlotBodyLimit)
+            throw new InvalidDataException("The V8 receiver-slot update exceeds its body limit.");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Put, $"{ReceiverSlotsPath}/{captured.Policy.SlotId:D}");
+        request.Content = new ByteArrayContent(json);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NoContent) return true;
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            var conflict = await ReadReceiverJsonAsync<SlotConflict>(response, MaxBodyBytes, deadline.Token).ConfigureAwait(false);
+            if (conflict.Code is "v8_slot_update_conflict" or "v8_signing_identity_required") return false;
         }
         throw UnexpectedReceiverStatus(response.StatusCode);
     }
@@ -257,7 +292,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private static void RequireReceiverSlotShape(V8ReceiverSlotRegistration? registration)
     {
-        if (registration?.Policy is not { Generation: 1 } p
+        if (registration?.Policy is not { Generation: > 0 } p
             || p.DeploymentId == Guid.Empty || p.SlotId == Guid.Empty || !IsUserId(p.RecipientId)
             || p.MaxVolumes is < 1 or > 1024 || p.DerivationVersion != V8SlotIdentity.DerivationVersion
             || p.SlotPublicKeySha256?.Length != 32 || p.DerivationSalt?.Length != V8SlotIdentity.SaltSize

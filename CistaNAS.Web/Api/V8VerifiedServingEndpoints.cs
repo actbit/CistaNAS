@@ -63,7 +63,7 @@ internal static class V8VerifiedServingEndpoints
             ctx.Response.Headers["X-CistaNAS-V8-Control-Plane"] = "existing-volume-control-v1";
             return Results.NoContent();
         });
-        app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
+        app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true, standardEdit: true);
         app.MapV8SlotDelivery(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
         app.MapStandardV8PasswordVault(writer);
         app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);

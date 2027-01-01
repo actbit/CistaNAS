@@ -69,6 +69,68 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db, V8StandardLocalContr
         return true;
     }
 
+    // Foundation only: never change the policy under a live attachment.
+    // Active attachment preservation requires independently verified signed history.
+    internal async Task<bool> UpdateUnusedOwnAsync(string recipientId, Guid deploymentId,
+        Guid slotId, int expectedGeneration, byte[] expectedDigest, V8ReceiverSlotRegistration proposed,
+        V8SlotSignerPin pin, byte[] signingPublicKey, CancellationToken ct)
+    {
+        RequireIdentity(recipientId);
+        var policy = proposed.Policy;
+        if (standard is null || expectedGeneration < 1 || expectedGeneration == int.MaxValue
+            || expectedDigest.Length != 32 || policy.Generation != expectedGeneration + 1
+            || policy.SlotId != slotId || policy.RecipientId != recipientId
+            || !V8SlotSignatures.VerifyPolicy(policy, proposed.PolicySignature, pin, signingPublicKey,
+                deploymentId, slotId, expectedGeneration + 1)
+            || !V8SlotSignatures.MatchesSlotEncryptionKey(policy, proposed.SlotEncryptionPublicKey)
+            || proposed.UserSet.Count != policy.Owners.Count
+            || proposed.UserSet.Select(e => e.UserId).Distinct(StringComparer.Ordinal).Count() != proposed.UserSet.Count
+            || proposed.UserSet.Any(e => !V8SlotSignatures.VerifyUserSetEntry(policy, e, pin, signingPublicKey)))
+            return false;
+        ValidatePublicKey(proposed.SlotEncryptionPublicKey);
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (!await standard.LockAsync(db, deploymentId, ct)) return false;
+        var row = db.V8VolumeSlots.Where(s => s.DeploymentId == deploymentId && s.SlotId == slotId
+            && s.RecipientId == recipientId && s.PolicyGeneration == expectedGeneration && s.VolumeCount == 0);
+        if (await row.ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount), ct) != 1)
+            return false;
+        // Counter alone is not sufficient. Reject any inconsistent or live link;
+        // valid revoked tombstones remain untouched and cannot be resurrected.
+        if (await db.Set<V8SlotVolume>().AnyAsync(v => v.SlotId == slotId
+            && (!v.IsRevoked || v.SignedEnvelope != null), ct))
+            return false;
+        var current = await ReadOwnAsync(recipientId, deploymentId, slotId, ct);
+        if (current is null
+            || !V8SlotSignatures.VerifyPolicy(current.Policy, current.PolicySignature, pin, signingPublicKey,
+                deploymentId, slotId, expectedGeneration)
+            || current.Policy.Generation != expectedGeneration
+            || !CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(current.Policy), expectedDigest)
+            || !V8SlotSignatures.MatchesSlotEncryptionKey(current.Policy, current.SlotEncryptionPublicKey)
+            || current.UserSet.Any(e => !V8SlotSignatures.VerifyUserSetEntry(current.Policy, e, pin, signingPublicKey))
+            || current.Policy.DerivationVersion != policy.DerivationVersion
+            || !current.Policy.DerivationSalt.AsSpan().SequenceEqual(policy.DerivationSalt)
+            || !current.SlotEncryptionPublicKey.AsSpan().SequenceEqual(proposed.SlotEncryptionPublicKey))
+            return false;
+        if (await row.ExecuteUpdateAsync(u => u.SetProperty(s => s.PolicyGeneration, policy.Generation)
+            .SetProperty(s => s.PolicySignature, proposed.PolicySignature)
+            .SetProperty(s => s.MaxVolumes, policy.MaxVolumes), ct) != 1)
+            return false;
+        await db.Set<V8SlotAllowedOwner>().Where(o => o.SlotId == slotId).ExecuteDeleteAsync(ct);
+        db.AddRange(proposed.UserSet.Select(e => new V8SlotAllowedOwner
+        {
+            SlotId = slotId, OwnerId = e.UserId,
+            SigningFingerprint = e.Fingerprint.ToUpperInvariant(), EntrySignature = (byte[])e.Signature.Clone()
+        }));
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return true;
+        }
+        finally { db.ChangeTracker.Clear(); }
+    }
+
     internal Task<bool> ExistsOwnAsync(string recipientId, Guid deploymentId, Guid slotId, CancellationToken ct) =>
         OwnSlots(recipientId, deploymentId).AnyAsync(s => s.SlotId == slotId, ct);
 
