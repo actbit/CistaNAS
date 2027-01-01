@@ -123,7 +123,22 @@ internal static class V8StandardLocalLegacySnapshot
                 items.Add(new(key, false, bytes, sha));
             }
         }
-        return items.OrderBy(x => x.Key, StringComparer.Ordinal).ToArray();
+        var ordered = items.OrderBy(x => x.Key, StringComparer.Ordinal).ToArray();
+        var objects = ordered.Where(x => !x.Directory).ToDictionary(x=>x.Key,
+            x=>new V8LegacyE2eeReferenceVerifier.ObjectDigest(x.Bytes,x.Sha256),StringComparer.Ordinal);
+        await V8LegacyE2eeReferenceVerifier.VerifyAsync(objects,async (key,length,token)=>
+        {
+            string path=Resolve(root,key);
+            V8NormalReadAdmission.RejectLink(path);
+            await using var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,
+                64*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
+            if(input.Length!=length)throw new InvalidDataException("Legacy metadata length changed.");
+            var bytes=new byte[length];
+            await input.ReadExactlyAsync(bytes,token);
+            if(input.ReadByte()!=-1)throw new InvalidDataException("Legacy metadata grew during verification.");
+            return bytes;
+        },stop);
+        return ordered;
     }
 
     private static string Resolve(string root, string key)
