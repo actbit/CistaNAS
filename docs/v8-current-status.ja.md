@@ -1,0 +1,59 @@
+# V8 現行実装・検証状況（2027-01-01）
+
+この文書は運用者・利用者向けの入口です。設計は [V8 ボリュームスロット](CistaNAS-v8-volume-slots-design.md)、個別の境界や試験は [ドキュメント索引](README.md) を参照してください。ここではマージ済みの実装と実証済みの条件を区別します。
+
+## 現行の選択
+
+| 項目 | 実装・確認範囲 |
+| --- | --- |
+| V7 | 同一サーバーの既存 V7 を保持。自動変換なし。 |
+| V8 | 新規作成は V8 を既定とする方針。検証済み mixed writer では Windows・Android・ブラウザが V8 を既定表示する。未準備環境の安全な初期設定誘導は残る課題。 |
+| SQLite/local | 準備済み StandardLocal binding は通常 Program 起動で署名付き V8 新規作成・ファイル保存・V7 共存を提供。署名 ID・スロット・添付は read-only、保管庫の標準経路は未接続。 |
+| PostgreSQL/S3 | 明示した準備と閉じた writer claim を要する通常 HTTPS 経路。条件付き S3 と独立復元を維持。 |
+| Windows / Linux | 対応クライアントの実 Dokan / FUSE 読み書き・再マウント・独立復元を確認。個別の上限・OS 意味論は別途。 |
+| Android / ブラウザ | 通常 HTTPS ログイン・署名付き作成、ファイル選択・保存・共有解除を個別に確認。動画・ロック復帰など未完了条件あり。 |
+| macOS / WebDAV / SMB3 | macFUSE/Finder 実書き込みは保留。WebDAV の E2EE と SMB3 は対象外。 |
+
+## 標準 SQLite/local の運用
+
+1. 新設の隔離された環境では `CistaNas:V8:StandardLocal:FirstSetup` の明示設定による初回準備を行う。新しい保存先の確認、既存 writer 停止、ループバック HTTPS、証明書、アカウント登録、独立確認済み所有者 ID と完全な署名指紋、初回署名済みボリュームを必要とする。
+2. 初回登録済み構成を通常起動する時は SQLite/local、同じ DB、legacy root と兄弟ディレクトリ `<DataRoot>.v8`、両者から分離した `StandardLocal:BackupRoot`、`StandardLocal:VolumePins`、ホスト許可リスト、直接 HTTPS、適切な JWT 署名鍵、閉じた binding を確認する。通常自動バックアップ・他の限定 writer/maintenance プロファイルとの併用は拒否する。旧モードを無理にオンにする必要はない。
+3. 既存の署名済み集合と停止ペアを再検証し、通常の利用者経路でファイル保存・署名付き追加を行う。追加作成と予約には明示の独立検証予算と確定済み所有者ピンが必要。受信者の新規署名登録・スロット作成・添付変更および保管庫はこの標準 binding ではまだ有効でない。標準の上限は無制限ではない。初回／変更の容量設定は [通常HTTPS書き込み](v8-normal-https-writer.ja.md) と [検証容量](v8-recoverable-capacity-headroom.ja.md) を参照。
+4. 書き込み中・停止未確認・部分 claim・欠落オブジェクト・異なる識別子は拒否。正常停止で確定した世代の独立ペアを作成し、DB と暗号文・署名を検証して閉鎖する。
+
+旧専用 SQLite プロファイルと標準 mixed binding は同一ではありません。[限定ローカルペア操作](v8-local-writer-pair.ja.md) の rebind を標準混在ペアの無条件復元開始に流用しないでください。
+
+## PostgreSQL/S3 の運用
+
+以下は必須条件です。
+
+- 明示的な PostgreSQL ホスト・DB 接続、明示的な S3 バケットと空でない prefix。V7/V8 混在では両者のバケットを分ける。
+- immutable create と `If-None-Match` / `If-Match` の実資格確認（互換 S3 の個別明示設定を含む）。
+- 安定した導入 ID、完全な独立所有者 pin 集合、停止済み・ドレイン済み writer、直接 HTTPS、独立復元で検証済みの閉じた claim。
+- 初回署名作成と独立空 DB への取得・準備後、明示的に `NormalPostgreSqlWriteServing` を有効化する。署名必須共存は [混在三面資格](v8-mixed-admission.ja.md) と [署名必須通常運用](v8-strict-signed-normal-writer.ja.md) に従う。
+- 停止時に active のまま保持し、新しい独立 PG dump/restore と両オブジェクト領域の一致を確認して正確な WriterId/Revision を指定し close。古いバックアップ・停止未確認・部分 claim では閉鎖しない。
+- 独立復元の内容検証と、別 DB・別 S3 バケット／prefix で通常稼働することは別の条件。現行 prepare は複製済み claim を拒否し、DB OID と保存先に束縛された claim をそのまま引き継げない。PG/S3 の明示的な安全な復旧再バインドは未実装。元・復元先の claim を消去して起動しない。安全な別復元先での通常認証も追加検証対象。
+
+[PG writer オペレーター](v8-postgresql-writer-operator.ja.md)、[停止ペア](v8-offline-postgresql-pair.md)、[バックアップと復元](backup-recovery-checks.ja.md) を参照してください。
+
+## データ保全と検証
+
+ファイル単位の世代・操作 ID と短い確定トランザクション、暗号化チャンクの不変保存を前提とする。旧世代の参照を壊さず、競合時に一方だけ確定させ、切断後は同じ操作 ID の結果を再確認する。全 SHA 照合は独立復元先で実施する。証明のない削除・履歴解放・上限超過の公開はしない。旧世代の追加履歴は明示的な保管方式と予算を要する。
+
+マージ済みの実例（合成データ・隔離環境）：
+
+- [#485](https://github.com/actbit/CistaNAS/pull/485) PostgreSQL/SeaweedFS 実 G2 転送中の停止未確認バックアップ拒否、DB・両ストア・claim 保全、G3 独立復元。
+- [#486](https://github.com/actbit/CistaNAS/pull/486) SQLite/local 実 G2 ステージ後の別 Program 起動拒否、先行バックアップ保持、G1–G3 独立復元、CI 24/24。
+- [#436](https://github.com/actbit/CistaNAS/pull/436) Windows Dokan/Linux FUSE 実マウント・世代と独立復元。全ての物理チャンク変更条件を一律に合格とはしない。
+- [#484](https://github.com/actbit/CistaNAS/pull/484) Android の隔離実エミュレーターで合成 pinned viewer の実 keyguard、再生停止、解除後の手動再生、同一 PID とキャッシュ解放。通常の認証済み受信者動画ロックは別の試験。
+- [#486 の Linux CI](https://github.com/actbit/CistaNAS/actions/runs/53123610877) の独立 SQLite V8 read-only pair で別 stock HTTPS プロセス、所有者・受信者の新規ログイン、署名・スロットと全 SHA 一致。物理別ホストおよび PG/S3 混在の復元先ログインを証明するものではない。
+
+個別の回帰ケースに対する実試験は継続中です。個別合格や CI 成功だけではリリース合格や製品全体の完成を意味しません。
+
+## 残る要件
+
+- 全リスク台帳の部分確認を解消。異常系、実 UI、性能、独立復元を継続。
+- 未準備環境から V8 初期設定への案内、標準 SQLite/local の署名登録・受信スロット・添付変更・任意保管庫の統合。安全条件を緩めず V8 を既定とする。
+- PG/S3 の独立復元後の通常認証と安全な再稼働、標準起動の書き込み準備手順の統合。
+- 既存 V8 所有者ボリュームのパスワード変更、すべてのクライアントでの認証済みプレビューや保管庫利用経路、Mac 実マウント（保留）。
+- 秘密鍵・パスワード・JWT は平文永続化しない。任意のアカウント単位 E2EE 保管庫のみ暗号化保存、既定オフ、手動解除、ログイン用パスワードは対象外。

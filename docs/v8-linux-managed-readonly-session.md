@@ -1,5 +1,7 @@
 # Packaged V8 managed Linux read-only session
 
+> **Scope:** This document records the primitive or earlier restricted profile, not the current product-wide capability. Later verified normal HTTPS writing, signed namespace operations and client mounts are described in [current V8 status (Japanese)](v8-current-status.ja.md). The safety constraints for this primitive remain applicable.
+
 This internal session is supported only on Linux x64 with the libfuse 3.14 runtime and matching official distro development headers. It is not enabled by server startup. The Linux owner window offers an explicit read-only action only when the qualified bridge has been staged and the existing login is on exact localhost HTTPS. The standalone interactive FUSE command is unchanged.
 
 The existing Linux FUSE CI job uses Ubuntu 24.04 and its official `libfuse3-dev` package. To build the qualified bridge for an explicit package staging directory:
