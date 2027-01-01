@@ -534,6 +534,15 @@ public sealed class V8StandardLocalEmptyLifecycleTests
             Assert.False(fixture.Options.V8.NormalHttpsWriteServing.Enabled);
             Assert.False(fixture.Options.V8.NormalLocalWriteServing.Enabled);
             await fixture.AssertMarkersAsync(db, runtime.Claim.Active);
+            var controls = new V8StandardLocalControlPlane(runtime.Claim.Active, fixture.Legacy, fixture.Objects);
+            Assert.False(await controls.LockAsync(db, deployment, default)); // no transaction
+            await using (var transaction = await db.Database.BeginTransactionAsync())
+            {
+                Assert.False(await controls.LockAsync(db, Guid.NewGuid(), default));
+                Assert.True(await controls.LockAsync(db, deployment, default));
+                await transaction.RollbackAsync();
+            }
+            await fixture.AssertMarkersAsync(db, runtime.Claim.Active);
             await Assert.ThrowsAsync<InvalidDataException>(() => V8StandardLocalServing.TryPrepareBoundAsync(configuration, fixture.Options));
             await V8StandardLocalVerifiedLifecycle.CloseAsync(runtime.Claim, fixture.Layout, fixture.Legacy, fixture.Objects, db,
                 [cut], fixture.PairPath("next-closed"), V8PairVerificationBudget.Default);
