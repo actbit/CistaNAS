@@ -490,7 +490,10 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
     public static void RunWritableForeground(OrdinaryFuseAdapter adapter) => RunWritable(adapter);
 
-    internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
+    // This backend is only used by the real-kernel V8 coordinator fixture.
+    // Exercise the same libfuse dispatch/exit lifecycle as packaged V8 mounts,
+    // rather than the legacy multithreaded worker join on external detach.
+    internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter, singleThreaded: true);
 
     internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter, singleThreaded: true);
 
