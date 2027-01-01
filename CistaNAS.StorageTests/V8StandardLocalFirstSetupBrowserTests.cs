@@ -250,7 +250,11 @@ public sealed class V8StandardLocalFirstSetupBrowserTests
             await page.CloseAsync();
             await child.StopAsync(ct); await child.DisposeAsync(); child = null;
             Assert.Equal(2, Directory.GetDirectories(backup).Length);
-            await File.WriteAllTextAsync(Path.Combine(root, "native-proof.json"), JsonSerializer.Serialize(new { deployment, stableOwner, pin, volumeId, fileId, expectedSha, bytes = 1048589, directory = directoryName, source = fileName }), ct);
+            await File.WriteAllTextAsync(Path.Combine(root, "native-proof.json"), JsonSerializer.Serialize(new { deployment, stableOwner, pin, volumeId, fileId, expectedSha, bytes = 1048589, directory = directoryName, source = fileName,
+                slotId = updated.Policy.SlotId, slotGeneration = updated.Policy.Generation, slotMaxVolumes = updated.Policy.MaxVolumes,
+                slotPolicySha = Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(updated.Policy)),
+                slotKeySha = Convert.ToHexString(SHA256.HashData(updated.SlotEncryptionPublicKey)),
+                slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)) }), ct);
             await V8NativeFirstSetupIndependentRestoreTests.VerifyClosedFixtureAsync(root);
             Console.WriteLine("V8_BROWSER_FIRST_SETUP_REAL_WASM_NORMAL_WRITE_INDEPENDENT_SHA " + expectedSha);
         }

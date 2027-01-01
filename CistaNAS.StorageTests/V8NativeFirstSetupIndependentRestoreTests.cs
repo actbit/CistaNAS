@@ -37,6 +37,7 @@ public sealed class V8NativeFirstSetupIndependentRestoreTests
         Guid deployment = proof.GetProperty("deployment").GetGuid(), volume = proof.GetProperty("volumeId").GetGuid();
         string owner = proof.GetProperty("stableOwner").GetString()!, fingerprint = proof.GetProperty("pin").GetString()!;
         Guid file = proof.GetProperty("fileId").GetGuid();
+        Guid? editedSlot = proof.TryGetProperty("slotId",out var slotId) ? slotId.GetGuid() : null;
         Assert.Equal("native-setup-folder", proof.GetProperty("directory").GetString());
         Assert.Equal("native-setup-fixture.bin", proof.GetProperty("source").GetString());
         Assert.Equal(1048589, proof.GetProperty("bytes").GetInt64());
@@ -78,9 +79,25 @@ public sealed class V8NativeFirstSetupIndependentRestoreTests
                     {
                         initial++;
                         Assert.Empty(names.Entries); Assert.Equal(0, names.CatalogRevision);
+                        if (editedSlot.HasValue) Assert.Null(await new V8VolumeSlotRegistry(db).ReadOwnAsync(owner,deployment,editedSlot.Value,ct));
                         continue;
                     }
                     normal++;
+                    if (editedSlot.HasValue)
+                    {
+                        var slot = Assert.IsType<V8ReceiverSlotRegistration>(await new V8VolumeSlotRegistry(db).ReadOwnAsync(owner,deployment,editedSlot.Value,ct));
+                        Assert.Equal(2,proof.GetProperty("slotGeneration").GetInt32());
+                        Assert.Equal(4,proof.GetProperty("slotMaxVolumes").GetInt32());
+                        Assert.Equal(2,slot.Policy.Generation); Assert.Equal(4,slot.Policy.MaxVolumes);
+                        Assert.Equal(pin,Assert.Single(slot.Policy.Owners));
+                        Assert.True(V8SlotSignatures.VerifyPolicy(slot.Policy,slot.PolicySignature,pin,enrollment.Card.SigningPublicKey,deployment,editedSlot.Value,2));
+                        Assert.True(V8SlotSignatures.MatchesSlotEncryptionKey(slot.Policy,slot.SlotEncryptionPublicKey));
+                        Assert.True(V8SlotSignatures.VerifyUserSetEntry(slot.Policy,Assert.Single(slot.UserSet),pin,enrollment.Card.SigningPublicKey));
+                        Assert.Equal(proof.GetProperty("slotPolicySha").GetString(),Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(slot.Policy)));
+                        Assert.Equal(proof.GetProperty("slotKeySha").GetString(),Convert.ToHexString(SHA256.HashData(slot.SlotEncryptionPublicKey)));
+                        Assert.Equal(proof.GetProperty("slotSignatureSha").GetString(),Convert.ToHexString(SHA256.HashData(slot.PolicySignature)));
+                        Console.WriteLine("V8_STANDARD_LOCAL_INDEPENDENT_UNUSED_EDIT_EXACT_SIGNED_POLICY");
+                    }
                     Assert.Equal(2, names.CatalogRevision);
                     Assert.Equal(2, names.Entries.Count);
                     var folder = Assert.Single(names.Entries, n => n.RelativePath == "native-setup-folder");

@@ -14,6 +14,8 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Themes.Fluent;
+using Avalonia.VisualTree;
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Client.Views;
@@ -223,6 +225,50 @@ public sealed class NativeV8FirstSetupSmokeApp : Application
             Capture(save, "10-file-saved");
             save.Close(); await closeSave.WaitAsync(ct);
             owners.Close();
+            // Real StandardLocal receiver window, using the same normal login
+            // and separately recorded synthetic self pin. No server mocks.
+            await Until(() => vm.CanManageV8ReceiverSlots && vm.CanWriteV8ExistingControls, "ordinary receiver slot controls", ct);
+            ClickLabel(main, "V8 受信スロット管理");
+            var slotsWindow = await Owned<V8ReceiverSlotsWindow>(main, ct);
+            var receiverState = vm.CurrentV8ReceiverSession ?? throw new InvalidDataException("ordinary receiver session missing");
+            var receiverOwn = receiverState.State;
+            var receiverPin = new V8SlotSignerPin(stableOwner, pin);
+            Require(receiverOwn.Enrollment?.Card.Fingerprint == pin, "independent synthetic self pin");
+            using var slotWorkspace = new V8ReceiverSlotWorkspace(receiverState.Client, receiverOwn, Guid.Parse(deployment), receiverPin, ct);
+            Require((await slotWorkspace.ListAsync(ct:ct)) is { Slots.Count:0 } && slotWorkspace.CanEditUnusedSlots, "empty verified editable receiver workspace");
+            Text(slotsWindow, "Deployment", deployment); Text(slotsWindow, "SelfId", stableOwner); Text(slotsWindow, "SelfFingerprint", pin);
+            ClickLabel(slotsWindow, "照合して管理を開始");
+            await Until(() => Find<StackPanel>(slotsWindow,"ManagementPanel").IsEffectivelyVisible && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"receiver slot trust",ct);
+            void ConfirmOwner()
+            {
+                Text(slotsWindow,"OwnerCard",JsonSerializer.Serialize(receiverOwn.Enrollment!.Card,new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                Text(slotsWindow,"OwnerId",stableOwner);Text(slotsWindow,"OwnerFingerprint",pin);
+                ClickLabel(slotsWindow,"所有者を照合して追加");
+            }
+            ConfirmOwner();
+            Text(slotsWindow,"MaxVolumes","2");Text(slotsWindow,"SlotPassword","synthetic independent slot password");Text(slotsWindow,"CommunicationPassword",Phrase);
+            Click(slotsWindow,"CreateSlotButton");
+            var slotList=Find<ListBox>(slotsWindow,"SlotRows");
+            await Until(()=>slotList.Items.Count==1 && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"real native receiver slot creation",ct);
+            var listedSlot=(await slotWorkspace.ListAsync(ct:ct))!.Slots.Single();
+            var original=await slotWorkspace.ReadAsync(listedSlot.SlotId,ct) ?? throw new InvalidDataException("receiver slot missing");
+            Require(original.Policy.Generation==1 && original.Policy.MaxVolumes==2,"original signed slot");
+            slotList.SelectedIndex=0;Click(slotsWindow,"BeginSlotEdit");
+            await Until(()=>Find<StackPanel>(slotsWindow,"EditPanel").IsVisible && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"native signed edit review",ct);
+            Require(!Find<TextBox>(slotsWindow,"SlotPassword").IsVisible,"edit cannot rotate slot password");
+            Capture(slotsWindow,"11-slot-reviewed");
+            ConfirmOwner();Text(slotsWindow,"MaxVolumes","4");Text(slotsWindow,"CommunicationPassword",Phrase);
+            Click(slotsWindow,"SubmitSlotEdit");
+            await Until(()=>Find<TextBlock>(slotsWindow,"Result").Text?.Contains("署名済み内容を照合しました")==true && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"native signed slot edit readback",ct);
+            var updated=await slotWorkspace.ReadAsync(listedSlot.SlotId,ct) ?? throw new InvalidDataException("edited slot missing");
+            Require(updated.Policy.Generation==2 && updated.Policy.MaxVolumes==4
+                && original.SlotEncryptionPublicKey.SequenceEqual(updated.SlotEncryptionPublicKey)
+                && original.Policy.DerivationSalt.SequenceEqual(updated.Policy.DerivationSalt)
+                && original.Policy.Owners.SequenceEqual(updated.Policy.Owners)
+                && Read(slotsWindow,"CommunicationPassword")=="" && Read(slotsWindow,"SlotPassword")=="","exact native edit keeps KEM and clears passwords");
+            Capture(slotsWindow,"12-slot-updated");
+            Console.WriteLine("V8_NATIVE_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
+            slotsWindow.Close();
             Click(main, "MainLogout");
             await Until(() => !vm.IsLoggedIn, "ordinary logout", ct);
             Require(vm.Password == "", "normal logout cleared password");
@@ -233,7 +279,11 @@ public sealed class NativeV8FirstSetupSmokeApp : Application
             // the independent StorageTests reader (not by timestamps).
             await File.WriteAllTextAsync(Path.Combine(_run, "native-proof.json"),
                 JsonSerializer.Serialize(new { deployment, stableOwner, pin, volumeId, fileId,
-                    expectedSha, bytes = new FileInfo(body).Length, directory = DirectoryName, source = BodyName }), ct);
+                    expectedSha, bytes = new FileInfo(body).Length, directory = DirectoryName, source = BodyName,
+                    slotId = updated.Policy.SlotId, slotGeneration = updated.Policy.Generation, slotMaxVolumes = updated.Policy.MaxVolumes,
+                    slotPolicySha = Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(updated.Policy)),
+                    slotKeySha = Convert.ToHexString(SHA256.HashData(updated.SlotEncryptionPublicKey)),
+                    slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)) }), ct);
             Console.WriteLine($"V8_NATIVE_FIRST_SETUP_REAL_PROGRAM_UI_PASS SHA_ORACLE={expectedSha} FILE={fileId} PAIRS={pairs.Length} NEEDS_OFFLINE_RESTORE SYNTHETIC_FILE_SOURCE");
         }
         finally
@@ -316,6 +366,13 @@ public sealed class NativeV8FirstSetupSmokeApp : Application
     private static void Text(Window window, string name, string value) => Find<TextBox>(window, name).Text = value;
     private static string Read(Window window, string name) => Find<TextBox>(window, name).Text ?? "";
     private static void Click(Window window, string name) => new ButtonAutomationPeer(Find<Button>(window, name)).Invoke();
+    private static void ClickLabel(Window window, string label)
+    {
+        var button = window.GetVisualDescendants().OfType<Button>().Single(b=>b.Content is string s && s==label);
+        Require(button.IsEffectivelyVisible && button.IsEffectivelyEnabled,"native button available: "+label);
+        button.BringIntoView();
+        new ButtonAutomationPeer(button).Invoke();
+    }
     private static async Task<T> Owned<T>(Window parent, CancellationToken ct) where T : Window
     {
         await Until(() => parent.OwnedWindows.OfType<T>().Any(w => w.IsVisible), typeof(T).Name + " open", ct);
