@@ -416,10 +416,12 @@ public sealed class StreamingSmokeActivity : Activity
                             ?? throw new InvalidOperationException("Missing keyguard service");
                         bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
                             & Android.Views.WindowManagerFlags.Secure) != 0;
-                        if (keyguard.IsKeyguardLocked || !Secure() || !player.IsPlaying)
-                            throw new IOException("Unexpected initial viewer lock state");
+                        if (keyguard.IsDeviceSecure || keyguard.IsKeyguardSecure ||
+                            keyguard.IsKeyguardLocked || !Secure() || !player.IsPlaying)
+                            throw new IOException("Unexpected initial synthetic swipe-keyguard viewer state");
                         Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCK_READY");
                         string? lastLockState = null;
+                        bool sleepPauseObserved = false;
                         await WaitUntilAsync(() =>
                         {
                             bool locked = keyguard.IsKeyguardLocked;
@@ -431,7 +433,15 @@ public sealed class StreamingSmokeActivity : Activity
                                 lastLockState = state;
                                 Log.Info("CistaNASSmoke", "V8_R283_NATIVE_LOCK_OBSERVED " + state);
                             }
-                            return locked && !resumed && !playing;
+                            if (!resumed && !playing && !sleepPauseObserved)
+                            {
+                                if (!Secure() || Field<bool>(viewer, "_mediaFailed")
+                                    || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
+                                    throw new IOException("Display sleep did not preserve private viewer state");
+                                sleepPauseObserved = true;
+                                Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_SLEEP_PAUSED SECURE_FLAG_RETAINED");
+                            }
+                            return sleepPauseObserved && locked && !resumed && !playing;
                         });
                         if (!Secure() || Field<bool>(viewer, "_mediaFailed")
                             || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)

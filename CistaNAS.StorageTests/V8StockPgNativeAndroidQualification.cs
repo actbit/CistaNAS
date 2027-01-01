@@ -320,6 +320,15 @@ internal static class V8StockPgNativeAndroidQualification
             bool changed = false, sleeping = false;
             try
             {
+                // The hosted AVD is freshly created and discarded after this run.
+                // Enable its noncredential lock screen if configured as None;
+                // never clear a credential, disable a lock screen, or weaken security.
+                string disabled = (await AdbAsync(stop, "shell", "locksettings", "get-disabled")).Trim();
+                Assert.True(disabled is "true" or "false");
+                if (disabled == "true")
+                    await AdbAsync(stop, "shell", "locksettings", "set-disabled", "false");
+                Assert.Equal("false", (await AdbAsync(stop, "shell", "locksettings", "get-disabled")).Trim());
+                Console.WriteLine("V8_R283_ANDROID_DISPOSABLE_SWIPE_LOCK_ENABLED PRIOR_DISABLED=" + disabled);
                 changed = true;
                 // Shorten only this disposable emulator's lock delay so the
                 // real power action produces an observable keyguard transition.
@@ -331,8 +340,11 @@ internal static class V8StockPgNativeAndroidQualification
                 await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_LOCK_READY", stop);
                 sleeping = true;
                 await AdbAsync(stop, "shell", "input", "keyevent", "KEYCODE_SLEEP");
-                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED", stop);
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_SLEEP_PAUSED SECURE_FLAG_RETAINED", stop);
+                // Some Android builds present keyguard only when the display
+                // wakes. Observe actual locked state before any swipe dismissal.
                 await AdbAsync(stop, "shell", "input", "keyevent", "KEYCODE_WAKEUP");
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED", stop);
                 // Only the fresh emulator's nonsecure swipe keyguard. Never
                 // enter credentials or bypass a protected user device.
                 await AdbAsync(stop, "shell", "input", "keyevent", "82");
