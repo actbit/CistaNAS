@@ -87,7 +87,9 @@
                                     <TextBlock Text="新規作成方式を確認してください。" TextWrapping="Wrap"/>
                                     <Button Content="作成方式を再確認" Command="{Binding RetryV8CreationProfileCommand}" />
                                 </StackPanel>
-                                <CheckBox Content="旧方式で新規作成（任意）" IsChecked="{Binding ShowLegacyCreation}" IsVisible="{Binding IsV8DefaultCreation}" />
+                                <TextBlock Text="新規作成は V8 が既定です。このサーバーでは V8 新規作成の準備が必要です。管理者に初期設定を依頼してください。"
+                                           TextWrapping="Wrap" IsVisible="{Binding V8CreationUnavailable}" />
+                                <CheckBox Content="旧方式で新規作成（任意）" IsChecked="{Binding ShowLegacyCreation}" IsVisible="{Binding V8CreationProfileResolved}" />
                                 <StackPanel Spacing="4" IsVisible="{Binding LegacyCreationVisible}">
                                     <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>
                                     <TextBox Text="{Binding CreateVolName}" PlaceholderText="ボリューム名" />

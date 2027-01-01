@@ -10,11 +10,14 @@ public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
     [ObservableProperty] private bool _isV8NormalReadOnly;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible)), NotifyPropertyChangedFor(nameof(IsV8ExistingVolumeHome))] private bool _isV8LimitedControlPlane;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _isV8DefaultCreation;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible)), NotifyPropertyChangedFor(nameof(IsV8ExistingVolumeHome)), NotifyPropertyChangedFor(nameof(V8CreationUnavailable))] private bool _isV8LimitedControlPlane;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible)), NotifyPropertyChangedFor(nameof(V8CreationUnavailable))] private bool _isV8DefaultCreation;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _showLegacyCreation;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible))] private bool _v8CreationProfileResolved;
-    public bool LegacyCreationVisible => V8CreationProfileResolved && !IsV8LimitedControlPlane && (!IsV8DefaultCreation || ShowLegacyCreation);
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(LegacyCreationVisible)), NotifyPropertyChangedFor(nameof(V8CreationUnavailable))] private bool _v8CreationProfileResolved;
+    // New creation defaults to V8 even when the connected server has not
+    // been prepared. Legacy creation is always an explicit separate choice.
+    public bool LegacyCreationVisible => V8CreationProfileResolved && !IsV8LimitedControlPlane && ShowLegacyCreation;
+    public bool V8CreationUnavailable => V8CreationProfileResolved && !IsV8LimitedControlPlane && !IsV8DefaultCreation;
     [ObservableProperty] private bool _canWriteV8ExistingControls;
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
