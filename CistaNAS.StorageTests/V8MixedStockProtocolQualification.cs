@@ -31,6 +31,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
 #endif
     private readonly Uri _origin;
     private string? _seedJwt;
+    private string? _ordinaryServerRecipientToken;
+    private byte[]? _ordinaryServerOracle;
+    private const string OrdinaryServerVolume = "qa-mixed-ordinary-server", OrdinaryServerFile = "preserved.bin",
+        OrdinaryServerPassword = "synthetic-PG-server-volume9!";
+    internal static bool OrdinaryServerAccessRequested => DefaultRiskRequested
+        || Environment.GetEnvironmentVariable("CISTANAS_QA_PG_ORDINARY_SERVER_ACCESS") == "1";
     private byte[]? _recipientSeed;
     private const string Recipient = "qa-snapshot-recipient", RecipientLogin = "synthetic-PG-recipient9!",
         RecipientCommunication = "synthetic-old-v7-recipient-communication";
@@ -522,6 +528,41 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             finally { CryptographicOperations.ZeroMemory(group); }
         }
 #endif
+        if (OrdinaryServerAccessRequested)
+        {
+            // The full mixed-storage CI job always enables DefaultRiskRequested.
+            // The ordinary storage is the admitted legacy bucket; all inputs
+            // belong to this disposable fixture, not an existing deployment.
+            Assert.True(origin.IsLoopback);
+            var connection = new Npgsql.NpgsqlConnectionStringBuilder(_connection);
+            Assert.Equal("127.0.0.1", connection.Host);
+            Assert.StartsWith("backup_mixed", connection.Database);
+            Assert.StartsWith("qa-mixed-v7-", _legacyBucket);
+            Assert.NotEqual(_legacyBucket, _v8Bucket);
+            api.SetToken(secondToken);
+            var volume = await api.CreateVolumeAsync(OrdinaryServerVolume,_owner,OrdinaryServerPassword,encrypted:true,ct:ct);
+            Assert.Equal(_owner,volume.OwnerUser); Assert.True(volume.Encrypted);
+            Assert.Equal("server",volume.EncryptionMode); Assert.Equal("chacha20",volume.CipherAlgorithm);
+            _ordinaryServerOracle=Enumerable.Range(0,4097).Select(i=>(byte)(i*11+5)).ToArray();
+            await api.UploadFileAsync(OrdinaryServerVolume,OrdinaryServerFile,_ordinaryServerOracle);
+            Assert.Equal(_ordinaryServerOracle,await api.DownloadFileAsync(OrdinaryServerVolume,OrdinaryServerFile));
+            // The independently authenticated V7 group recipient is not a member
+            // of the separate ordinary volume. Both old API operations must refuse.
+            using(var unauthorizedHttp=new HttpClient(trust()){BaseAddress=origin})
+            {
+                var unauthorized=new CistaNasApiClient(unauthorizedHttp);
+                unauthorized.SetToken(Assert.IsType<string>(_ordinaryServerRecipientToken));
+                Assert.DoesNotContain(await unauthorized.ListVolumesAsync(ct),v=>v.Name==OrdinaryServerVolume);
+                var readDenied=await Assert.ThrowsAsync<HttpRequestException>(()=>unauthorized.DownloadFileAsync(OrdinaryServerVolume,OrdinaryServerFile));
+                Assert.Equal(System.Net.HttpStatusCode.Forbidden,readDenied.StatusCode);
+                var writeDenied=await Assert.ThrowsAsync<HttpRequestException>(()=>unauthorized.UploadFileAsync(OrdinaryServerVolume,"denied-synthetic.bin",new byte[]{1,2,3}));
+                Assert.Equal(System.Net.HttpStatusCode.Forbidden,writeDenied.StatusCode);
+            }
+            var files=await CistaNasApiClientFiles.ListFilesAsync(api,OrdinaryServerVolume,ct);
+            Assert.Equal(OrdinaryServerFile,Assert.Single(files).Name);
+            Assert.Equal(_ordinaryServerOracle,await api.DownloadFileAsync(OrdinaryServerVolume,OrdinaryServerFile));
+            Console.WriteLine($"V8_PG_MIXED_ORDINARY_OWNER_AUTHORIZED_RECIPIENT_DENIED_403 FULL_SHA={Convert.ToHexString(SHA256.HashData(_ordinaryServerOracle))}");
+        }
     });
 
     internal async Task<(Guid FileId, Guid SaveId)> InterruptNamedInitialAsync(
@@ -3767,7 +3808,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     {
         using var http = new HttpClient(trust()) { BaseAddress = origin };
         var receiver = new CistaNasApiClient(http);
-        receiver.SetToken(await receiver.LoginAsync(Recipient, RecipientLogin, ct));
+        _ordinaryServerRecipientToken=await receiver.LoginAsync(Recipient, RecipientLogin, ct);
+        receiver.SetToken(_ordinaryServerRecipientToken);
         Assert.Contains(await receiver.ListVolumesAsync(ct), v => v.Name == VolumeName);
         await receiver.MountV7GroupAsync(GroupName, ct);
         var wrapped = await receiver.GetV7GroupE2eeKeyAsync(GroupName, ct);
@@ -3890,6 +3932,28 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
             finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
         }
         Console.WriteLine("V8_MIXED_RETAINED_V7_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(_firstUpdated!.Concat(_second).ToArray())));
+        if(_ordinaryServerOracle is not null)
+        {
+            var ordinary=Assert.IsType<CistaNAS.Web.Volume.VolumeHeader>(await new VolumeMetadataStore(copy).LoadAsync(OrdinaryServerVolume));
+            Assert.True(ordinary.Encrypted); Assert.False(ordinary.IsE2ee); Assert.Equal("chunk",ordinary.StorageMode);
+            byte[] master=Assert.IsType<byte[]>(ordinary.UnwrapMasterKey(_owner,OrdinaryServerPassword));
+            try
+            {
+                byte[] catalogBytes=Assert.IsType<byte[]>(await copy.ReadAsync(OrdinaryServerVolume+"/catalog.json"));
+                using var document=JsonDocument.Parse(catalogBytes);
+                var files=Assert.IsType<Dictionary<string,CistaNAS.Web.Models.FileMetadata>>(JsonSerializer.Deserialize<Dictionary<string,CistaNAS.Web.Models.FileMetadata>>(document.RootElement.GetProperty("Files").GetRawText(),new JsonSerializerOptions{PropertyNameCaseInsensitive=true}));
+                var metadata=Assert.Single(files);
+                Assert.Equal(OrdinaryServerFile,metadata.Key); Assert.NotNull(metadata.Value.KeySalt);
+                Assert.Equal((long)_ordinaryServerOracle.Length,metadata.Value.Length);
+                using var reader=new CistaNAS.Web.Services.ChunkedReadStream(new S3ChunkStore(copy),OrdinaryServerVolume,
+                    metadata.Value.ChunkObjectId??OrdinaryServerFile,master,ordinary.EffectiveCipherAlgorithm,ordinary.EffectiveSectorSize,ordinary.EffectiveServerChunkSize,
+                    metadata.Value.ChunkSizes,Convert.FromBase64String(metadata.Value.KeySalt));
+                using var plaintext=new MemoryStream(); await reader.CopyToAsync(plaintext);
+                Assert.Equal(_ordinaryServerOracle,plaintext.ToArray());
+                Console.WriteLine("V8_PG_MIXED_ORDINARY_SERVER_INDEPENDENT_RESTORE_SHA="+Convert.ToHexString(SHA256.HashData(plaintext.ToArray())));
+            }
+            finally{CryptographicOperations.ZeroMemory(master);}
+        }
     }
 
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,

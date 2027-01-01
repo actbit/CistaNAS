@@ -274,7 +274,10 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (firstLocalSetup is null && firstCommission is null && pairedOwner is null && normalRead is null && normalWriter is null)
+// 検証済み PG 混在起動でも旧方式の VolumeService と認可ポリシーを使用する。
+// V8 専用起動には旧方式の認可ハンドラを登録しない。
+if (firstLocalSetup is null && firstCommission is null && pairedOwner is null && normalRead is null
+    && (normalWriter is null || normalWriter.MixedLegacyCoexistence))
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
