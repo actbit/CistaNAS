@@ -147,9 +147,13 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     public Task OrdinaryStandardVaultRequiresConsentAcrossIndependentBackupsAndRestarts()
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, vaultControl: true);
 
+    [V8StandardLocalAndroidSlotEditFact]
+    public Task OrdinaryUnusedReceiverSlotEditThroughActualAndroidAndIndependentBackups()
+        => VerifyAsync(namespaceMutations:false,v7Group:true,recipientControl:true,slotEdit:true,androidSlotEdit:true);
+
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false, bool vaultControl = false, bool slotEdit = false)
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false, bool vaultControl = false, bool slotEdit = false,bool androidSlotEdit=false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -181,6 +185,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         byte[] slotSecret = "synthetic standard recipient separate slot"u8.ToArray();
         V8IdentityEnrollment? recipientEnrollment = null;
         Guid recipientSlot = Guid.Empty;
+        byte[]? androidPolicySha=null, androidKeySha=null, androidSignatureSha=null;
         byte[] vaultPhrase = "synthetic standard separate vault passphrase"u8.ToArray();
         byte[]? vaultEnvelopeSha = null;
 
@@ -750,7 +755,12 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                     var unchanged = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     Assert.Equal(original.PolicySignature, unchanged.PolicySignature);
                                     Assert.Equal(V8SlotSignatures.GetPolicyDigest(original.Policy), V8SlotSignatures.GetPolicyDigest(unchanged.Policy));
-                                    Assert.True(await workspace.SubmitUpdateAsync(prepared, ct));
+                                    if(androidSlotEdit)
+                                    {
+                                        await V8StandardLocalAndroidSlotEditQualification.RunAsync(origin,tls.RawData,deployment,volume,recipientPin,
+                                            enrollment.Card,recipientSlot,Convert.ToHexString(SHA256.HashData(original.SlotEncryptionPublicKey)),root.FullName,ct);
+                                    }
+                                    else Assert.True(await workspace.SubmitUpdateAsync(prepared, ct));
                                     Assert.False(await workspace.SubmitUpdateAsync(prepared, ct)); // exact stale CAS
                                     var edited = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     Assert.Equal(2, edited.Policy.Generation);
@@ -758,6 +768,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                     Assert.Equal(original.SlotEncryptionPublicKey, edited.SlotEncryptionPublicKey);
                                     Assert.Equal(original.Policy.DerivationSalt, edited.Policy.DerivationSalt);
                                     Assert.Equal(original.Policy.DerivationVersion, edited.Policy.DerivationVersion);
+                                    if(androidSlotEdit){androidPolicySha=V8SlotSignatures.GetPolicyDigest(edited.Policy);androidKeySha=SHA256.HashData(edited.SlotEncryptionPublicKey);androidSignatureSha=SHA256.HashData(edited.PolicySignature);}
                                     Console.WriteLine("V8_STANDARD_SLOT_EDIT_UNUSED CAS_STALE_REFUSED KEM_KEY_UNCHANGED");
                                 }
                                 var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
@@ -1368,6 +1379,16 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.Equal(new V8StoppedControlPlaneVerifier.Report(2, 1, phase == 3 ? 0 : 1, phase == 3 ? 1 : 0),
                         await V8StoppedControlPlaneVerifier.VerifyAsync(restored, [new(new(deployment, volume, 1, catalog), pin)],
                             TimeSpan.FromMinutes(1), ct, requireSignedVolumeCreationProofs: true));
+                    if(androidSlotEdit)
+                    {
+                        Assert.NotNull(androidPolicySha);Assert.NotNull(androidKeySha);Assert.NotNull(androidSignatureSha);
+                        Assert.Equal(2,registered.Policy.Generation);Assert.Equal(2,registered.Policy.MaxVolumes);
+                        Assert.Equal(androidPolicySha,V8SlotSignatures.GetPolicyDigest(registered.Policy));
+                        Assert.Equal(androidKeySha,SHA256.HashData(registered.SlotEncryptionPublicKey));
+                        Assert.Equal(androidSignatureSha,SHA256.HashData(registered.PolicySignature));
+                        Assert.True(V8SlotSignatures.VerifyPolicy(registered.Policy,registered.PolicySignature,new(otherOwner,recoveredIdentity.Card.Fingerprint),recoveredIdentity.Card.SigningPublicKey,deployment,recipientSlot,2));
+                        Console.WriteLine("V8_STANDARD_LOCAL_ANDROID_EDIT_INDEPENDENT_EXACT_SIGNED_POLICY");
+                    }
                     Console.WriteLine($"V8_STANDARD_RECIPIENT_CONTROL_INDEPENDENT G{phase} SLOT_ENROLLMENT_VERIFIED REVOKED={phase == 3}");
                     if (vaultControl)
                     {

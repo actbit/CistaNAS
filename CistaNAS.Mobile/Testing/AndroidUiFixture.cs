@@ -8,6 +8,7 @@ using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.VisualTree;
+using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Mobile.Core.ViewModels;
 using CistaNAS.Mobile.Platform;
@@ -38,6 +39,7 @@ internal sealed class AndroidUiFixture
     private int _mixedSuccessfulNamespaceReads;
     private readonly byte[] _certificate;
     private readonly byte[] _trustCertificate;
+    private bool IsStandardLocalSlotEdit => _config.Mode == "normal-standardlocal-unused-slot-edit";
     private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
     private bool IsOwnerNestedStream => _config.Mode == "normal-owner-nested-stream";
     private bool IsStrictPg => _config.Mode == "normal-owner-strict-pg-stream";
@@ -86,9 +88,17 @@ internal sealed class AndroidUiFixture
         bool videoFixture = config.Mode is null && _origin.Host == "127.0.0.1"
             && config.Username == "other-fixture" && config.LoginPassword == "Synthetic-fixture-Password-8!"
             && config.SlotPassword == "recipient-slot-fixture-only";
+        bool standardLocalEdit = IsStandardLocalSlotEdit && _origin.Host == "127.0.0.1"
+            && config.Username == "qa-unpinned-standard-account" && config.RecipientAccount == config.Username
+            && config.LoginPassword == "synthetic-other-login9!"
+            && config.CommunicationPassword == "synthetic standard recipient communication"
+            && config.SlotPassword == "" && config.OwnerAccount == "qa-standard-program-owner"
+            && config.Deployment != Guid.Empty && config.SlotId != Guid.Empty && config.VolumeId != Guid.Empty
+            && config.OwnerFingerprint.Length == 64 && config.RecipientFingerprint.Length == 64
+            && config.OwnerCard.Length is > 0 and <=16000 && config.OwnerFiles is null && config.OwnerLengths is null;
         if (_origin.Scheme != Uri.UriSchemeHttps || _origin.AbsolutePath != "/" || _origin.UserInfo.Length != 0 ||
             _origin.Query.Length != 0 || _origin.Fragment.Length != 0 || _origin.Port < 1024 ||
-            !(ownerFixture || videoFixture || strictPgFixture || mixedPgFixture) || Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
+            !(ownerFixture || videoFixture || strictPgFixture || mixedPgFixture || standardLocalEdit) || Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
             config.ExpectedSha.Length != 64)
             throw new InvalidDataException("Invalid isolated Android fixture.");
     }
@@ -230,6 +240,13 @@ internal sealed class AndroidUiFixture
             await ClickAsync(root, "\u81ea\u5206\u306e\u7f72\u540d ID \u3092\u78ba\u8a8d", ct);
             await WaitAsync(() => vm.IsBound && vm.Slots.Any(s => s.SlotId == _config.SlotId) && !vm.IsBusy, ct);
             var slot = vm.Slots.Single(s => s.SlotId == _config.SlotId);
+            if (IsStandardLocalSlotEdit)
+            {
+                stage = "standardlocal-unused-slot-edit";
+                await RunStandardLocalSlotEditAsync(root,services,vm,slot,ct);
+                return;
+            }
+
             await ClickAsync(root, "\u3053\u306e\u30b9\u30ed\u30c3\u30c8\u306e\u53d7\u4fe1\u5019\u88dc", ct, b => Equals(b.CommandParameter, slot));
             await WaitAsync(() => vm.ReceivedVolumes.Any(row => row.VolumeId == _config.VolumeId) && !vm.IsBusy, ct);
             var volumes = await FindAsync<ListBox>(root, l => l.Name == "ReceivedVolumeList", ct);
@@ -934,6 +951,45 @@ internal sealed class AndroidUiFixture
         }
         if (Directory.GetFiles(cacheDir, "*", SearchOption.AllDirectories).Any(p => !before.Contains(p)))
             throw new IOException("Viewer created a cache file.");
+    }
+
+    // The real mobile view, automation peers and ordinary HTTPS path are
+    // used; the workspace is read only to independently check the UI result.
+    private async Task RunStandardLocalSlotEditAsync(ShellView root,AppServices services,V8ReceiverSlotsViewModel vm,
+        V8ReceiverSlotSummary slot,CancellationToken ct)
+    {
+        if(!vm.CanEditUnusedSlots||slot.ActiveVolumes!=0||slot.MaxVolumes!=1)
+            throw new InvalidDataException("The isolated unused StandardLocal slot is absent.");
+        var workspace=Field<V8ReceiverSlotWorkspace>(vm,"_workspace");
+        var old=await workspace.ReadAsync(slot.SlotId,ct)??throw new InvalidDataException("Signed original slot absent.");
+        if(old.Policy.Generation!=1||Convert.ToHexString(SHA256.HashData(old.SlotEncryptionPublicKey))!=_config.ExpectedSha)
+            throw new InvalidDataException("Original signed slot differs from the independently supplied digest.");
+        await ClickAsync(root,"未使用スロットを編集",ct,b=>Equals(b.CommandParameter,slot));
+        await WaitAsync(()=>vm.IsEditingSlot&&!vm.IsBusy,ct);
+        if(root.GetVisualDescendants().OfType<TextBox>().Any(b=>b.IsEffectivelyVisible&&b.PlaceholderText=="受け取り専用パスワード"))
+            throw new InvalidDataException("Slot password rotation must not appear in the edit view.");
+        await FillAsync(root,"所有者の公開連絡先カード（JSON）",_config.OwnerCard,ct);
+        await FillAsync(root,"別経路で確認した所有者 ID",_config.OwnerAccount,ct);
+        await FillAsync(root,"別経路で確認した署名フィンガープリント",_config.OwnerFingerprint,ct);
+        await ClickAsync(root,"この所有者を確認して追加",ct);
+        await WaitAsync(()=>vm.Owners.Count==1&&!vm.IsBusy,ct);
+        await FillAsync(root,"ボリュームの上限（1〜1024）","2",ct);
+        await FillAsync(root,"V8 通信用パスワード（署名用）",_config.CommunicationPassword!,ct);
+        await ClickAsync(root,"変更後の所有者・上限を確認して更新",ct);
+        await WaitAsync(()=>!vm.IsEditingSlot&&!vm.IsBusy&&vm.Status.Contains("署名済み内容を照合しました",StringComparison.Ordinal),ct);
+        var updated=await workspace.ReadAsync(slot.SlotId,ct)??throw new InvalidDataException("Signed updated slot absent.");
+        if(updated.Policy.Generation!=2||updated.Policy.MaxVolumes!=2
+            ||!updated.SlotEncryptionPublicKey.SequenceEqual(old.SlotEncryptionPublicKey)||!updated.Policy.DerivationSalt.SequenceEqual(old.Policy.DerivationSalt)
+            ||updated.Policy.DerivationVersion!=old.Policy.DerivationVersion||!updated.Policy.Owners.SequenceEqual(old.Policy.Owners)
+            ||vm.CommunicationPassphrase!=""||vm.SlotPassphrase!=""||vm.SlotConfirmation!="")
+            throw new InvalidDataException("Edited signed slot or password lifetime differs.");
+        Log("ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
+        await Task.Delay(1500,ct); // Allow the dedicated native fixture to capture the edited view.
+        await ClickAsync(root,"<",ct);
+        await WaitAsync(()=>services.Navigation.Current is VolumesViewModel,ct);
+        await ClickAsync(root,"ログアウト",ct);
+        await WaitAsync(()=>services.Navigation.Current is LoginViewModel or ConnectViewModel,ct);
+        Log("ANDROID_STANDARD_LOCAL_UNUSED_SLOT_EDIT_UI_PASS_LOGOUT");
     }
 
     private static void Log(string message) => Android.Util.Log.Info(Tag, message);
