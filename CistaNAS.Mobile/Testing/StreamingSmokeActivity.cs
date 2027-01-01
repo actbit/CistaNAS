@@ -408,6 +408,32 @@ public sealed class StreamingSmokeActivity : Activity
                     await WaitUntilAsync(() => Field<bool>(viewer, "_prepared") && Field<bool>(viewer, "_videoRenderingStarted"));
                     var player = Field<MediaPlayer>(viewer, "_player");
                     await WaitUntilAsync(() => player.CurrentPosition > 250);
+                    if (attempt == 1 && Intent?.GetBooleanExtra("r283-lock", false) == true)
+                    {
+                        // Only the opt-in synthetic viewer: actual device keyguard
+                        // and native lifecycle, never system security relaxation.
+                        var keyguard = (KeyguardManager?)GetSystemService(KeyguardService)
+                            ?? throw new InvalidOperationException("Missing keyguard service");
+                        bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
+                            & Android.Views.WindowManagerFlags.Secure) != 0;
+                        if (keyguard.IsKeyguardLocked || !Secure() || !player.IsPlaying)
+                            throw new IOException("Unexpected initial viewer lock state");
+                        Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCK_READY");
+                        await WaitUntilAsync(() => keyguard.IsKeyguardLocked
+                            && !Field<bool>(viewer, "_resumed") && !player.IsPlaying);
+                        if (!Secure() || Field<bool>(viewer, "_mediaFailed")
+                            || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
+                            throw new IOException("Lock did not preserve expected private viewer state");
+                        Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED");
+                        await WaitUntilAsync(() => !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed"));
+                        if (player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
+                            || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
+                            throw new IOException("Unlock unexpectedly resumed or replaced the native viewer");
+                        int beforeManualResume = player.CurrentPosition;
+                        player.Start();
+                        await WaitUntilAsync(() => player.IsPlaying && player.CurrentPosition > beforeManualResume + 100);
+                        Log.Info("CistaNASSmoke", $"V8_R283_NATIVE_VIEWER_UNLOCKED_MANUAL_RESUME SAME_PID={pid} SECURE_FLAG_RETAINED");
+                    }
                     player.Pause();
                     await WaitUntilAsync(() => !player.IsPlaying);
                     int target = player.Duration * 2 / 3;
