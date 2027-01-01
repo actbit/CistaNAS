@@ -116,6 +116,10 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     }
 
     [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinarySecondStartupDuringStagedWriteRefusesWithoutPublishingBackup()
+        => VerifyAsync(namespaceMutations: false, activeBackupGuard: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
     public Task OrdinaryMixedMissingReferencedLegacyObjectMustRefuseClosedBackup()
         => VerifyAsync(namespaceMutations: false, v7Group: true, legacyMissingChunk: true);
 
@@ -133,7 +137,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
 
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing")
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -528,7 +532,85 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             }
                         });
                     }
-                    using var client = new CistaNasV8SigningIdentityClient(origin, token, outage is not null ? outage : Trust());
+                    OutageFinalObserver? activeBackupProbe = null;
+                    if (activeBackupGuard && phase == 2)
+                    {
+                        // A real final request has been prepared only after all
+                        // earlier stages were acknowledged. Hold it before sending
+                        // while another ordinary Program requests the same live fixture.
+                        activeBackupProbe = new(Trust(), async (send, stop) =>
+                        {
+                            Assert.NotNull(previous);
+                            Assert.True(activeBackupProbe!.Stages > 0);
+                            Assert.False(child.HasExited);
+                            string dbPath = Path.GetFullPath(layout.DatabasePath);
+                            var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                            string[] LegacyInventory() => Directory.EnumerateFiles(layout.LegacyRoot, "*", SearchOption.AllDirectories)
+                                .Where(path => !new[] { dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal" }
+                                    .Contains(Path.GetFullPath(path), comparison))
+                                .Select(path => $"{Path.GetRelativePath(layout.LegacyRoot,path)}:{new FileInfo(path).Length}:{FileSha(path)}")
+                                .Order(StringComparer.Ordinal).ToArray();
+                            var priorPairs = Directory.GetDirectories(backups)
+                                .ToDictionary(path => path, PairInventory, StringComparer.Ordinal);
+                            string[] oldLegacy = LegacyInventory();
+                            string[] oldV8 = PairInventory(layout.V8Root);
+                            string logical = await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath, stop);
+                            byte[] claim;
+                            await using (var db = V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath, readOnly: true))
+                            {
+                                var record = await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(stop);
+                                Assert.NotNull(record.WriterId);
+                                claim = V8StandardLocalBindingGate.Encode(record);
+                                var current = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == previous!.File.FileId, stop);
+                                Assert.Equal(1L, current.Generation);
+                                Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.FileId == previous!.File.FileId && r.CompletedGeneration == 2, stop));
+                            }
+                            var refusedLines = new ConcurrentQueue<string>();
+                            var listened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            void RejectedOutput(string? line)
+                            {
+                                if (line is null) return;
+                                refusedLines.Enqueue(line);
+                                if (line.Contains("Now listening on: ", StringComparison.Ordinal)) listened.TrySetResult();
+                            }
+                            using (var refused = new Process { StartInfo = config, EnableRaisingEvents = true })
+                            {
+                                refused.OutputDataReceived += (_, e) => RejectedOutput(e.Data);
+                                refused.ErrorDataReceived += (_, e) => RejectedOutput(e.Data);
+                                Assert.True(refused.Start());
+                                refused.BeginOutputReadLine(); refused.BeginErrorReadLine();
+                                try
+                                {
+                                    var exit = refused.WaitForExitAsync(stop);
+                                    var first = await Task.WhenAny(exit, listened.Task).WaitAsync(TimeSpan.FromSeconds(90), stop);
+                                    Assert.Same(exit, first);
+                                    await exit; refused.WaitForExit();
+                                    Assert.NotEqual(0, refused.ExitCode);
+                                    Assert.False(listened.Task.IsCompleted);
+                                    Assert.Contains(refusedLines, line => line.Contains("Active standard local binding must not be automatically reopened.", StringComparison.Ordinal));
+                                }
+                                finally
+                                {
+                                    if (!refused.HasExited)
+                                    {
+                                        refused.Kill(entireProcessTree: true);
+                                        await refused.WaitForExitAsync();
+                                    }
+                                }
+                            }
+                            Assert.False(child.HasExited);
+                            Assert.Equal(logical, await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(layout.DatabasePath, stop));
+                            Assert.Equal(oldLegacy, LegacyInventory());
+                            Assert.Equal(oldV8, PairInventory(layout.V8Root));
+                            Assert.Equal(priorPairs.Keys.Order(StringComparer.Ordinal), Directory.GetDirectories(backups).Order(StringComparer.Ordinal));
+                            foreach (var pair in priorPairs) Assert.Equal(pair.Value, PairInventory(pair.Key));
+                            await using (var db = V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath, readOnly: true))
+                                Assert.Equal(claim, V8StandardLocalBindingGate.Encode(await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(stop)));
+                            Console.WriteLine("V8_R129_SQLITE_ORDINARY_SECOND_START_REFUSED STAGED_G2_FINAL_HELD G1_CURRENT NO_G2_RECEIPT DB_BOTH_LOCAL_STORES_CLAIM_PRIOR_PAIRS_UNCHANGED");
+                            return await send();
+                        });
+                    }
+                    using var client = new CistaNasV8SigningIdentityClient(origin, token, (HttpMessageHandler?)activeBackupProbe ?? (HttpMessageHandler?)outage ?? Trust());
                     var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(ct));
                     Assert.True(client.IsVerifiedNormalWriterSession && client.IsVerifiedMixedV8WriterSession && client.RequiresSignedOwnerVolumeProof);
                     Assert.False(client.IsExclusiveV8VolumeHome);
@@ -579,6 +661,11 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             Console.WriteLine($"V8_R226_RESTORED_EXACT_OBJECT_ROOT SAME_FINAL_SHA={outage.FinalSha} STAGES={outage.Stages} NO_RESTAGE G2_RECEIPT_ONE");
                         }
                         else saved = await draft.SaveAsync(contents, ct);
+                        if (activeBackupProbe is not null)
+                        {
+                            Assert.True(activeBackupProbe.Stages > 0);
+                            Assert.Equal(1, activeBackupProbe.Finals);
+                        }
                         Assert.Equal(phase, saved.ContentGeneration);
                         if (previous is not null) Assert.Equal(previous.File, saved.File);
                         previous = saved;
