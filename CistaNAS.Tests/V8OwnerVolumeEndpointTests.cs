@@ -37,6 +37,7 @@ namespace CistaNAS.Tests;
 
 public sealed partial class V8OwnerVolumeEndpointTests
 {
+#if !CISTANAS_ANDROID_RECIPIENT_HOST
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -384,6 +385,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             CryptographicOperations.ZeroMemory(tokenBytes);
         }
     }
+
+#endif
 
     [Fact]
     public async Task RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey()
@@ -1114,6 +1117,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(
                             receiverBinding, received, fileScope, otherMetadata, slotPassword, loginLifetime.Token));
+#if CISTANAS_ANDROID_RECIPIENT_HOST
+                        Assert.False(nativeFixture, "Windows native fixture is unavailable in the portable Android test host.");
+#else
                         if (nativeFixture)
                         {
                             // This test-only handoff uses the returning recipient's real HTTPS login,
@@ -1214,6 +1220,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             Assert.Equal(new[] { 0, 1 }, observed.ChunkRequests.Skip(chunksBeforeViewer));
                             Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
                         }
+#endif
                         var atomicFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), file.KeyEpoch);
                         using var atomicSource = new MemoryStream(second, writable: false);
                         Assert.True(await typedOwner.IsSignedOwnerFileSaveAvailableAsync(ownerBinding, loginLifetime.Token));

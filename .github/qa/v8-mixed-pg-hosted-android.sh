@@ -13,8 +13,19 @@ test -x "$adb" && test -x "$emulator" && test -x "$sdkmanager" && test -x "$avdm
 if "$adb" devices | tail -n+2 | grep -q '[^[:space:]]'; then echo 'Preexisting device; no device touched'; exit 1; fi
 results="$GITHUB_WORKSPACE/artifacts/native-pg-android"
 mkdir -p "$results"
-pg="" seaweed="" emulator_pid=""
+pg="" seaweed="" emulator_pid="" recipient_pid="" recipient_dir=""
 cleanup() {
+  if [ -n "$recipient_pid" ]; then
+    kill "$recipient_pid" >/dev/null 2>&1 || true
+    wait "$recipient_pid" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$recipient_dir" ]; then
+    # Preserve only diagnostic lines, never the ready JSON or fixture secrets.
+    if [ -f "$recipient_dir/test.log" ]; then
+      grep -E '(^|[[:space:]])(error [A-Z]+[0-9]+:|Failed CistaNAS\.Tests\.V8OwnerVolumeEndpointTests|Test Run |Total tests:|Passed:|Failed:|Build FAILED|ANDROID_UI_FIXTURE_(READY|FINISHED))' "$recipient_dir/test.log" > "$results/recipient-host-diagnostics.log" || true
+    fi
+    rm -rf -- "$recipient_dir"
+  fi
   if [ -n "$emulator_pid" ]; then
     timeout --kill-after=5s 20s "$adb" -s emulator-5554 logcat -d -s CistaNASAndroidUi:I AndroidRuntime:E > "$results/android-final.log" 2>/dev/null || true
     cp "$RUNNER_TEMP/cista-strict-pg-emulator.log" "$results/emulator-boot.log" 2>/dev/null || true
@@ -27,6 +38,10 @@ cleanup() {
   if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
+recipient_project=CistaNAS.AndroidRecipient.Tests/CistaNAS.AndroidRecipient.Tests.csproj
+# CistaNAS.Tests targets Windows; the portable host links the same signed
+# recipient fixture and Mobile.Core tests, not the desktop-only UI branches.
+dotnet build "$recipient_project" -c Debug -m:1 -p:BuildInParallel=false
 image='system-images;android-35;google_apis;x86_64'
 echo QA_ANDROID_INSTALL_IMAGE
 timeout --kill-after=10s 480s "$sdkmanager" "$image"
@@ -106,4 +121,72 @@ grep -F 'ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=' "$results/pg-mixed
 grep -F 'ANDROID_OWNER_MIXED_PRIVATE_STORAGE_UNCHANGED NO_SECRET_FILES NO_KEYSTORE_ALIAS ONLY_PROFILE_AND_NUMERIC_PREFS' "$results/pg-mixed-native-android.log"
 grep -F 'V8_MIXED_NATIVE_ANDROID_DURABLE_PREFERENCES_ONLY AFTER_PROCESS_STOP NO_FIXTURE_CONFIG' "$results/pg-stock-android.trx"
 echo QA_HOSTED_ANDROID_NATIVE_MIXED_AND_STRICT_PG_PASS
+
+# Separately qualify the real signed recipient preview on the same isolated,
+# disposable hosted Android device. The existing test publishes actual HTTPS
+# signed metadata and holds the synthetic server until the app finishes.
+test "$("$adb" devices | tail -n+2 | grep -v '^[[:space:]]*$' | tr -d '\r')" = $'emulator-5554\tdevice'
+recipient_dir="$(mktemp -d "$RUNNER_TEMP/cista-recipient.XXXXXX")"
+clip="$recipient_dir/recipient.mp4"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -t 22 -an -map_metadata -1 -fflags +bitexact -flags:v +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -movflags +faststart "$clip"
+CISTANAS_ANDROID_UI_FIXTURE_DIR="$recipient_dir" CISTANAS_ANDROID_UI_PREVIEW_LOCK=1 CISTANAS_V8_MP4_FIXTURE="$clip" \
+  timeout --kill-after=10s 480s dotnet test "$recipient_project" --no-build -c Debug \
+  --filter "FullyQualifiedName=CistaNAS.Tests.V8OwnerVolumeEndpointTests.RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey" \
+  --logger "trx;LogFileName=recipient-real-lock.trx" --results-directory "$results" > "$recipient_dir/test.log" 2>&1 &
+recipient_pid=$!
+ready="$recipient_dir/android-ui-ready.json"
+for attempt in {1..180}; do
+  if [ -s "$ready" ]; then break; fi
+  kill -0 "$recipient_pid" || { echo 'Recipient fixture ended before ready'; exit 1; }
+  sleep 1
+done
+test -s "$ready"
+port="$(python3 - "$ready" <<'PYREADY'
+import json,sys,urllib.parse,os
+assert os.path.getsize(sys.argv[1]) < 32768
+with open(sys.argv[1]) as f: d=json.load(f)
+u=urllib.parse.urlsplit(d['Origin'])
+assert u.scheme=='https' and u.hostname=='127.0.0.1' and u.port>=1024 and u.path in ('','/') and not u.query and not u.fragment and not u.username and not u.password
+assert d['LockPreview'] is True
+print(u.port)
+PYREADY
+)"
+serial=emulator-5554
+package=com.cistanas.mobile.smoke
+"$adb" -s "$serial" shell am force-stop "$package"
+test "$("$adb" -s "$serial" shell locksettings get-disabled | tr -d '\r')" = false
+"$adb" -s "$serial" reverse "tcp:$port" "tcp:$port"
+"$adb" -s "$serial" shell "run-as $package test ! -e files/android-ui-ready.json"
+"$adb" -s "$serial" shell -T "run-as $package sh -c 'mkdir -p files && cat > files/android-ui-ready.json'" < "$ready"
+component="$("$adb" -s "$serial" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tail -1 | tr -d '\r')"
+[[ "$component" == "$package/"* ]]
+"$adb" -s "$serial" logcat -c
+"$adb" -s "$serial" shell am start -W -S -n "$component"
+wait_recipient_marker() {
+  local marker="$1"
+  for attempt in {1..90}; do
+    timeout --kill-after=2s 8s "$adb" -s "$serial" logcat -d -s CistaNASAndroidUi:I AndroidRuntime:E > "$results/android-recipient-real-lock.log"
+    if grep -Eq 'ANDROID_UI_PATH_FAIL|FATAL EXCEPTION' "$results/android-recipient-real-lock.log"; then return 1; fi
+    if grep -Fq "$marker" "$results/android-recipient-real-lock.log"; then return 0; fi
+    kill -0 "$recipient_pid" || return 1
+    sleep 1
+  done
+  return 1
+}
+wait_recipient_marker ANDROID_RECIPIENT_REAL_LOCK_READY
+"$adb" -s "$serial" shell input keyevent KEYCODE_SLEEP
+wait_recipient_marker ANDROID_RECIPIENT_REAL_SLEEP_PAUSED
+"$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
+wait_recipient_marker ANDROID_RECIPIENT_REAL_LOCKED_PAUSED
+# App fixture first proved noncredential swipe lock, never any protected device.
+"$adb" -s "$serial" shell input keyevent 82
+wait_recipient_marker ANDROID_RECIPIENT_REAL_UNLOCK_MANUAL_UI_RESUME
+wait_recipient_marker ANDROID_UI_PATH_PASS
+grep -Eq 'ANDROID_UI_PATH_PASS OPENS=2 FULL_SHA=[0-9A-F]{64} SAME_PID=[0-9]+ CACHE_CLEAR LOGOUT' "$results/android-recipient-real-lock.log"
+"$adb" -s "$serial" reverse --remove "tcp:$port"
+touch "$recipient_dir/android-ui-done"
+wait "$recipient_pid"
+recipient_pid=""
+grep -F 'ANDROID_UI_FIXTURE_FINISHED' "$results/recipient-real-lock.trx"
+echo QA_HOSTED_ANDROID_REAL_SIGNED_RECIPIENT_LOCK_PASS
 

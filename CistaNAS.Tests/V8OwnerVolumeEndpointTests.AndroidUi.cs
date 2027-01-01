@@ -41,6 +41,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
             LoginPassword = "Synthetic-fixture-Password-8!",
             SlotPassword = slotPassword,
             ExpectedSha = expectedSha,
+            LockPreview = Environment.GetEnvironmentVariable("CISTANAS_ANDROID_UI_PREVIEW_LOCK") == "1",
         };
         // Publish the complete configuration only after the generated file was committed and verified.
         string pending = ready + ".pending";

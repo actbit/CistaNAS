@@ -48,6 +48,7 @@ internal sealed class RecordingFileViewer : IFileViewerLauncher
 
 #endregion
 
+#if !CISTANAS_ANDROID_RECIPIENT_HOST
 /// <summary>
 /// モバイルアプリ (CistaNAS.Mobile.Core) の Aspire E2E テスト。
 /// 実際の CistaNAS.Web に対し、Android アプリと同一の ViewModel / サービス群を駆動して
@@ -416,3 +417,4 @@ public class MobileAppE2ETests(AspireFixture fixture)
         await Assert.ThrowsAsync<HttpRequestException>(() => app.Session.Api.ListVolumesAsync());
     }
 }
+#endif

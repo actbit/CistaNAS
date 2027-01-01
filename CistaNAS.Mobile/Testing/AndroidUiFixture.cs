@@ -31,7 +31,7 @@ internal sealed class AndroidUiFixture
         string OwnerCard, Guid SlotId, Guid VolumeId, Guid VideoFileId, string Username, string LoginPassword,
         string SlotPassword, string ExpectedSha, string? Mode = null, string? RootCertificate = null,
         string? VolumePassword = null, string? CommunicationPassword = null, string[]? OwnerFiles = null,
-        long[]? OwnerLengths = null);
+        long[]? OwnerLengths = null, bool LockPreview = false);
     private readonly Config _config;
     private readonly Uri _origin;
     private int _mixedV8MutationRequests;
@@ -281,7 +281,7 @@ internal sealed class AndroidUiFixture
                     && mixed.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")
                     && root.GetVisualDescendants().OfType<ListBox>().Any(x => x.Name == "VolumesList" && x.IsEffectivelyVisible)
                     && root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed")
-                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."))
+                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "V8 で作成（既定）"))
                     && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）")), ct);
                 Log("ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE");
             }
@@ -343,7 +343,7 @@ internal sealed class AndroidUiFixture
                 await VerifyOwnerHomeAsync();
             }
             stage = "owner-pin";
-            await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
+            await ClickAsync(root, IsMixedPg ? "V8 で作成（既定）" : "V8 所有ボリューム", ct);
             await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel { Available: true, IsBusy: false }, ct);
             var vm = (V8OwnerVolumesViewModel)services.Navigation.Current!;
             if (vm.IsReadOnly || ((IsStrictPg || IsMixedPg) ? vm.IsControlReadOnly || !vm.UsesSignedCreation : !vm.IsControlReadOnly))
@@ -513,7 +513,7 @@ internal sealed class AndroidUiFixture
                 }
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
                 if (IsMixedPg) { stage = "mixed-relogin-home"; await VerifyOwnerHomeAsync(); }
-                await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
+                await ClickAsync(root, IsMixedPg ? "V8 で作成（既定）" : "V8 所有ボリューム", ct);
                 await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel
                     { Available: true, IsBusy: false, UsesSignedCreation: true, IsControlReadOnly: false, IsReadOnly: false }, ct);
                 var reopened = (V8OwnerVolumesViewModel)services.Navigation.Current!;
@@ -561,7 +561,7 @@ internal sealed class AndroidUiFixture
                     {
                         var list = root.GetVisualDescendants().OfType<ListBox>().FirstOrDefault(x => x.Name == "VolumesList");
                         bool oldText = root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed");
-                        bool create = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."));
+                        bool create = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "V8 で作成（既定）"));
                         bool legacy = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）"));
                         Log($"ANDROID_OWNER_MIXED_DIAGNOSTICS NAV=VOLUMES BUSY={home.IsBusy} ERROR={home.Error is not null} PROFILE={home.V8CreationProfileResolved} DEFAULT={home.IsV8DefaultCreation} OWNER={home.HasV8OwnerVolumes} TOTAL={home.Volumes.Count} LEGACY_MODEL={home.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")} LIST_VISIBLE={list?.IsEffectivelyVisible == true} LIST_WIDTH={list?.Bounds.Width ?? 0:F0} LIST_HEIGHT={list?.Bounds.Height ?? 0:F0} LEGACY_TEXT={oldText} CREATE={create} LEGACY_BUTTON={legacy}");
                     }
@@ -842,6 +842,74 @@ internal sealed class AndroidUiFixture
                 if (Field<bool>(viewer, "_mediaFailed") || Android.OS.Process.MyPid() != pid)
                     throw new IOException("Native playback failed or process replaced.");
                 var play = Field<AButton>(viewer, "_play");
+                if (_config.LockPreview && i == 1)
+                {
+                    // This is the ordinary signed recipient's actual native video viewer,
+                    // on the separately identified, synthetic Debug-only fixture.
+                    var keyguard = (Android.App.KeyguardManager?)viewer.GetSystemService(Android.Content.Context.KeyguardService)
+                        ?? throw new InvalidOperationException("Missing keyguard service.");
+                    var power = (Android.OS.PowerManager?)viewer.GetSystemService(Android.Content.Context.PowerService)
+                        ?? throw new InvalidOperationException("Missing power service.");
+                    bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
+                        & Android.Views.WindowManagerFlags.Secure) != 0;
+                    if (keyguard.IsDeviceSecure || keyguard.IsKeyguardSecure || keyguard.IsKeyguardLocked
+                        || !power.IsInteractive || !Secure() || !player.IsPlaying)
+                        throw new IOException("Unexpected initial recipient swipe-keyguard state.");
+                    Log("ANDROID_RECIPIENT_REAL_LOCK_READY");
+                    bool paused = false;
+                    string? last = null;
+                    await WaitAsync(() =>
+                    {
+                        bool locked = keyguard.IsKeyguardLocked;
+                        bool resumed = Field<bool>(viewer, "_resumed");
+                        bool playing = player.IsPlaying;
+                        string state = $"KEYGUARD={locked} INTERACTIVE={power.IsInteractive} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
+                        if (last != state) { Log("ANDROID_RECIPIENT_LOCK_OBSERVED " + state); last = state; }
+                        if (!paused && !power.IsInteractive && !resumed && !playing)
+                        {
+                            if (!Secure() || content.Cancellation.IsCancellationRequested || Field<bool>(viewer, "_mediaFailed"))
+                                throw new IOException("Sleep did not preserve private recipient viewer.");
+                            paused = true;
+                            Log("ANDROID_RECIPIENT_REAL_SLEEP_PAUSED");
+                        }
+                        return paused && !power.IsInteractive && !resumed && !playing;
+                    }, ct);
+                    await WaitAsync(() => power.IsInteractive && keyguard.IsKeyguardLocked
+                        && !Field<bool>(viewer, "_resumed") && !player.IsPlaying, ct);
+                    await Task.Delay(500, ct);
+                    if (!power.IsInteractive || !keyguard.IsKeyguardLocked || Field<bool>(viewer, "_resumed")
+                        || player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
+                        || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
+                        throw new IOException("Lock did not retain recipient viewer.");
+                    Log("ANDROID_RECIPIENT_REAL_LOCKED_PAUSED DISPLAY_AWAKE");
+                    await WaitAsync(() =>
+                    {
+                        string state = $"KEYGUARD={keyguard.IsKeyguardLocked} INTERACTIVE={power.IsInteractive} RESUMED={Field<bool>(viewer, "_resumed")} PLAYING={player.IsPlaying} SECURE={Secure()}";
+                        if (last != state) { Log("ANDROID_RECIPIENT_UNLOCK_OBSERVED " + state); last = state; }
+                        return power.IsInteractive && !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed");
+                    }, ct);
+                    if (player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
+                        || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
+                        throw new IOException("Unlock resumed or replaced recipient viewer.");
+                    int beforeResume = player.CurrentPosition;
+                    play.PerformClick();
+                    await WaitAsync(() => player.IsPlaying && player.CurrentPosition > beforeResume + 100, ct);
+                    using var after = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    byte[] afterBuffer = new byte[ReadOnlyFileContent.MaxReadBytes];
+                    try
+                    {
+                        for (long offset = 0; offset < content.Length;)
+                        {
+                            int got = await content.ReadAsync(offset, afterBuffer, ct);
+                            if (got <= 0) throw new EndOfStreamException("Recipient fixture ended early after lock.");
+                            after.AppendData(afterBuffer, 0, got); offset += got;
+                        }
+                        if (Convert.ToHexString(after.GetHashAndReset()) != _config.ExpectedSha)
+                            throw new IOException("Recipient video digest differs after lock.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(afterBuffer); }
+                    Log($"ANDROID_RECIPIENT_REAL_UNLOCK_MANUAL_UI_RESUME SAME_PID={pid} FULL_SHA={_config.ExpectedSha} SECURE");
+                }
                 play.PerformClick();
                 await WaitAsync(() => !player.IsPlaying, ct);
                 play.PerformClick();
