@@ -5182,17 +5182,24 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
         async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write,
             bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null,
-            bool normalResolvedWriter = false, byte[]? randomPatch = null, long patchOffset = 0, byte[]? priorSha = null)
+            bool normalResolvedWriter = false, byte[]? randomPatch = null, long patchOffset = 0, byte[]? priorSha = null,
+            string? reopenMount = null, bool normalWritableRecoveryProbe = false)
         {
             string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
             Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
-            string mount = root.CreateSubdirectory("standalone-cli-mount-" + Guid.NewGuid().ToString("N")).FullName;
+            string mount = reopenMount ?? root.CreateSubdirectory("standalone-cli-mount-" + Guid.NewGuid().ToString("N")).FullName;
+            // Only an immediate random fixture directory may ever be reused or detached.
+            Assert.Equal(root.FullName, Path.GetDirectoryName(mount));
+            Assert.StartsWith("standalone-cli-mount-", Path.GetFileName(mount), StringComparison.Ordinal);
+            Assert.True(Directory.Exists(mount));
             File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             string trust = root.CreateSubdirectory("standalone-cli-trust-" + Guid.NewGuid().ToString("N")).FullName;
             string path = Path.Combine(mount, relativeFile ?? filename);
             Assert.False(normalReadOnly && (writable || write || expectedSha is null || relativeFile is null));
+            Assert.False(normalWritableRecoveryProbe && (!writable || write || normalReadOnly || normalResolvedWriter
+                || expectedSha is null || relativeFile is null || reopenMount is null));
             Assert.False(normalResolvedWriter && (!writable || !write || normalReadOnly || randomPatch is null || priorSha is null || expectedSha is null || relativeFile is null));
-            string[] argv = ["dotnet", dll, normalResolvedWriter ? "--v8-owner-normal-read-write" : normalReadOnly ? "--v8-owner-normal-read-only" : writable ? "--v8-owner-read-write" : "--v8-owner",
+            string[] argv = ["dotnet", dll, normalResolvedWriter || normalWritableRecoveryProbe ? "--v8-owner-normal-read-write" : normalReadOnly ? "--v8-owner-normal-read-only" : writable ? "--v8-owner-read-write" : "--v8-owner",
                 origin.AbsoluteUri, owner, deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount];
             var spec = new System.Diagnostics.ProcessStartInfo("script")
             {
@@ -5291,16 +5298,61 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     else Console.WriteLine($"V8_SEQ_STANDALONE_CLI_RESTORE_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
                 }
-                Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
-                await child.WaitForExitAsync(deadline.Token);
-                Assert.Equal(0, child.ExitCode);
+                if (normalWritableRecoveryProbe)
+                {
+                    // The first synthetic writer committed and detached normally. This fresh
+                    // writable probe reopened and verified that committed SHA in the same directory.
+                    // Kill only the process tree created immediately above, while attached.
+                    // This is intentionally not an assertion about pending/unconfirmed writes.
+                    Assert.True(MountListed());
+                    child.Kill(entireProcessTree: true);
+                    await child.WaitForExitAsync(deadline.Token);
+                    Assert.True(child.HasExited);
+                    bool stale = MountListed();
+                    if (stale)
+                        Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                    Assert.False(MountListed());
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount));
+                    // Reuse the exact mount directory, with fresh login/secret prompts and a
+                    // normal read-only child. Existing full SHA validation happens inside it.
+                    await RunStandaloneCliMountAsync(origin, writable: false, bytes, write: false,
+                        normalReadOnly: true, relativeFile: relativeFile, expectedSha: expectedSha,
+                        reopenMount: mount);
+                    Assert.False(MountListed());
+                    Console.WriteLine($"V8_R265_DEDICATED_FUSE_CRASH_COMMITTED_SHA={Convert.ToHexString(expectedSha!)} STALE_MOUNT={stale} SAME_DIRECTORY_REOPENED");
+                }
+                else
+                {
+                    Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                    await child.WaitForExitAsync(deadline.Token);
+                    Assert.Equal(0, child.ExitCode);
+                    if (normalResolvedWriter && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1")
+                        await RunStandaloneCliMountAsync(origin, writable: true, bytes, write: false,
+                            relativeFile: relativeFile, expectedSha: expectedSha, reopenMount: mount,
+                            normalWritableRecoveryProbe: true);
+                }
             }
             finally
             {
                 deadline.Cancel();
-                if (await MountToolAsync("mountpoint", "-q", mount) == 0)
+                if ((normalResolvedWriter && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1") || reopenMount is not null
+                    ? MountListed() : await MountToolAsync("mountpoint", "-q", mount) == 0)
                     await MountToolAsync("fusermount3", "-u", mount);
                 if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+            }
+
+            bool MountListed()
+            {
+                // mountpoint(1) may report an endpoint as inaccessible when its FUSE process
+                // is dead. Inspect only the exact generated path in the kernel's mount list.
+                string encoded = mount.Replace("\\", "\\134", StringComparison.Ordinal)
+                    .Replace(" ", "\\040", StringComparison.Ordinal).Replace("\t", "\\011", StringComparison.Ordinal)
+                    .Replace("\n", "\\012", StringComparison.Ordinal);
+                return File.ReadLines("/proc/self/mountinfo").Any(line =>
+                {
+                    string[] fields = line.Split(' ');
+                    return fields.Length > 4 && StringComparer.Ordinal.Equals(fields[4], encoded);
+                });
             }
 
             async Task PromptAsync(string label, string secret)
