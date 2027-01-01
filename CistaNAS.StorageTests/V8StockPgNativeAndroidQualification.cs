@@ -62,6 +62,7 @@ internal static class V8StockPgNativeAndroidQualification
         string dump = "/data/local/tmp/cistanas-pg-" + Guid.NewGuid().ToString("N") + ".xml";
         bool mapped = false;
         var pushed = new List<string>();
+        string? previousRotation = null, previousAccelerometer = null;
         try
         {
             var devices = (await ExecuteAsync(token, null, false, "devices")).Split('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -107,6 +108,16 @@ internal static class V8StockPgNativeAndroidQualification
                     "run-as " + Package + " sh -c 'mkdir -p files && cat > files/android-ui-ready.json'");
             }
             finally { CryptographicOperations.ZeroMemory(config); }
+            if (mixed)
+            {
+                string initialRotation = (await AdbAsync(token, "shell", "settings", "get", "system", "user_rotation")).Trim();
+                string initialAccelerometer = (await AdbAsync(token, "shell", "settings", "get", "system", "accelerometer_rotation")).Trim();
+                Assert.Contains(initialRotation, new[] { "0", "1", "2", "3", "null" });
+                Assert.Contains(initialAccelerometer, new[] { "0", "1", "null" });
+                previousRotation = initialRotation; previousAccelerometer = initialAccelerometer;
+                await AdbAsync(token, "shell", "settings", "put", "system", "accelerometer_rotation", "0");
+                await AdbAsync(token, "shell", "settings", "put", "system", "user_rotation", "0");
+            }
             await AdbAsync(token, "logcat", "-c");
             await AdbAsync(token, "shell", "am", "start", "-W", "-S", "-n", component);
             if (mixed)
@@ -138,6 +149,17 @@ internal static class V8StockPgNativeAndroidQualification
                 Assert.Contains(mixed ? "ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE" : "ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME", pick, StringComparison.Ordinal);
                 Assert.Contains("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED", pick, StringComparison.Ordinal);
                 // Use actual DocumentsUI; no synthetic stream/selection injection.
+                if (mixed && i == 1)
+                {
+                    // The actual DocumentsUI must survive both orientation changes
+                    // before the existing normal picker-selection loop proceeds.
+                    await WaitPickerRotationAsync("0", token);
+                    await AdbAsync(token, "shell", "settings", "put", "system", "user_rotation", "1");
+                    await WaitPickerRotationAsync("1", token);
+                    await AdbAsync(token, "shell", "settings", "put", "system", "user_rotation", "0");
+                    await WaitPickerRotationAsync("0", token);
+                    Console.WriteLine("V8_R282_ANDROID_DOCUMENTSUI_REAL_ROTATION PORTRAIT_LANDSCAPE_PORTRAIT SAME_PICKER_PACKAGE");
+                }
                 bool selected = false, searchTyped = false;
                 int drawerTaps = 0, downloadsTaps = 0, searchTaps = 0, xmlReads = 0, pickerReads = 0;
                 bool lastDownloads = false, lastDrawer = false, lastSearch = false, lastEdit = false;
@@ -194,6 +216,15 @@ internal static class V8StockPgNativeAndroidQualification
                 if (!selected)
                     Console.WriteLine($"QA_ANDROID_DOCUMENTSUI_DIAG GENERATION={i + 1} XML_READS={xmlReads} PICKER_READS={pickerReads} DOWNLOADS={lastDownloads} DRAWER={lastDrawer} SEARCH={lastSearch} EDIT={lastEdit} DRAWER_TAPS={drawerTaps} DOWNLOADS_TAPS={downloadsTaps} SEARCH_TAPS={searchTaps} SEARCH_TYPED={searchTyped}");
                 Assert.True(selected, "The actual DocumentsUI did not expose the exact generated file.");
+                if (mixed && i == 0)
+                {
+                    await WaitLogAsync("ANDROID_OWNER_R282_LIST_ROTATE_READY", token);
+                    await AdbAsync(token, "shell", "settings", "put", "system", "user_rotation", "1");
+                    await WaitLogAsync("ANDROID_OWNER_R282_LIST_LANDSCAPE_SAME_SCOPE", token);
+                    await AdbAsync(token, "shell", "settings", "put", "system", "user_rotation", "0");
+                    await WaitLogAsync("ANDROID_OWNER_R282_LIST_PORTRAIT_SAME_SCOPE NO_MUTATION NO_DRAFT", token);
+                    Console.WriteLine("V8_R282_ANDROID_SIGNED_LIST_REAL_ROTATION PORTRAIT_LANDSCAPE_PORTRAIT SAME_SCOPE NO_MUTATION NO_DRAFT");
+                }
             }
             string terminalMarker = mixed ? "ANDROID_OWNER_MIXED_PG_PATH_PASS G1_G2_G3 SAME_PID=" : "ANDROID_OWNER_STRICT_PG_PATH_PASS G1 SAME_PID=";
             string evidence = await WaitLogAsync(terminalMarker, token);
@@ -258,8 +289,49 @@ internal static class V8StockPgNativeAndroidQualification
             foreach (string remoteFile in pushed)
                 try { await AdbAsync(cleanup.Token, "shell", "rm", "-f", remoteFile); } catch { }
             try { await AdbAsync(cleanup.Token, "shell", "rm", "-f", dump); } catch { }
-            if (mapped) await AdbAsync(cleanup.Token, "reverse", "--remove", mapping);
-            Directory.Delete(dir, recursive: true);
+            try
+            {
+                try
+                {
+                    if (previousRotation is not null)
+                        await RestoreRotationSettingAsync("user_rotation", previousRotation, cleanup.Token);
+                }
+                finally
+                {
+                    if (previousAccelerometer is not null)
+                        await RestoreRotationSettingAsync("accelerometer_rotation", previousAccelerometer, cleanup.Token);
+                }
+            }
+            finally
+            {
+                if (mapped) await AdbAsync(cleanup.Token, "reverse", "--remove", mapping);
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        async Task RestoreRotationSettingAsync(string name, string value, CancellationToken stop)
+        {
+            if (value == "null") await AdbAsync(stop, "shell", "settings", "delete", "system", name);
+            else await AdbAsync(stop, "shell", "settings", "put", "system", name, value);
+            Assert.Equal(value, (await AdbAsync(stop, "shell", "settings", "get", "system", name)).Trim());
+        }
+
+        async Task WaitPickerRotationAsync(string rotation, CancellationToken stop)
+        {
+            for (int attempt = 0; attempt < 24; attempt++)
+            {
+                string? xml = await ReadPickerAsync(stop);
+                if (xml is not null)
+                {
+                    var document = XDocument.Parse(xml);
+                    if ((string?)document.Root?.Attribute("rotation") == rotation
+                        && document.Descendants("node").Any(n =>
+                            (string?)n.Attribute("package") is "com.android.documentsui" or "com.google.android.documentsui"))
+                        return;
+                }
+                await Task.Delay(400, stop);
+            }
+            throw new InvalidDataException("Actual DocumentsUI orientation was not observed.");
         }
 
         async Task<string> WaitLogAsync(string marker, CancellationToken stop)
