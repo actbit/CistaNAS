@@ -321,7 +321,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         private const string ExpectedTitle = "空の非公開マウント先フォルダを選択";
         internal static async Task CancelFocusedAsync(nuint owner, CancellationToken ct)
         {
-            Assert.True(OperatingSystem.IsLinux()
+            Assert.True(OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
                 && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
                 && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
                 && System.Text.RegularExpressions.Regex.IsMatch(Environment.GetEnvironmentVariable("DISPLAY") ?? "", "^:[0-9]+(\\.0)?$"));
@@ -334,36 +334,68 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 nuint root = XDefaultRootWindow(display);
                 nuint titleAtom = XInternAtom(display, "_NET_WM_NAME", 1);
                 nuint pidAtom = XInternAtom(display, "_NET_WM_PID", 1);
-                while (true)
+                int titleMatches = 0, ownedMatches = 0, viewableMatches = 0;
+                try
                 {
-                    limit.Token.ThrowIfCancellationRequested();
-                    XGetInputFocus(display, out nuint focus, out _);
-                    nuint candidate = focus;
-                    // Follow only the currently focused window's ancestry on
-                    // the dedicated display. Never search unrelated desktops.
-                    for (int depth = 0; candidate != 0 && candidate != 1 && candidate != root && depth < 16; depth++)
+                    while (true)
                     {
-                        if (Title(display, candidate, titleAtom) == ExpectedTitle
-                            && (XGetTransientForHint(display, candidate, out nuint transient) != 0 && transient == owner
-                                || WindowPid(display, candidate, pidAtom) == Environment.ProcessId))
+                        limit.Token.ThrowIfCancellationRequested();
+                        XGetInputFocus(display, out nuint focus, out _);
+                        // Xvfb runs without a window manager. A real GTK chooser
+                        // can be viewable but never receive focus automatically.
+                        // Enumerate only the private display's root children,
+                        // with exact title and owner binding, never any desktop
+                        // outside this dedicated hosted test.
+                        var matching = new List<nuint>();
+                        titleMatches = ownedMatches = viewableMatches = 0;
+                        if (XQueryTree(display, root, out _, out _, out nint children, out uint count) != 0)
                         {
-                            // Re-check focus in the same connection directly before
-                            // sending the physical key event. Refuse a changed focus.
+                            try
+                            {
+                                Assert.InRange(count, 0u, 256u);
+                                for (int index = 0; index < count; index++)
+                                {
+                                    nuint candidate = unchecked((nuint)Marshal.ReadIntPtr(children, index * IntPtr.Size));
+                                    if (candidate == owner || Title(display, candidate, titleAtom) != ExpectedTitle) continue;
+                                    titleMatches++;
+                                    if (!(XGetTransientForHint(display, candidate, out nuint transient) != 0 && transient == owner
+                                        || WindowPid(display, candidate, pidAtom) == Environment.ProcessId)) continue;
+                                    ownedMatches++;
+                                    if (XGetWindowAttributes(display, candidate, out var attributes) == 0
+                                        || attributes.MapState != 2) continue; // IsViewable
+                                    viewableMatches++;
+                                    matching.Add(candidate);
+                                }
+                            }
+                            finally { if (children != 0) XFree(children); }
+                        }
+                        if (matching.Count == 1)
+                        {
+                            nuint dialog = matching[0];
+                            // Verify the exact owned dialog is still viewable,
+                            // then explicitly focus it on this private Xvfb.
+                            Assert.Equal(ExpectedTitle, Title(display, dialog, titleAtom));
+                            Assert.True(XGetTransientForHint(display, dialog, out nuint transient) != 0 && transient == owner
+                                || WindowPid(display, dialog, pidAtom) == Environment.ProcessId);
+                            Assert.True(XGetWindowAttributes(display, dialog, out var attrs) != 0 && attrs.MapState == 2);
+                            XSetInputFocus(display, dialog, 2, 0); // RevertToParent, CurrentTime
+                            XSync(display, 0);
                             XGetInputFocus(display, out nuint observed, out _);
-                            Assert.Equal(focus, observed);
+                            Assert.Equal(dialog, observed);
                             uint escape = XKeysymToKeycode(display, XStringToKeysym("Escape"));
                             Assert.NotEqual(0u, escape);
                             Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 1, 0));
                             Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 0, 0));
                             XSync(display, 0);
+                            Console.WriteLine($"V8_R280_LINUX_HOSTED_PICKER_DIALOG VIEWABLE=1 OWNED=1 REQUIRED_FOCUS={focus != dialog}");
                             return;
                         }
-                        if (XQueryTree(display, candidate, out _, out nuint parent, out nint children, out _) == 0) break;
-                        if (children != 0) XFree(children);
-                        if (parent == candidate) break;
-                        candidate = parent;
+                        await Task.Delay(100, limit.Token);
                     }
-                    await Task.Delay(100, limit.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"Native chooser not uniquely viewable: exact titles={titleMatches}, owned={ownedMatches}, viewable={viewableMatches}.");
                 }
             }
             finally { XCloseDisplay(display); }
@@ -395,6 +427,24 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             try { return data != 0 && format == 32 && count == 1 ? Marshal.ReadInt32(data) : -1; }
             finally { if (data != 0) XFree(data); }
         }
+        // Xlib ABI on the qualified Linux x64 hosted runner.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct XWindowAttributes
+        {
+            public int X, Y, Width, Height, BorderWidth, Depth;
+            public nint Visual;
+            public nuint Root;
+            public int Class, BitGravity, WinGravity, BackingStore;
+            public nuint BackingPlanes, BackingPixel;
+            public int SaveUnder;
+            public nuint Colormap;
+            public int MapInstalled, MapState;
+            public nint AllEventMasks, YourEventMask, DoNotPropagateMask;
+            public int OverrideRedirect;
+            public nint Screen;
+        }
+        [DllImport("libX11.so.6")] private static extern int XGetWindowAttributes(nint display, nuint window, out XWindowAttributes attributes);
+        [DllImport("libX11.so.6")] private static extern int XSetInputFocus(nint display, nuint focus, int revertTo, nuint time);
         [DllImport("libX11.so.6")] private static extern nint XOpenDisplay(string? display);
         [DllImport("libX11.so.6")] private static extern int XCloseDisplay(nint display);
         [DllImport("libX11.so.6")] private static extern nuint XDefaultRootWindow(nint display);
