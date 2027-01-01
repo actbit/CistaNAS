@@ -65,6 +65,7 @@ internal static class V8VerifiedServingEndpoints
         });
         app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
         app.MapV8SlotDelivery(deployment, writerDrain: drain, readOnly: false, useMetadataReadRateLimit: true);
+        app.MapStandardV8PasswordVault(writer);
         app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
         MapVerifiedWritableRoutes(app, deployment, objects, drain, writer.Open, true, writer.AdmissionLimits, allowInline: false);
     }

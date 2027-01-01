@@ -456,6 +456,7 @@ else if (pairedOwner is null)
     {
         builder.Services.AddCistaNasServices(cista, standardWriter.Legacy).AddMixedV8ControlServices();
         builder.Services.AddSingleton(new V8StandardLocalControlPlane(standardWriter.Claim.Active, standardWriter.Legacy, standardWriter.Storage));
+        builder.Services.AddScoped<V8PasswordVaultStore>();
     }
     builder.Services.AddSingleton(standardWriter?.Drain ?? new V8SequentialWriterDrain());
     if (canonicalServing)

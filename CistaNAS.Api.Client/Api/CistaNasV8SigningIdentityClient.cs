@@ -65,17 +65,19 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string StandardMixedSignedCreationMode = "verified-normal-writer-mixed-standard-signed-volume-v1";
     private const string StandardMixedExistingControlMode = "verified-normal-writer-mixed-standard-existing-control-v1";
     private const string StandardMixedCreationControlMode = "verified-normal-writer-mixed-standard-signed-volume-control-v1";
-    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13 or 14 or 15 or 17 or 18;
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 17 or 18;
-    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18;
+    private const string StandardMixedExistingVaultControlMode = "verified-normal-writer-mixed-standard-existing-vault-control-v1";
+    private const string StandardMixedCreationVaultControlMode = "verified-normal-writer-mixed-standard-signed-volume-vault-control-v1";
+    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13 or 14 or 15 or 17 or 18 or 19 or 20;
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 17 or 18 or 19 or 20;
+    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20;
     private const string FirstOwnerCommissionMode = "verified-first-owner-commission-v1";
     private const string StandardFirstSetupMode = "verified-standard-local-first-setup-v1";
     public bool IsStandardLocalFirstSetupSession => Volatile.Read(ref _servingMode) == 16;
     internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) is 9 or 16;
-    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13 or 15 or 18;
-    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11 or 13;
+    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13 or 15 or 18 or 20;
+    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11 or 13 or 19 or 20;
     // Existing-volume control only, not owner-volume creation, vault or legacy APIs.
-    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 17 or 18;
+    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 17 or 18 or 19 or 20;
     internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession || IsVerifiedNormalWriterSession || IsFirstOwnerCommissioningSession;
     // V8's unsigned control paths remain read-only in both profiles; only
     // the exclusively prepared profile hides the separate legacy V7 UI.
@@ -249,6 +251,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             else if (values.SequenceEqual([StandardFirstSetupMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 16;
             else if (values.SequenceEqual([StandardMixedExistingControlMode], StringComparer.Ordinal)) mode = 17;
             else if (values.SequenceEqual([StandardMixedCreationControlMode], StringComparer.Ordinal)) mode = 18;
+            else if (values.SequenceEqual([StandardMixedExistingVaultControlMode], StringComparer.Ordinal)) mode = 19;
+            else if (values.SequenceEqual([StandardMixedCreationVaultControlMode], StringComparer.Ordinal)) mode = 20;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -280,14 +284,14 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         // Apply the identical explicit scoped wire to every normal writer,
         // including strict and mixed modes. Use the one captured mode so a
         // concurrent invalidation cannot accidentally loosen an authorization.
-        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 17 or 18;
+        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 17 or 18 or 19 or 20;
         if (normalWriter && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
             throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
         if ((servingMode == 3 || normalWriter) && method != HttpMethod.Get && method != HttpMethod.Head
-            && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode is 14 or 15 or 17 or 18)
-            && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 17 or 18) && IsScopedExistingControlMutation(method, path))
-            && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13 or 15 or 18) && IsScopedSignedVolumeCreation(method, path))
-            && !((servingMode is 7 or 8 or 11 or 13) && IsScopedVaultMutation(method, path)))
+            && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode is 14 or 15 or 17 or 18 or 19 or 20)
+            && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 17 or 18 or 19 or 20) && IsScopedExistingControlMutation(method, path))
+            && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13 or 15 or 18 or 20) && IsScopedSignedVolumeCreation(method, path))
+            && !((servingMode is 7 or 8 or 11 or 13 or 19 or 20) && IsScopedVaultMutation(method, path)))
             throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
