@@ -37,6 +37,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     private Guid _editSlotId;
     private int _editGeneration;
     private byte[]? _editDigest;
+    private bool _editWasActive;
     private CancellationTokenRegistration _scopeEnded;
     private int _offset;
     private int? _nextOffset;
@@ -248,7 +249,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         if (selected is null || IsReadOnly || HasDraft || IsEditingSlot || !CanEditUnusedSlots
             || !Slots.Contains(selected)
             || _scope is not { } scope || _workspace is not { } workspace || !workspace.CanEditUnusedSlots) return;
-        if (selected.ActiveVolumes != 0) { Status = "添付済みスロットは現在の機能では変更できません。"; return; }
+        if (!workspace.CanEditSlot(selected)) { Status = "このサーバーは添付済みスロットの編集に対応していません。"; return; }
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         var signed = await workspace.ReadAsync(selected.SlotId, stop.Token);
@@ -257,6 +258,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         {
             scope.EnsureCurrent();
             _editSlotId = signed.Policy.SlotId;
+            _editWasActive = selected.ActiveVolumes != 0;
             _editGeneration = signed.Policy.Generation;
             _editDigest = V8SlotSignatures.GetPolicyDigest(signed.Policy);
             Owners.Clear();
@@ -267,7 +269,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
             EditSummary = $"スロット {_editSlotId:D} / 世代 {_editGeneration} / 現在の上限 {signed.Policy.MaxVolumes}\n"
                 + string.Join("\n", signed.Policy.Owners.Select(o => $"{o.UserId} · {o.Fingerprint}"));
             IsEditingSlot = true;
-            Status = "現在の署名済み設定を確認し、変更後の許可所有者を別経路で照合して追加してください。";
+            Status = "現在の署名済み設定を確認し、変更後の許可所有者を別経路で照合してください。既存の添付は解除されません。";
         });
     });
 
@@ -282,6 +284,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         _editSlotId = Guid.Empty;
         _editGeneration = 0;
         _editDigest = null;
+        _editWasActive = false;
         IsEditingSlot = false;
         EditSummary = "";
         Owners.Clear();
@@ -295,7 +298,8 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     private Task SubmitSlotEditAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
         if (!IsEditingSlot || IsReadOnly || _editDigest is not { } digest
-            || _scope is not { } scope || _workspace is not { } workspace || !workspace.CanEditUnusedSlots) return;
+            || _scope is not { } scope || _workspace is not { } workspace || !workspace.CanEditUnusedSlots
+            || (_editWasActive && !workspace.CanEditActiveSlots)) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         string phrase = CommunicationPassphrase;

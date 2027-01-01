@@ -268,6 +268,51 @@ public sealed class NativeV8FirstSetupSmokeApp : Application
                 && Read(slotsWindow,"CommunicationPassword")=="" && Read(slotsWindow,"SlotPassword")=="","exact native edit keeps KEM and clears passwords");
             Capture(slotsWindow,"12-slot-updated");
             Console.WriteLine("V8_NATIVE_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
+            var oldPolicy = updated;
+            var target = await current.Client.ReadShareTargetAsync(login,listedSlot.SlotId,receiverPin,ct) ?? throw new InvalidDataException("synthetic slot target missing");
+            byte[] volumePhrase = System.Text.Encoding.UTF8.GetBytes(Volume), communicationPhrase = System.Text.Encoding.UTF8.GetBytes(Phrase),
+                slotSecret = "synthetic independent slot password"u8.ToArray();
+            try
+            {
+                var delivery = current.Client.PreparePasswordOwnerDelivery(login,id,selected,target,volumePhrase,communicationPhrase,ct);
+                Require(await current.Client.SendOwnerDeliveryAsync(login,delivery,ct)==V8OwnerDeliveryResult.Shared,"actual synthetic volume attachment");
+                var active = (await slotWorkspace.ListAsync(ct:ct))!.Slots.Single();
+                Require(active.ActiveVolumes==1 && slotWorkspace.CanEditActiveSlots && slotWorkspace.CanEditSlot(active),"active edit capability");
+                ClickLabel(slotsWindow,"一覧更新");
+                await Until(()=>slotList.Items.Cast<object>().Any(item=>item.ToString()!.Contains("1/4")) && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"native active slot list",ct);
+                slotList.SelectedIndex=0;Click(slotsWindow,"BeginSlotEdit");
+                await Until(()=>Find<StackPanel>(slotsWindow,"EditPanel").IsVisible && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"native signed active edit review",ct);
+                Capture(slotsWindow,"13-active-slot-reviewed");
+                ConfirmOwner();Text(slotsWindow,"MaxVolumes","3");Text(slotsWindow,"CommunicationPassword",Phrase);
+                Click(slotsWindow,"SubmitSlotEdit");
+                await Until(()=>Find<TextBlock>(slotsWindow,"Result").Text?.Contains("署名済み内容を照合しました")==true && Find<StackPanel>(slotsWindow,"ManagementPanel").IsEnabled,"native signed active edit readback",ct);
+                updated=await slotWorkspace.ReadAsync(listedSlot.SlotId,ct) ?? throw new InvalidDataException("active edited slot missing");
+                Require(updated.Policy.Generation==3 && updated.Policy.MaxVolumes==3 && updated.SlotEncryptionPublicKey.SequenceEqual(oldPolicy.SlotEncryptionPublicKey),"exact active edit retains KEM");
+                Require(await current.Client.SendOwnerDeliveryAsync(login,delivery,ct)==V8OwnerDeliveryResult.AlreadyShared,"exact historical delivery replay");
+                var recipient=receiverState.Client.BindReceiverSlots(receiverOwn,Guid.Parse(deployment),receiverPin);
+                var bound=await receiverState.Client.ReadBoundReceivedPolicyAsync(recipient,id,1,updated,ct) ?? throw new InvalidDataException("bound old policy missing");
+                Require(bound.Policy.Generation==2 && bound.PolicySignature.SequenceEqual(oldPolicy.PolicySignature),"exact retained signed generation");
+                var shareScope=new V8SlotGroupKeyScope(Guid.Parse(deployment),listedSlot.SlotId,id,stableOwner,1,bound.Policy.Generation,V8SlotSignatures.GetPolicyDigest(bound.Policy));
+                var received=await receiverState.Client.ReadReceivedKeyAsync(recipient,shareScope,bound,receiverPin,ct) ?? throw new InvalidDataException("received key missing");
+                var names=await receiverState.Client.ListVerifiedReceiverNamespaceAsync(recipient,received,slotSecret,ct) ?? throw new InvalidDataException("received namespace missing");
+                var entry=names.Entries.Single(n=>n.RelativePath==BodyName);
+                using var reader=await receiverState.Client.OpenRecipientPinnedFileAsync(recipient,received,entry.FileScope??throw new InvalidDataException("received file missing"),entry.VerifiedMetadata!,slotSecret,ct);
+                using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] buffer=new byte[64*1024];
+                try
+                {
+                    for(long offset=0;offset<reader.Length;)
+                    {
+                        int count=await reader.ReadAsync(offset,buffer,ct);
+                        Require(count>0,"read actual recipient bytes");hash.AppendData(buffer.AsSpan(0,count));offset+=count;
+                    }
+                    Require(Convert.ToHexString(hash.GetHashAndReset())==expectedSha,"entire recipient file preserved across active UI edit");
+                }
+                finally { CryptographicOperations.ZeroMemory(buffer); }
+                Capture(slotsWindow,"14-active-slot-updated");
+                Console.WriteLine("V8_NATIVE_STANDARD_LOCAL_ACTIVE_EDIT_RETAINED_POLICY_FULL_RECIPIENT_SHA "+expectedSha);
+            }
+            finally {CryptographicOperations.ZeroMemory(volumePhrase);CryptographicOperations.ZeroMemory(communicationPhrase);CryptographicOperations.ZeroMemory(slotSecret);}
             slotsWindow.Close();
             Click(main, "MainLogout");
             await Until(() => !vm.IsLoggedIn, "ordinary logout", ct);
@@ -283,7 +328,9 @@ public sealed class NativeV8FirstSetupSmokeApp : Application
                     slotId = updated.Policy.SlotId, slotGeneration = updated.Policy.Generation, slotMaxVolumes = updated.Policy.MaxVolumes,
                     slotPolicySha = Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(updated.Policy)),
                     slotKeySha = Convert.ToHexString(SHA256.HashData(updated.SlotEncryptionPublicKey)),
-                    slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)) }), ct);
+                    slotSignatureSha = Convert.ToHexString(SHA256.HashData(updated.PolicySignature)),
+                    activeBoundGeneration=oldPolicy.Policy.Generation, activeBoundPolicySha=Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(oldPolicy.Policy)),
+                    activeBoundSignatureSha=Convert.ToHexString(SHA256.HashData(oldPolicy.PolicySignature)) }), ct);
             Console.WriteLine($"V8_NATIVE_FIRST_SETUP_REAL_PROGRAM_UI_PASS SHA_ORACLE={expectedSha} FILE={fileId} PAIRS={pairs.Length} NEEDS_OFFLINE_RESTORE SYNTHETIC_FILE_SOURCE");
         }
         finally

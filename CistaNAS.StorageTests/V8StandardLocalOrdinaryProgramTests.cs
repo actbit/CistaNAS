@@ -773,9 +773,14 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
                                 if (slotEdit)
                                 {
+                                    var activePage = Assert.IsType<V8ReceiverSlotPage>(await workspace.ListAsync(ct: ct));
+                                    var activeSummary = Assert.Single(activePage.Slots, s => s.SlotId == recipientSlot);
+                                    Assert.Equal(1, activeSummary.ActiveVolumes);
+                                    Assert.True(workspace.CanEditUnusedSlots && workspace.CanEditActiveSlots && workspace.CanEditSlot(activeSummary));
                                     var policyBeforeActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
                                     var replacement = V8VerifiedSlotOwner.Confirm(recipientEnrollment!.Card, deployment, otherOwner, recipientPin.Fingerprint);
-                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [replacement], createSecondVolume ? 2 : 1, recipientPhrase, ct);
+                                    var later = await workspace.PrepareReviewedUnusedUpdateAsync(recipientSlot, policyBeforeActiveEdit.Policy.Generation,
+                                        V8SlotSignatures.GetPolicyDigest(policyBeforeActiveEdit.Policy), [replacement], createSecondVolume ? 2 : 1, recipientPhrase, ct);
                                     Assert.True(await workspace.SubmitUpdateAsync(later, ct));
                                     Assert.False(await workspace.SubmitUpdateAsync(later, ct));
                                     var policyAfterActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));

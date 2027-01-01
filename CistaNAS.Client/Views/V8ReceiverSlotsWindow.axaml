@@ -6,7 +6,7 @@
     <ScrollViewer>
         <StackPanel Margin="16" Spacing="8">
             <TextBlock FontWeight="Bold" Text="V8 受信スロット" />
-            <TextBlock TextWrapping="Wrap" Text="この画面は受信スロットの作成・一覧と、対応サーバーでの未使用スロット編集を行います。ストレージ作成、ボリューム追加、マウントはできません。" />
+            <TextBlock TextWrapping="Wrap" Text="この画面は受信スロットの作成・一覧と、対応サーバーでのスロット編集（利用中の添付は保持）を行います。ストレージ作成、ボリューム追加、マウントはできません。" />
             <StackPanel x:Name="TrustPanel" Spacing="5">
                 <TextBlock TextWrapping="Wrap" Text="別の信頼できる記録にある、このサーバーの導入 ID と自分の登録済み ID・指紋を照合します。サーバーから受け取った値はそのまま承認しないでください。" />
                 <TextBox x:Name="Deployment" MaxLength="36" PlaceholderText="導入 ID (GUID)" />
@@ -22,10 +22,10 @@
                 </WrapPanel>
                 <TextBlock FontWeight="Bold" Text="登録済みスロット" />
                 <ListBox x:Name="SlotRows" MaxHeight="150" />
-                <Button x:Name="BeginSlotEdit" Content="選択した未使用スロットを編集" Click="BeginEditClick" IsVisible="False" />
+                <Button x:Name="BeginSlotEdit" Content="選択したスロットを編集" Click="BeginEditClick" IsVisible="False" />
                 <StackPanel x:Name="EditPanel" IsVisible="False" Spacing="5">
                     <SelectableTextBlock x:Name="ReviewedPolicy" TextWrapping="Wrap" />
-                    <TextBlock TextWrapping="Wrap" Text="変更後の所有者全員を別経路で照合してください。スロットの暗号鍵・パスワードは変わりません。" />
+                    <TextBlock TextWrapping="Wrap" Text="変更後の所有者全員を別経路で照合してください。スロットの暗号鍵・パスワードは変わりません。既存の添付は保持され、解除には別の操作が必要です。上限は利用中の数以上にしてください。" />
                     <Button Content="編集を中止" Click="CancelEditClick" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="8">
