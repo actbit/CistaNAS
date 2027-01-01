@@ -30,6 +30,8 @@ public partial class V8ReceiverSlotsWindow : Window
     private readonly CancellationTokenRegistration _logout;
     private V8ReceiverSlotWorkspace? _workspace;
     private V8PreparedReceiverSlot? _pending;
+    private V8ReceiverSlotRegistration? _edit;
+    private IReadOnlyList<V8ReceiverSlotSummary> _listed = [];
     private Guid _deployment;
     private int? _nextOffset;
     private bool _busy;
@@ -58,6 +60,8 @@ public partial class V8ReceiverSlotsWindow : Window
         _dismissed.Cancel();
         ClearPasswords();
         _pending = null;
+        _edit = null;
+        _listed = [];
         _owners.Clear();
         _workspace?.Dispose();
         _logout.Dispose();
@@ -198,17 +202,86 @@ public partial class V8ReceiverSlotsWindow : Window
 
     private void ShowPage(V8ReceiverSlotPage page)
     {
-        SlotRows.ItemsSource = page.Slots.Select(x => $"{x.SlotId:D} · {x.ActiveVolumes}/{x.MaxVolumes}").ToArray();
+        _listed = page.Slots.ToArray();
+        SlotRows.ItemsSource = _listed.Select(x => $"{x.SlotId:D} · {x.ActiveVolumes}/{x.MaxVolumes}").ToArray();
+        SlotRows.SelectedIndex = -1;
+        BeginSlotEdit.IsVisible = _workspace?.CanEditUnusedSlots == true && _edit is null;
         _nextOffset = page.NextOffset;
         NextPage.IsVisible = _nextOffset.HasValue;
     }
+
+    private async void BeginEditClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (_workspace is not { } workspace || !workspace.CanEditUnusedSlots || _pending is not null || _edit is not null
+            || SlotRows.SelectedIndex < 0 || SlotRows.SelectedIndex >= _listed.Count) return;
+        var selection = _listed[SlotRows.SelectedIndex];
+        if (selection.ActiveVolumes != 0) { Result.Text = "利用中のスロットは編集できません。"; return; }
+        var proof = await workspace.ReadAsync(selection.SlotId, _cancel);
+        if (!IsCurrent || proof is null) return;
+        ClearEdit();
+        _edit = proof;
+        MaxVolumes.Text = proof.Policy.MaxVolumes.ToString(CultureInfo.InvariantCulture);
+        ReviewedPolicy.Text = $"スロット {proof.Policy.SlotId:D} / 世代 {proof.Policy.Generation} / 現在の上限 {proof.Policy.MaxVolumes}\n"
+            + string.Join("\n", proof.Policy.Owners.Select(o => $"{o.UserId} · {o.Fingerprint}"));
+        EditPanel.IsVisible = SubmitSlotEdit.IsVisible = true;
+        CreateTitle.IsVisible = SlotPassword.IsVisible = CreateSlotButton.IsVisible = VaultCreateActions.IsVisible = BeginSlotEdit.IsVisible = false;
+        Result.Text = "署名済みの現在設定を照合しました。変更後の設定を入力してください。";
+    });
+
+    private void CancelEditClick(object? sender, RoutedEventArgs args)
+    {
+        if (!_busy && IsCurrent) ClearEdit();
+    }
+
+    private void ClearEdit()
+    {
+        _edit = null; ReviewedPolicy.Text = "";
+        _owners.Clear(); OwnerRows.ItemsSource = null; ClearQr();
+        OwnerCard.Text = OwnerId.Text = OwnerFingerprint.Text = ""; MaxVolumes.Text = "1";
+        ClearPasswords();
+        EditPanel.IsVisible = SubmitSlotEdit.IsVisible = false;
+        CreateTitle.IsVisible = SlotPassword.IsVisible = CreateSlotButton.IsVisible = true;
+        VaultCreateActions.IsVisible = _session?.Client.CanUsePasswordVault == true;
+        BeginSlotEdit.IsVisible = _workspace?.CanEditUnusedSlots == true;
+    }
+
+    private async void SubmitEditClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (_workspace is not { } workspace || _edit is not { } proof || !workspace.CanEditUnusedSlots) return;
+        byte[] phrase = [];
+        bool exact = false, accepted = false;
+        try
+        {
+            if (!int.TryParse(MaxVolumes.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int max)
+                || max is < 1 or > 1024 || _owners.Count == 0) throw new ArgumentException();
+            phrase = ReadPassword(CommunicationPassword);
+            ClearPasswords();
+            var draft = await workspace.PrepareReviewedUnusedUpdateAsync(proof.Policy.SlotId, proof.Policy.Generation,
+                V8SlotSignatures.GetPolicyDigest(proof.Policy), _owners.ToArray(), max, phrase, _cancel);
+            accepted = await workspace.SubmitUpdateAsync(draft, _cancel);
+            if (accepted) exact = draft.Matches(await workspace.ReadAsync(draft.SlotId, _cancel));
+        }
+        catch (Exception) { /* Explicitly reload/review; never auto retry an ambiguous update. */ }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(phrase);
+            if (IsCurrent)
+            {
+                ClearEdit();
+                Result.Text = exact ? "受信スロットを更新し、署名済み内容を照合しました。"
+                    : accepted ? "更新後の署名を確認できません。現在の設定を確認してください。"
+                    : "更新できませんでした。利用中または設定が変更された可能性があります。";
+            }
+        }
+        if (IsCurrent) await LoadPageAsync(0);
+    });
 
     private async void CreateClick(object? sender, RoutedEventArgs args) => await CreateAsync(false);
     private async void CreateWithVaultClick(object? sender, RoutedEventArgs args) => await CreateAsync(true);
 
     private Task CreateAsync(bool useVault) => RunAsync(async () =>
         {
-            if (_workspace is not { } workspace || _pending is not null || _session is not { } session
+            if (_workspace is not { } workspace || _pending is not null || _edit is not null || _session is not { } session
                 || !session.Client.CanWriteExistingVolumeControlPlane || useVault && !session.Client.CanUsePasswordVault) return;
             byte[] a = [], b = [];
             try

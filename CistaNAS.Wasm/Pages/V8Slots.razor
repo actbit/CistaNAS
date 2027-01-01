@@ -38,7 +38,13 @@ else
         <ul id="v8-slots-list">
             @foreach (var slot in page.Slots)
             {
-                <li>@slot.SlotId.ToString("D") · @slot.ActiveVolumes / @slot.MaxVolumes</li>
+                <li>@slot.SlotId.ToString("D") · @slot.ActiveVolumes / @slot.MaxVolumes
+                    @if (_workspace.CanEditUnusedSlots && _draft is null && _edit is null)
+                    {
+                        <button class="btn btn-outline-secondary" data-edit-slot="@slot.SlotId.ToString("D")"
+                                disabled="@(_busy || slot.ActiveVolumes != 0)" @onclick="() => BeginEditAsync(slot)">未使用スロットを編集</button>
+                    }
+                </li>
             }
         </ul>
         <button class="btn btn-outline-secondary" @onclick="() => LoadAsync(0)" disabled="@_busy">更新</button>
@@ -55,6 +61,13 @@ else
     }
     else
     {
+        @if (_edit is { } edit)
+        {
+            <p id="v8-slots-edit-reviewed">スロット @edit.Policy.SlotId.ToString("D") / 世代 @edit.Policy.Generation / 現在の上限 @edit.Policy.MaxVolumes</p>
+            <ul>@foreach (var oldOwner in edit.Policy.Owners) { <li>@oldOwner.UserId · @oldOwner.Fingerprint</li> }</ul>
+            <p>変更後の所有者を全員別経路で照合してください。受け取り用の鍵・パスワードは変わりません。利用中スロットは編集できません。</p>
+            <button id="v8-slots-edit-cancel" class="btn btn-secondary" @onclick="CancelEdit" disabled="@_busy">変更を中止</button>
+        }
         <p>所有者の公開カードと、別経路で本人から確認したID・完全な64桁の署名指紋を照合して追加してください。</p>
         <label for="v8-slots-owner-card">所有者公開カード</label>
         <textarea id="v8-slots-owner-card" class="form-control" @bind="_cardJson" maxlength="16384" disabled="@_busy"></textarea>
@@ -67,13 +80,23 @@ else
         <label>最大64人の許可所有者</label>
         <label for="v8-slots-max">共有ボリューム最大数（1〜1024）</label>
         <input id="v8-slots-max" type="number" class="form-control" min="1" max="1024" @bind="_max" disabled="@_busy" />
+        @if (_edit is null)
+        {
         <label for="v8-slots-pass">スロットパスワード</label>
         <input id="v8-slots-pass" type="password" class="form-control" @bind="_slotPass" autocomplete="off" disabled="@_busy" />
         <label for="v8-slots-repeat">スロットパスワード再入力</label>
         <input id="v8-slots-repeat" type="password" class="form-control" @bind="_repeat" autocomplete="off" disabled="@_busy" />
+        }
         <label for="v8-slots-comm">別の通信用署名パスワード</label>
         <input id="v8-slots-comm" type="password" class="form-control" @bind="_comm" autocomplete="off" disabled="@_busy" />
-        <button id="v8-slots-prepare" class="btn btn-outline-primary" @onclick="PrepareAsync" disabled="@_busy">署名付きスロットを準備</button>
+        @if (_edit is null)
+        {
+            <button id="v8-slots-prepare" class="btn btn-outline-primary" @onclick="PrepareAsync" disabled="@_busy">署名付きスロットを準備</button>
+        }
+        else
+        {
+            <button id="v8-slots-edit-submit" class="btn btn-primary" @onclick="SubmitEditAsync" disabled="@_busy">変更後の所有者・上限を確認して更新</button>
+        }
     }
     <ul id="v8-slots-owners">
         @foreach (var owner in _owners) { <li>@owner.OwnerId · @owner.SigningFingerprint</li> }
@@ -93,6 +116,7 @@ else
     private CistaNasV8SigningIdentityClient? _client;
     private V8ReceiverSlotWorkspace? _workspace;
     private V8PreparedReceiverSlot? _draft;
+    private V8ReceiverSlotRegistration? _edit;
     private V8ReceiverSlotPage? _page;
     private CancellationTokenSource _life = new();
     protected override void OnInitialized() => Auth.SessionInvalidated += OnInvalidated;
@@ -143,7 +167,7 @@ else
 
     private async Task PrepareAsync()
     {
-        if (_busy || _workspace is not { } workspace || _draft is not null) return;
+        if (_busy || _workspace is not { } workspace || _draft is not null || _edit is not null) return;
         _busy = true; _status = null;
         var stop = _life.Token; byte[] a = [], b = [], c = [];
         try
@@ -194,6 +218,62 @@ else
             && string.Equals(x.Fingerprint, y.Fingerprint, StringComparison.OrdinalIgnoreCase)
             && CryptographicOperations.FixedTimeEquals(x.Signature, y.Signature)));
 
+    private async Task BeginEditAsync(V8ReceiverSlotSummary slot)
+    {
+        if (_busy || _draft is not null || _edit is not null || _workspace is not { } workspace
+            || !workspace.CanEditUnusedSlots || slot.ActiveVolumes != 0 || _page?.Slots.Contains(slot) != true) return;
+        _busy = true;
+        var stop = _life.Token;
+        try
+        {
+            var actual = await workspace.ReadAsync(slot.SlotId, stop) ?? throw new InvalidDataException();
+            if (!Current(stop)) return;
+            CancelEdit();
+            _edit = actual;
+            _max = actual.Policy.MaxVolumes;
+        }
+        catch (Exception) { if (Current(stop)) _status = "署名済みのスロットを確認できません。"; }
+        finally { if (Current(stop)) _busy = false; }
+    }
+
+    private async Task SubmitEditAsync()
+    {
+        if (_busy || _edit is not { } edit || _workspace is not { } workspace || !workspace.CanEditUnusedSlots) return;
+        _busy = true;
+        var stop = _life.Token; byte[] phrase = [];
+        bool exact = false, accepted = false;
+        try
+        {
+            if (_comm.Length is < 1 or > 1024 || _max is < 1 or > 1024 || _owners.Count == 0) throw new ArgumentException();
+            phrase = new UTF8Encoding(false, true).GetBytes(_comm);
+            ClearPasswords();
+            var draft = await E2ee.PrepareV8ReceiverSlotUpdateAsync(workspace, edit.Policy.SlotId,
+                edit.Policy.Generation, V8SlotSignatures.GetPolicyDigest(edit.Policy), _owners.ToArray(), _max, phrase, stop);
+            accepted = await workspace.SubmitUpdateAsync(draft, stop);
+            if (accepted) exact = draft.Matches(await workspace.ReadAsync(draft.SlotId, stop));
+        }
+        catch (Exception) { /* Never auto-retry a stale or ambiguous edit. */ }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(phrase);
+            if (Current(stop))
+            {
+                CancelEdit();
+                _busy = false;
+                _status = exact ? "スロットを更新し、署名済み内容を照合しました。"
+                    : accepted ? "更新後の署名を確認できません。現在の設定を確認してください。"
+                    : "更新できませんでした。利用中または設定が変更された可能性があります。";
+            }
+        }
+        if (Current(stop)) await LoadAsync(0);
+    }
+
+    private void CancelEdit()
+    {
+        _edit = null; _max = 1; _owners.Clear(); _cardJson = _ownerId = _ownerPin = "";
+        ClearPasswords(); _status = null;
+    }
+
     private async Task LoadAsync(int offset)
     {
         if (_busy || _workspace is not { } workspace) return;
@@ -210,7 +290,7 @@ else
     {
         _life.Cancel(); _life.Dispose(); _life = new(); _workspace?.Dispose(); _client?.Dispose();
         _workspace = null; _client = null; _page = null; _owners.Clear(); _cardJson = _ownerId = _ownerPin = "";
-        _deploymentId = Guid.Empty; CancelDraft(); _busy = false;
+        _deploymentId = Guid.Empty; CancelDraft(); CancelEdit(); _busy = false;
     }
     private void OnInvalidated()
     {

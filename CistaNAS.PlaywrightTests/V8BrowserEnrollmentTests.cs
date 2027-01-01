@@ -106,6 +106,7 @@ public sealed class V8BrowserEnrollmentTests(PlaywrightWebAppFixture fixture)
         await page.Locator("#v8-slots-submit").ClickAsync();
         await page.Locator("#v8-slots-list").GetByText($"{slotId:D} · 0 / 7", new() { Exact = true }).WaitForAsync(new() { Timeout = 60000 });
         Assert.Equal(1, Volatile.Read(ref slotPosts));
+        Assert.Equal(0, await page.Locator("[data-edit-slot]").CountAsync()); // Old/ordinary optional control route does not advertise edits.
         using var slotRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v8/receiver-slots/" + slotId.ToString("D"));
         slotRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Token);
         using var slotResponse = await fixture.Http.SendAsync(slotRequest);

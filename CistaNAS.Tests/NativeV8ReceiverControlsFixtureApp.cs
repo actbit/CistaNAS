@@ -106,7 +106,7 @@ internal sealed class NativeV8ReceiverControlsFixtureApp(
         var management = Find<StackPanel>("ManagementPanel");
         var result = Find<TextBlock>("Result");
         var owners = Find<ItemsControl>("OwnerRows");
-        var slots = Find<ItemsControl>("SlotRows");
+        var slots = Find<ListBox>("SlotRows");
         var qr = Find<SelectableTextBlock>("QrSummary");
         var ownerCard = Find<TextBox>("OwnerCard");
         void Click(string label)
@@ -132,6 +132,7 @@ internal sealed class NativeV8ReceiverControlsFixtureApp(
         Click("照合して管理を開始");
         await UntilAsync(() => management.IsEffectivelyVisible && management.IsEnabled);
         NoSlot();
+        Assert.False(Find<Button>("BeginSlotEdit").IsVisible); // Legacy optional control route has no edit capability.
 
         Click("自分の署名指紋 QR を PNG 保存");
         await IdleAsync();

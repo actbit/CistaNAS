@@ -28,10 +28,14 @@ public sealed class StandardFirstSetupBrowserFactAttribute : FactAttribute
 public sealed class V8StandardLocalFirstSetupBrowserTests
 {
     [StandardFirstSetupBrowserFact]
-    public async Task ActualWasmFirstSetupThroughRestartAndNormalBrowserWriteRestoresIndependentPair()
+    public Task ActualWasmFirstSetupThroughRestartAndNormalBrowserWriteRestoresIndependentPair()
+        => VerifyPackagedAsync(Environment.GetEnvironmentVariable("CISTANAS_QA_BROWSER_FIRST_SETUP_ROOT")!,
+            Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!);
+
+    // Also used by the ordinary Chromium regression project. Its caller owns
+    // the fresh packaging/fixture directories; no process-global env changes.
+    public static async Task VerifyPackagedAsync(string parent, string program)
     {
-        string parent = Environment.GetEnvironmentVariable("CISTANAS_QA_BROWSER_FIRST_SETUP_ROOT")!;
-        string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(parent) && Directory.Exists(parent));
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program) && Path.GetFileName(program) == "CistaNAS.Web.dll");
         Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(program)!, "wwwroot", "index.html")), "Use the actual packaged WASM assets, never a mocked page");
@@ -195,6 +199,53 @@ public sealed class V8StandardLocalFirstSetupBrowserTests
                 fileId = fileScope.File.FileId.ToString("D");
             }
             finally { CryptographicOperations.ZeroMemory(key); }
+            // Actual same-origin WASM slot creation/edit against the ordinary
+            // StandardLocal writer; only the disposable fixture's own verified pin.
+            using var slotWorkspace = new V8ReceiverSlotWorkspace(verifier, own, Guid.Parse(deployment), verifiedPin, ct);
+            Assert.Empty((await slotWorkspace.ListAsync(ct: ct))!.Slots);
+            Assert.True(slotWorkspace.CanEditUnusedSlots);
+            await page.GetByRole(AriaRole.Link, new() { Name = "V8 受信スロット", Exact = true }).ClickAsync();
+            await Fill("#v8-slots-deployment", deployment); await Fill("#v8-slots-self-id", stableOwner);
+            await Fill("#v8-slots-self-pin", pin);
+            await page.Locator("#v8-slots-connect").ClickAsync();
+            await page.Locator("#v8-slots-confirmed").WaitForAsync();
+            string ownCard = JsonSerializer.Serialize(own.Enrollment!.Card, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            async Task ConfirmOwner()
+            {
+                await Fill("#v8-slots-owner-card", ownCard);
+                await Fill("#v8-slots-owner-id", stableOwner); await Fill("#v8-slots-owner-pin", pin);
+                await page.Locator("#v8-slots-add-owner").ClickAsync();
+                await page.Locator("#v8-slots-owners li").WaitForAsync();
+            }
+            await ConfirmOwner();
+            await Fill("#v8-slots-max", "2");
+            const string slotPassword = "synthetic independent slot password";
+            await Fill("#v8-slots-pass", slotPassword); await Fill("#v8-slots-repeat", slotPassword);
+            await Fill("#v8-slots-comm", signing);
+            await page.Locator("#v8-slots-prepare").ClickAsync();
+            await page.Locator("#v8-slots-prepared").WaitForAsync();
+            Guid slotId = Guid.Parse((await page.Locator("#v8-slots-prepared").TextContentAsync())!.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
+            await page.Locator("#v8-slots-submit").ClickAsync();
+            var editButton = page.Locator($"[data-edit-slot='{slotId:D}']");
+            await editButton.WaitForAsync();
+            var original = Assert.IsType<V8ReceiverSlotRegistration>(await slotWorkspace.ReadAsync(slotId, ct));
+            Assert.Equal(1, original.Policy.Generation);
+            await editButton.ClickAsync();
+            await page.Locator("#v8-slots-edit-reviewed").WaitForAsync();
+            Assert.Equal(0, await page.Locator("#v8-slots-pass").CountAsync());
+            await Screenshot("05-slot-reviewed");
+            await ConfirmOwner();
+            await Fill("#v8-slots-max", "4"); await Fill("#v8-slots-comm", signing);
+            await page.Locator("#v8-slots-edit-submit").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-slots-status")).ToContainTextAsync("署名済み内容を照合しました");
+            var updated = Assert.IsType<V8ReceiverSlotRegistration>(await slotWorkspace.ReadAsync(slotId, ct));
+            Assert.Equal(2, updated.Policy.Generation); Assert.Equal(4, updated.Policy.MaxVolumes);
+            Assert.Equal(original.SlotEncryptionPublicKey, updated.SlotEncryptionPublicKey);
+            Assert.Equal(original.Policy.DerivationSalt, updated.Policy.DerivationSalt);
+            Assert.Equal(original.Policy.Owners.ToArray(), updated.Policy.Owners.ToArray());
+            await Assertions.Expect(page.Locator("#v8-slots-comm")).ToHaveValueAsync("");
+            await Screenshot("06-slot-updated");
+            Console.WriteLine("V8_BROWSER_STANDARD_LOCAL_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM");
             await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
             await page.CloseAsync();
             await child.StopAsync(ct); await child.DisposeAsync(); child = null;

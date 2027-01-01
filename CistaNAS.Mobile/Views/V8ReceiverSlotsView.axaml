@@ -37,6 +37,7 @@
                   <WrapPanel>
                     <TextBlock Text="{Binding ActiveVolumes, StringFormat='利用中: {0}'}" Margin="0,0,12,0" />
                     <TextBlock Text="{Binding MaxVolumes, StringFormat='上限: {0}'}" />
+                    <Button Content="未使用スロットを編集" IsVisible="{Binding $parent[ItemsControl].DataContext.CanEditUnusedSlots}" Command="{Binding $parent[ItemsControl].DataContext.BeginSlotEditCommand}" CommandParameter="{Binding}" />
                     <Button Content="このスロットの受信候補" Command="{Binding $parent[ItemsControl].DataContext.ShowReceivedVolumesCommand}" CommandParameter="{Binding}" />
                   </WrapPanel>
                 </StackPanel>
@@ -100,7 +101,13 @@
             </StackPanel>
           </StackPanel>
           <StackPanel Spacing="8" IsVisible="{Binding CanCreateSlot}">
-            <TextBlock Text="新しい受け取りスロット" FontWeight="SemiBold" />
+            <TextBlock IsVisible="{Binding !IsEditingSlot}" Text="新しい受け取りスロット" FontWeight="SemiBold" />
+            <StackPanel IsVisible="{Binding IsEditingSlot}" Spacing="6">
+              <TextBlock Text="未使用スロットの設定変更" FontWeight="SemiBold" />
+              <SelectableTextBlock Text="{Binding EditSummary}" TextWrapping="Wrap" />
+              <TextBlock Text="変更後の所有者を全員照合してください。スロットパスワードと暗号鍵は変わりません。利用中スロットは変更できません。" TextWrapping="Wrap" />
+              <Button Content="変更を中止" Command="{Binding CancelSlotEditCommand}" />
+            </StackPanel>
             <TextBlock Text="所有者の公開連絡先カードを貼り付け、カードとは別の信頼できる経路で確認したアカウント ID と完全なフィンガープリントを入力してください。" TextWrapping="Wrap" />
             <TextBlock TextWrapping="Wrap" Text="QR を使う場合は、本人から直接受け取った QR 画像だけ選び、別に受け取った公開カードを貼り付けて照合してください。QR を読み込むだけでは追加されません。" />
             <WrapPanel>
@@ -124,14 +131,17 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
             <TextBox Text="{Binding MaxVolumes}" PlaceholderText="ボリュームの上限（1〜1024）" MaxLength="4" />
-            <TextBox Text="{Binding SlotPassphrase}" PlaceholderText="受け取り専用パスワード" PasswordChar="●" MaxLength="256" />
-            <TextBox Text="{Binding SlotConfirmation}" PlaceholderText="受け取り専用パスワード（確認）" PasswordChar="●" MaxLength="256" />
-            <TextBox Text="{Binding CommunicationPassphrase}" PlaceholderText="V8 通信用パスワード（署名用）" PasswordChar="●" MaxLength="256" />
+            <TextBox IsVisible="{Binding !IsEditingSlot}" Text="{Binding SlotPassphrase}" PlaceholderText="受け取り専用パスワード" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
+            <TextBox IsVisible="{Binding !IsEditingSlot}" Text="{Binding SlotConfirmation}" PlaceholderText="受け取り専用パスワード（確認）" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
+            <TextBox Text="{Binding CommunicationPassphrase}" PlaceholderText="V8 通信用パスワード（署名用）" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
+            <Button IsVisible="{Binding IsEditingSlot}" Content="変更後の所有者・上限を確認して更新" Command="{Binding SubmitSlotEditCommand}" />
+            <StackPanel IsVisible="{Binding !IsEditingSlot}" Spacing="6">
             <TextBlock Text="パスワードはそれぞれ別のものを入力します。端末に保存せず、サーバーにも送信しません。" TextWrapping="Wrap" />
             <Button Content="受け取りスロットを登録" Command="{Binding CreateSlotCommand}" />
             <TextBlock IsVisible="{Binding CanUseVault}" Text="オンにした保管庫に登録済みの通信用項目を使う場合はこちら。受け取り専用パスワードは上で入力してください。" TextWrapping="Wrap" />
             <TextBox IsVisible="{Binding CanUseVault}" Text="{Binding VaultPassphrase}" PlaceholderText="保管庫パスフレーズ" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
             <Button IsVisible="{Binding CanUseVault}" Content="保管庫の通信用項目を使って登録" Command="{Binding CreateSlotWithVaultCommand}" />
+            </StackPanel>
           </StackPanel>
           <Button Content="同じ公開データで再試行" Command="{Binding RetryCommand}" IsVisible="{Binding HasDraft}" />
         </StackPanel>
