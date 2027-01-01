@@ -313,6 +313,9 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                 config.Environment["CistaNas__Storage__Provider"] = "local";
                 config.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "false";
                 config.Environment["CistaNas__Backup__Enabled"] = "false";
+                // Keep the live legacy GC from creating an unrelated empty candidate ledger
+                // while this isolated test compares the rejected second startup inventory.
+                if (activeBackupGuard) config.Environment["CistaNas__Volume__ChunkGcEnabled"] = "false";
                 config.Environment["CistaNas__Jwt__SigningKey"] = "synthetic-standard-program-jwt-fixture-over-32-bytes";
                 if (logAudit && phase == 1) config.Environment["CistaNas__Auth__AuthRateLimitPerMinute"]="2";
                 config.Environment["CistaNas__V8__StandardLocal__VolumePins__0__VolumeId"] = volume.ToString("D");
