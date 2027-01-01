@@ -90,7 +90,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     [V8NormalReadProgramFact] public Task NormalHttpsWriterProgramEditsThenGracefullyReopensVerifiedG4()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
-            resolvedStreams: true, normalHttpsWriterProgram: true, normalExpandedCapacity: true);
+            resolvedStreams: true, normalHttpsWriterProgram: true, normalExpandedCapacity: true, nativeCrashReopen: true);
 
     [V8NormalReadProgramFact] public Task NormalLocalWriterProgramEditsThenGracefullyReopensVerifiedG4()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
@@ -227,7 +227,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         string ReceiverName, V8SlotSignerPin ReceiverPin, Guid SlotId, byte[] SlotPassword, V8ContactIdentityCard OwnerCard,
         int Phase, CancellationToken Stop);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null, bool sqliteReplayRisk = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null, bool sqliteReplayRisk = false, bool nativeCrashReopen = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -5183,7 +5183,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write,
             bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null,
             bool normalResolvedWriter = false, byte[]? randomPatch = null, long patchOffset = 0, byte[]? priorSha = null,
-            string? reopenMount = null, bool normalWritableRecoveryProbe = false)
+            string? reopenMount = null, bool normalWritableRecoveryProbe = false, bool crashRecoveryProbe = false)
         {
             string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
             Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
@@ -5196,6 +5196,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string trust = root.CreateSubdirectory("standalone-cli-trust-" + Guid.NewGuid().ToString("N")).FullName;
             string path = Path.Combine(mount, relativeFile ?? filename);
             Assert.False(normalReadOnly && (writable || write || expectedSha is null || relativeFile is null));
+            Assert.False(crashRecoveryProbe && !normalWritableRecoveryProbe);
             Assert.False(normalWritableRecoveryProbe && (!writable || write || normalReadOnly || normalResolvedWriter
                 || expectedSha is null || relativeFile is null || reopenMount is null));
             Assert.False(normalResolvedWriter && (!writable || !write || normalReadOnly || randomPatch is null || priorSha is null || expectedSha is null || relativeFile is null));
@@ -5298,7 +5299,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     else Console.WriteLine($"V8_SEQ_STANDALONE_CLI_RESTORE_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
                 }
-                if (normalWritableRecoveryProbe)
+                if (crashRecoveryProbe)
                 {
                     // The first synthetic writer committed and detached normally. This fresh
                     // writable probe reopened and verified that committed SHA in the same directory.
@@ -5313,11 +5314,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
                     Assert.False(MountListed());
                     Assert.Empty(Directory.EnumerateFileSystemEntries(mount));
-                    // Reuse the exact mount directory, with fresh login/secret prompts and a
-                    // normal read-only child. Existing full SHA validation happens inside it.
-                    await RunStandaloneCliMountAsync(origin, writable: false, bytes, write: false,
-                        normalReadOnly: true, relativeFile: relativeFile, expectedSha: expectedSha,
-                        reopenMount: mount);
+                    // The still-running ordinary writer advertises writer mode, not a separate
+                    // read-only server. Reopen the exact directory using that same verified
+                    // normal writer mode and perform only a read of the full committed bytes.
+                    await RunStandaloneCliMountAsync(origin, writable: true, bytes, write: false,
+                        relativeFile: relativeFile, expectedSha: expectedSha,
+                        reopenMount: mount, normalWritableRecoveryProbe: true);
                     Assert.False(MountListed());
                     Console.WriteLine($"V8_R265_DEDICATED_FUSE_CRASH_COMMITTED_SHA={Convert.ToHexString(expectedSha!)} STALE_MOUNT={stale} SAME_DIRECTORY_REOPENED");
                 }
@@ -5326,16 +5328,22 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
                     await child.WaitForExitAsync(deadline.Token);
                     Assert.Equal(0, child.ExitCode);
-                    if (normalResolvedWriter && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1")
+                    if (normalResolvedWriter && nativeCrashReopen)
+                    {
+                        // This dedicated extra login cycle must not consume the previous
+                        // operations' stock 60-second authentication limiter window.
+                        // Do not increase limits, suppress rejection or resend credentials.
+                        await Task.Delay(TimeSpan.FromSeconds(61), deadline.Token);
                         await RunStandaloneCliMountAsync(origin, writable: true, bytes, write: false,
                             relativeFile: relativeFile, expectedSha: expectedSha, reopenMount: mount,
-                            normalWritableRecoveryProbe: true);
+                            normalWritableRecoveryProbe: true, crashRecoveryProbe: true);
+                    }
                 }
             }
             finally
             {
                 deadline.Cancel();
-                if ((normalResolvedWriter && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1") || reopenMount is not null
+                if ((normalResolvedWriter && nativeCrashReopen) || reopenMount is not null
                     ? MountListed() : await MountToolAsync("mountpoint", "-q", mount) == 0)
                     await MountToolAsync("fusermount3", "-u", mount);
                 if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
@@ -5362,9 +5370,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 while (true)
                 {
                     if (await child.StandardOutput.ReadAsync(one.AsMemory(), deadline.Token) == 0)
-                        throw new IOException("The standalone CLI closed before its expected prompt.");
+                    {
+                        string observed = tail.ToString();
+                        string failure = observed.Contains("ログイン試行が多すぎます", StringComparison.Ordinal) ? "authentication rate limit"
+                            : observed.Contains("Verified normal V8 read mode was not advertised", StringComparison.Ordinal) ? "read profile refused"
+                            : observed.Contains("Verified normal V8 writer mode was not advertised", StringComparison.Ordinal) ? "writer profile refused"
+                            : observed.Contains("exact V8 owner volume is unavailable", StringComparison.Ordinal) ? "owner volume unavailable"
+                            : "unclassified";
+                        throw new IOException("The standalone CLI closed before its expected prompt: " + failure + ".");
+                    }
                     tail.Append(one[0]);
-                    if (tail.Length > label.Length * 2) tail.Remove(0, tail.Length - label.Length * 2);
+                    if (tail.Length > 512) tail.Remove(0, tail.Length - 512);
                     if (tail.ToString().EndsWith(label, StringComparison.Ordinal)) break;
                 }
                 await child.StandardInput.WriteLineAsync(secret.AsMemory(), deadline.Token);
