@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Avalonia;
@@ -315,6 +316,102 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         finally { peer.Delete(recursive: false); }
     }
 
+    private static class HostedLinuxFolderPicker
+    {
+        private const string ExpectedTitle = "空の非公開マウント先フォルダを選択";
+        internal static async Task CancelFocusedAsync(nuint owner, CancellationToken ct)
+        {
+            Assert.True(OperatingSystem.IsLinux()
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
+                && System.Text.RegularExpressions.Regex.IsMatch(Environment.GetEnvironmentVariable("DISPLAY") ?? "", "^:[0-9]+(\\.0)?$"));
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(20));
+            nint display = XOpenDisplay(null);
+            Assert.NotEqual(nint.Zero, display);
+            try
+            {
+                nuint root = XDefaultRootWindow(display);
+                nuint titleAtom = XInternAtom(display, "_NET_WM_NAME", 1);
+                nuint pidAtom = XInternAtom(display, "_NET_WM_PID", 1);
+                while (true)
+                {
+                    limit.Token.ThrowIfCancellationRequested();
+                    XGetInputFocus(display, out nuint focus, out _);
+                    nuint candidate = focus;
+                    // Follow only the currently focused window's ancestry on
+                    // the dedicated display. Never search unrelated desktops.
+                    for (int depth = 0; candidate != 0 && candidate != 1 && candidate != root && depth < 16; depth++)
+                    {
+                        if (Title(display, candidate, titleAtom) == ExpectedTitle
+                            && (XGetTransientForHint(display, candidate, out nuint transient) != 0 && transient == owner
+                                || WindowPid(display, candidate, pidAtom) == Environment.ProcessId))
+                        {
+                            // Re-check focus in the same connection directly before
+                            // sending the physical key event. Refuse a changed focus.
+                            XGetInputFocus(display, out nuint observed, out _);
+                            Assert.Equal(focus, observed);
+                            uint escape = XKeysymToKeycode(display, XStringToKeysym("Escape"));
+                            Assert.NotEqual(0u, escape);
+                            Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 1, 0));
+                            Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 0, 0));
+                            XSync(display, 0);
+                            return;
+                        }
+                        if (XQueryTree(display, candidate, out _, out nuint parent, out nint children, out _) == 0) break;
+                        if (children != 0) XFree(children);
+                        if (parent == candidate) break;
+                        candidate = parent;
+                    }
+                    await Task.Delay(100, limit.Token);
+                }
+            }
+            finally { XCloseDisplay(display); }
+        }
+        private static string? Title(nint display, nuint window, nuint atom)
+        {
+            if (atom != 0 && XGetWindowProperty(display, window, atom, 0, 256, 0, 0, out _, out int format,
+                out nuint count, out _, out nint data) == 0)
+            {
+                try
+                {
+                    if (data != 0 && format == 8 && count is > 0 and <= 1024)
+                    {
+                        byte[] bytes = new byte[(int)count];
+                        Marshal.Copy(data, bytes, 0, bytes.Length);
+                        return Encoding.UTF8.GetString(bytes).TrimEnd('\0');
+                    }
+                }
+                finally { if (data != 0) XFree(data); }
+            }
+            if (XFetchName(display, window, out nint text) == 0 || text == 0) return null;
+            try { return Marshal.PtrToStringUTF8(text); }
+            finally { XFree(text); }
+        }
+        private static int WindowPid(nint display, nuint window, nuint atom)
+        {
+            if (atom == 0 || XGetWindowProperty(display, window, atom, 0, 1, 0, 0, out _, out int format,
+                out nuint count, out _, out nint data) != 0) return -1;
+            try { return data != 0 && format == 32 && count == 1 ? Marshal.ReadInt32(data) : -1; }
+            finally { if (data != 0) XFree(data); }
+        }
+        [DllImport("libX11.so.6")] private static extern nint XOpenDisplay(string? display);
+        [DllImport("libX11.so.6")] private static extern int XCloseDisplay(nint display);
+        [DllImport("libX11.so.6")] private static extern nuint XDefaultRootWindow(nint display);
+        [DllImport("libX11.so.6")] private static extern nuint XInternAtom(nint display, string name, int onlyIfExists);
+        [DllImport("libX11.so.6")] private static extern int XGetInputFocus(nint display, out nuint focus, out int revertTo);
+        [DllImport("libX11.so.6")] private static extern int XGetTransientForHint(nint display, nuint window, out nuint transient);
+        [DllImport("libX11.so.6")] private static extern int XQueryTree(nint display, nuint window, out nuint root, out nuint parent, out nint children, out uint childCount);
+        [DllImport("libX11.so.6")] private static extern int XGetWindowProperty(nint display, nuint window, nuint property, nint offset,
+            nint length, int delete, nuint requestedType, out nuint actualType, out int format, out nuint count, out nuint remaining, out nint data);
+        [DllImport("libX11.so.6")] private static extern int XFetchName(nint display, nuint window, out nint name);
+        [DllImport("libX11.so.6")] private static extern int XFree(nint data);
+        [DllImport("libX11.so.6")] private static extern nuint XStringToKeysym(string name);
+        [DllImport("libX11.so.6")] private static extern byte XKeysymToKeycode(nint display, nuint keysym);
+        [DllImport("libX11.so.6")] private static extern int XSync(nint display, int discard);
+        [DllImport("libXtst.so.6")] private static extern int XTestFakeKeyEvent(nint display, uint keycode, int press, nuint delay);
+    }
+
     private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
         => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
             fixture.Identity.DeploymentId, fixture.VolumeId, fixture.Pin, fixture.RelativePath,
@@ -359,6 +456,50 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             await WaitAsync("main connect", () => model!.InitializeCommand.ExecutionTask?.IsCompletedSuccessfully == true
                 && model.HasUsers);
             await LoginAndOpenOwnerAsync();
+            if (mixed && !dense && !riskBoundaries && !riskRandom
+                && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is null
+                && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") != "1"
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted")
+            {
+                // Hosted Xvfb only: confirm the native OS dialog and direct
+                // parent/process before sending a real Esc key. No injected
+                // storage provider, no real user display, no mount mutation.
+                Assert.Equal(32, await MountpointAsync(mount.FullName));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(mount.FullName));
+                string? beforeStatus = null, beforeMountStatus = null;
+                nuint ownerHandle = 0;
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
+                    window.FindControl<TextBox>("LinuxMountFolder")!.Text = mount.FullName;
+                    beforeStatus = window.FindControl<TextBlock>("Status")!.Text;
+                    beforeMountStatus = window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text;
+                    Assert.True(window.StorageProvider.CanPickFolder);
+                    var handle = window.TryGetPlatformHandle();
+                    Assert.NotNull(handle);
+                    Assert.NotEqual(IntPtr.Zero, handle!.Handle);
+                    ownerHandle = unchecked((nuint)handle.Handle.ToInt64());
+                });
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() => Invoke(window!, "PickLinuxMountFolder"));
+                    await WaitAsync("actual folder picker busy", () => !window!.FindControl<StackPanel>("Panel")!.IsEnabled);
+                    await HostedLinuxFolderPicker.CancelFocusedAsync(ownerHandle, fixture.Stop);
+                    await WaitAsync("actual folder picker canceled", () => window!.FindControl<StackPanel>("Panel")!.IsEnabled);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(mount.FullName, window!.FindControl<TextBox>("LinuxMountFolder")!.Text);
+                        Assert.Equal(fixture.VolumeId, window.FindControl<ListBox>("VolumeIds")!.SelectedItem);
+                        Assert.Equal(beforeStatus, window.FindControl<TextBlock>("Status")!.Text);
+                        Assert.Equal(beforeMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.True(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                    });
+                    Assert.Equal(32, await MountpointAsync(mount.FullName));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount.FullName));
+                }
+                Console.WriteLine("V8_R280_LINUX_REAL_FOLDER_PICKER_CANCEL TWICE SAME_PATH NO_MOUNT RETRY_READY");
+            }
             string local = Path.Combine(mount.FullName, fixture.RelativePath);
             for (int iteration = 0; iteration < 3; iteration++)
             {
