@@ -272,6 +272,7 @@ internal static class V8StockPgNativeAndroidQualification
                     "Only numeric preview limits may be persisted.");
                 await AdbAsync(token, "shell", "run-as", Package, "test", "!", "-e", "files/android-ui-ready.json");
                 Console.WriteLine("V8_MIXED_NATIVE_ANDROID_DURABLE_PREFERENCES_ONLY AFTER_PROCESS_STOP NO_FIXTURE_CONFIG");
+                await VerifySyntheticNativeViewerLockAsync(token);
             }
             // The parent independently reads and compares the exact ciphertext-backed
             // file in the stopped PostgreSQL/SeaweedFS pair after this child returns.
@@ -306,6 +307,98 @@ internal static class V8StockPgNativeAndroidQualification
             {
                 if (mapped) await AdbAsync(cleanup.Token, "reverse", "--remove", mapping);
                 Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        async Task VerifySyntheticNativeViewerLockAsync(CancellationToken stop)
+        {
+            // The outer method already proved exact hosted emulator/package
+            // isolation. No real telephone, real login, or real keyguard PIN.
+            const string activity = Package + "/com.cistanas.mobile.StreamingSmokeActivity";
+            string original = (await AdbAsync(stop, "shell", "settings", "get", "secure", "lock_screen_lock_after_timeout")).Trim();
+            Assert.True(original == "null" || int.TryParse(original, NumberStyles.None, CultureInfo.InvariantCulture, out _));
+            bool changed = false, sleeping = false;
+            try
+            {
+                // The hosted AVD is freshly created and discarded after this run.
+                // Enable its noncredential lock screen if configured as None;
+                // never clear a credential, disable a lock screen, or weaken security.
+                string disabled = (await AdbAsync(stop, "shell", "locksettings", "get-disabled")).Trim();
+                Assert.True(disabled is "true" or "false");
+                if (disabled == "true")
+                    await AdbAsync(stop, "shell", "locksettings", "set-disabled", "false");
+                Assert.Equal("false", (await AdbAsync(stop, "shell", "locksettings", "get-disabled")).Trim());
+                Console.WriteLine("V8_R283_ANDROID_DISPOSABLE_SWIPE_LOCK_ENABLED PRIOR_DISABLED=" + disabled);
+                changed = true;
+                // Shorten only this disposable emulator's lock delay so the
+                // real power action produces an observable keyguard transition.
+                await AdbAsync(stop, "shell", "settings", "put", "secure", "lock_screen_lock_after_timeout", "0");
+                Assert.Equal("0", (await AdbAsync(stop, "shell", "settings", "get", "secure", "lock_screen_lock_after_timeout")).Trim());
+                await AdbAsync(stop, "logcat", "-c");
+                await AdbAsync(stop, "shell", "am", "start", "-W", "-S", "-n", activity,
+                    "--ez", "v8-video", "true", "--ez", "r283-lock", "true");
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_LOCK_READY", stop);
+                sleeping = true;
+                await AdbAsync(stop, "shell", "input", "keyevent", "KEYCODE_SLEEP");
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_SLEEP_PAUSED SECURE_FLAG_RETAINED", stop);
+                // Some Android builds present keyguard only when the display
+                // wakes. Observe actual locked state before any swipe dismissal.
+                await AdbAsync(stop, "shell", "input", "keyevent", "KEYCODE_WAKEUP");
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_LOCKED_PAUSED SECURE_FLAG_RETAINED", stop);
+                // Only the fresh emulator's nonsecure swipe keyguard. Never
+                // enter credentials or bypass a protected user device.
+                await AdbAsync(stop, "shell", "input", "keyevent", "82");
+                await WaitSmokeAsync("V8_R283_NATIVE_VIEWER_UNLOCKED_MANUAL_RESUME", stop);
+                sleeping = false;
+                string log = await WaitSmokeAsync("V8_NATIVE_REPEAT_PASS OPENS=2 FULL_SHA=", stop);
+                Assert.Contains("CACHE_CLEAR", log, StringComparison.Ordinal);
+                string results = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")!;
+                Directory.CreateDirectory(results);
+                await File.WriteAllTextAsync(Path.Combine(results, "android-synthetic-native-viewer-lock.log"), log, stop);
+                Console.WriteLine("V8_R283_ANDROID_REAL_KEYGUARD_SYNTHETIC_PINNED_VIEWER PAUSED_ON_LOCK MANUAL_RESUME_SAME_PID SECURE_FLAG CACHE_CLEAR");
+            }
+            finally
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                try
+                {
+                    if (sleeping)
+                    {
+                        await AdbAsync(cleanup.Token, "shell", "input", "keyevent", "KEYCODE_WAKEUP");
+                        await AdbAsync(cleanup.Token, "shell", "input", "keyevent", "82");
+                    }
+                    await AdbAsync(cleanup.Token, "shell", "am", "force-stop", Package);
+                }
+                finally
+                {
+                    if (changed)
+                    {
+                        if (original == "null") await AdbAsync(cleanup.Token, "shell", "settings", "delete", "secure", "lock_screen_lock_after_timeout");
+                        else await AdbAsync(cleanup.Token, "shell", "settings", "put", "secure", "lock_screen_lock_after_timeout", original);
+                        Assert.Equal(original, (await AdbAsync(cleanup.Token, "shell", "settings", "get", "secure", "lock_screen_lock_after_timeout")).Trim());
+                    }
+                }
+            }
+        }
+
+        async Task<string> WaitSmokeAsync(string marker, CancellationToken stop)
+        {
+            while (true)
+            {
+                string logs = await AdbAsync(stop, "logcat", "-d", "-s", "CistaNASSmoke:I", "AndroidRuntime:E");
+                bool failed = logs.Contains("FAIL", StringComparison.Ordinal) || logs.Contains("FATAL EXCEPTION", StringComparison.Ordinal);
+                if (failed || logs.Contains(marker, StringComparison.Ordinal))
+                {
+                    // Preserve the isolated synthetic smoke evidence even if the
+                    // assertion fails, before the outer cleanup stops the app.
+                    string results = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")!;
+                    Directory.CreateDirectory(results);
+                    await File.WriteAllTextAsync(Path.Combine(results, "android-synthetic-native-viewer-lock.log"),
+                        logs.Length > 32768 ? logs[^32768..] : logs, stop);
+                    if (failed) throw new InvalidDataException("Synthetic native viewer lock qualification failed.");
+                    return logs;
+                }
+                await Task.Delay(250, stop);
             }
         }
 
