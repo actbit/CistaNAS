@@ -112,6 +112,9 @@ try {
     $env:CISTANAS_QA_PG_GUI_CONFIGURATION = 'Release'
     $env:CISTANAS_QA_PG_GUI_RESULTS = $results
     $env:CISTANAS_QA_PG_WINDOWS_MIXED = '1'
+    if ($qaRef -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $qaRef -eq 'refs/heads/master') {
+        $env:CISTANAS_QA_PG_R129_ACTIVE_CAPTURE = '1'
+    }
     if ($qaRef -eq 'refs/heads/test/v8-risk-cross-volume') {
         $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME = '1'
         $env:CISTANAS_QA_PG_RISK_CROSS_VOLUME_NATIVE = '1'
@@ -168,6 +171,11 @@ try {
         if (-not $managed.Contains('V8_DOKAN_DIRECTORY_ADD_SUBDIRECTORY_OPEN_NOT_FILE_APPEND')) { throw 'Missing managed directory metadata access proof.' }
     }
     $report = Get-Content (Join-Path $results 'pg-stock-windows.trx') -Raw
+    if ($qaRef -eq 'refs/heads/qa/v8-mixed-pg-hosted-windows' -or $qaRef -eq 'refs/heads/master') {
+        if (-not $report.Contains('V8_R129_PG_ACTUAL_G2_FIRST_ORDINAL_ACK_HELD G1_CURRENT NO_READY_NO_RECEIPT OPERATOR_STOP_NOT_CONFIRMED NO_CAPTURE DB_BOTH_STORES_CLAIM_UNCHANGED')) {
+            throw 'Missing actual in-flight backup refusal and unchanged DB, stores and claim proof.'
+        }
+    }
     if ($qaRef -eq 'refs/heads/test/v8-risk-cross-volume') {
         foreach ($g in 1,2) {
             if (-not $report.Contains("V8_RISK_CROSS_VOLUME_NATIVE ID=R-080 PLATFORM=WINDOWS PARALLEL_GENERATION=$g TWO_MOUNTS_DETACHED")) { throw 'Missing two distinct native mounts' }

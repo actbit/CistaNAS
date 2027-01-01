@@ -244,7 +244,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     });
 
     internal Task VerifyMixedAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] volumePassword, byte[] phrase)
+        V8SlotSignerPin pin, V8IdentityEnrollment enrollment, byte[] volumePassword, byte[] phrase,
+        Func<V8FileDekContext, Guid, CancellationToken, Task>? activeBackupCheck = null)
         => RunAsync(true, cuts, async (api, token, origin, trust, ct) =>
     {
         api.SetToken(_seedJwt!);
@@ -301,7 +302,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Assert.InRange(count, 1, read.Length - offset); offset += count;
             }
             Assert.Equal(NewV8Bytes, read);
-            await VerifyPracticalCapacityAsync(v8, session, created, enrollment, key, phrase, observed, ct, api, origin, trust, pin);
+            await VerifyPracticalCapacityAsync(v8, session, created, enrollment, key, phrase, observed, ct, api, origin, trust, pin, activeBackupCheck);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
         // Both protocols remain readable after issuing a separate ordinary login.
@@ -2055,7 +2056,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
     private async Task VerifyPracticalCapacityAsync(CistaNasV8SigningIdentityClient client,
         V8OwnerVolumesSession session, V8OwnOwnerVolume volume, V8IdentityEnrollment enrollment,
         byte[] key, byte[] phrase, MixedWriterObserver observed, CancellationToken ct,
-        CistaNasApiClient api, Uri origin, Func<HttpClientHandler> trust, V8SlotSignerPin pin)
+        CistaNasApiClient api, Uri origin, Func<HttpClientHandler> trust, V8SlotSignerPin pin,
+        Func<V8FileDekContext, Guid, CancellationToken, Task>? activeBackupCheck)
     {
         var capacity = Assert.IsType<V8OwnerWriterInitialCapacity>(
             await client.ReadNormalWriterInitialCapacityAsync(session, NewVolume, ct));
@@ -2191,6 +2193,13 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                             };
                         }
                     }
+                    if (activeBackupCheck is not null && generation == 2)
+                    {
+                        Assert.False(ReplayRiskRequested || S3InitialCapacityRequested);
+                        var file = draft.Target.File;
+                        var save = draft.Operation;
+                        observed.OrdinaryStageCheck = (file, save, stop => activeBackupCheck(file, save, stop));
+                    }
                     if (InterruptionRiskRequested && generation == 2)
                     {
                         // First final attempt never reaches server; its one automatic
@@ -2203,6 +2212,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                         Console.WriteLine("V8_RISK_INTERRUPTION_EXPLICIT_FINAL_REPLAY_NO_SOURCE");
                     }
                     else last = await draft.SaveAsync(body, ct);
+                    if (activeBackupCheck is not null && generation == 2)
+                        Assert.Null(observed.OrdinaryStageCheck);
                     if (S3InitialCapacityRequested && generation == 1)
                         await observed.FinishInitialCapacityRiskAsync(ct);
                     if (ReplayRiskRequested && generation == 2) observed.FinishReplayRisk();
@@ -2910,6 +2921,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         internal int Writes, Stages, UnauthorizedResponses, LastBeginStatus;
         internal Func<CancellationToken, Task>? BeforeBegin;
         internal Func<Task>? AfterFirstStage;
+        internal (V8FileDekContext File, Guid Save, Func<CancellationToken, Task> Verify)? OrdinaryStageCheck;
         internal string? LastReadLease;
         private V8FileDekContext? replayFile;
         private Guid replaySave;
@@ -3066,6 +3078,21 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     return await ReplayFinalAsync(request, f, ct);
             }
             var response = await base.SendAsync(request, ct);
+            if (OrdinaryStageCheck is { } backup && request.Method == HttpMethod.Post
+                && request.RequestUri is { IsLoopback: true, Scheme: "https" } staged
+                && staged.AbsolutePath.StartsWith(V8SequentialReplacementHttp.NormalResolvedContinuationPath(backup.File), StringComparison.Ordinal)
+                && staged.AbsolutePath.EndsWith($"/stage/{backup.Save:N}/0", StringComparison.Ordinal))
+            {
+                // Hold the *real* successful first ordinal acknowledgement;
+                // no further stage or final can be sent until the check returns.
+                try
+                {
+                    Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+                    OrdinaryStageCheck = null;
+                    await backup.Verify(ct);
+                }
+                catch { response.Dispose(); throw; }
+            }
             if (response.Headers.TryGetValues("X-Cista-V8-Read-Lease", out var leases))
                 LastReadLease = leases.Single();
             if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/begin", StringComparison.Ordinal)) LastBeginStatus = (int)response.StatusCode;
@@ -3966,7 +3993,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
             mixed && AuthRiskRequested ? 8 : mixed && ExpandedRootBoundaryRequested ? 35 : mixed && (RootBoundaryRequested || StockS3FaultRequested || S3CapacityRequested) ? 20 : mixed && V8StockPgNativeGuiQualification.NativeRandomRequested ? 25 : mixed && V8StockPgNativeGuiQualification.FourGibBoundaryRequested ? 200 : mixed && V8StockPgNativeGuiQualification.TwoGibBoundaryRequested ? 120 : mixed && V8StockPgNativeGuiQualification.GigabyteLinuxRequested ? 60 : mixed && V8StockPgNativeGuiQualification.DenseLinuxRequested ? 18 : mixed && V8StockPgNativeGuiQualification.LegacyNativeRequested ? 18 : mixed && V8StockPgNativeGuiQualification.MixedLinuxRequested ? 10 : 4));
 #else
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(AuthRiskRequested ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(AuthRiskRequested || (mixed && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_R129_ACTIVE_CAPTURE") == "1") ? 8 : BoundaryQualificationRequested || DefaultRiskRequested ? 6 : 4));
 #endif
         var ct = timeout.Token;
         string runtime = _runtime, pfx = _pfx, pfxPassword = _pfxPassword, sha = _certSha;

@@ -1062,13 +1062,59 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Assert.True(defaultClosed.Matches); Assert.Null(defaultClosed.State.WriterId);
                             Console.WriteLine("V8_RISK_DEFAULT_INDEPENDENT_PAIR_CLOSED DEFAULT_LIMITS PRIOR_PAIR_RETAINED");
                         }
-                        await protocol.VerifyMixedAsync(mixedStartCuts, pin, enrollment, stockVolumePassword, phrase);
+                        bool activeBackupRisk = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_R129_ACTIVE_CAPTURE") == "1";
+                        if (activeBackupRisk) Assert.NotNull(nativeConnection);
+                        await protocol.VerifyMixedAsync(mixedStartCuts, pin, enrollment, stockVolumePassword, phrase,
+                            activeBackupRisk ? VerifyActiveBackupRefusalAsync : null);
+                        async Task VerifyActiveBackupRefusalAsync(V8FileDekContext file, Guid save, CancellationToken stop)
+                        {
+                            // Isolated native PG/S3 only. Never assert writer stopped
+                            // while a real acknowledged ordinal is still in progress.
+                            Assert.NotNull(nativeConnection);
+                            var inFlight = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, stop, mixed);
+                            Assert.NotNull(inFlight); Assert.True(inFlight.Value.Matches); Assert.NotNull(inFlight.Value.State.WriterId);
+                            var pending = await candidate.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(r => r.SaveId == save, stop);
+                            Assert.Null(pending.ReadyCommitSha256);
+                            var current = await candidate.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r =>
+                                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId, stop);
+                            Assert.Equal(1L, current.Generation);
+                            var ordinals = await candidate.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r => r.SaveId == save).ToArrayAsync(stop);
+                            Assert.Equal(0, Assert.Single(ordinals).Ordinal);
+                            Assert.False(await candidate.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == save, stop));
+                            string logical = await V8PostgreSqlLogicalCut.ComputeAsync(candidate, stop);
+                            string legacyLogical = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate, stop);
+                            var legacyInventory = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes, stop);
+                            var v8Inventory = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes, stop);
+                            await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_active_capture_empty"));
+                            await using var independentEmpty = Open("mixed_active_capture_empty");
+                            async Task<long> PublicTableCount()
+                            {
+                                await using var connection = new NpgsqlConnection(independentEmpty.Database.GetConnectionString());
+                                await connection.OpenAsync(stop);
+                                await using var command = new NpgsqlCommand("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'", connection);
+                                return (long)(await command.ExecuteScalarAsync(stop))!;
+                            }
+                            Assert.Equal(0L, await PublicTableCount());
+                            string refused = Path.Combine(root.FullName, "mixed-active-capture-refused");
+                            var beforeCaptureEntries = Directory.GetFileSystemEntries(root.FullName).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                            Assert.Equal(3, await RunCapture(refused, independentEmpty, true, false, confirmStopped: false,
+                                expectedRefusal: "OperatorStopOrIndependentRestoreNotConfirmed"));
+                            Assert.False(Directory.Exists(refused));
+                            Assert.Equal(beforeCaptureEntries, Directory.GetFileSystemEntries(root.FullName).OrderBy(x => x, StringComparer.Ordinal).ToArray());
+                            Assert.Equal(0L, await PublicTableCount());
+                            Assert.Equal(inFlight, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, stop, mixed));
+                            Assert.Equal(logical, await V8PostgreSqlLogicalCut.ComputeAsync(candidate, stop));
+                            Assert.Equal(legacyLogical, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate, stop));
+                            Assert.Equal(legacyInventory, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes, stop));
+                            Assert.Equal(v8Inventory, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes, stop));
+                            Console.WriteLine("V8_R129_PG_ACTUAL_G2_FIRST_ORDINAL_ACK_HELD G1_CURRENT NO_READY_NO_RECEIPT OPERATOR_STOP_NOT_CONFIRMED NO_CAPTURE DB_BOTH_STORES_CLAIM_UNCHANGED");
+                        }
                         var actualActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed))!.Value;
                         Assert.True(actualActive.Matches); Assert.NotNull(actualActive.State.WriterId);
                         var actualCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(candidate, mixedStartCuts, default,
                             allowSignedExtensions: true, requireSignedVolumeCreationProofs: true);
                         Assert.Equal(3 + (protocol.BrowserVolume.HasValue ? 1 : 0) + (protocol.AndroidVolume.HasValue ? 1 : 0) + (protocol.WindowsVolume.HasValue ? 1 : 0) + (protocol.LinuxVolume.HasValue ? 1 : 0) + (protocol.DenseLinuxVolume.HasValue ? 1 : 0) + (protocol.RecoveryVolume.HasValue ? 1 : 0) + protocol.BoundaryVolumeCount + protocol.DefaultRiskVolumeCount + protocol.CrossVolumeCount + (protocol.ChangedCapVolume.HasValue ? 1 : 0), actualCuts.Length);
-                        async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null)
+                        async Task<int> RunCapture(string operatorPair, AppDbContext operatorDb, bool confirmRestore, bool useSourceAsRestore, Guid? closeWriter = null, Guid? closeRevision = null, bool confirmStopped = true, string? expectedRefusal = null)
                         {
                             string pgProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
                             var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
@@ -1078,8 +1124,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             foreach (string arg in new[] { pgProgram, V8MixedStoppedPairCaptureCommand.Name,
                                 "--pg-dump", Path.Combine(nativeBin!, "pg_dump" + exe),
                                 "--pg-restore", Path.Combine(nativeBin!, "pg_restore" + exe),
-                                "--output", operatorPair, "--confirm-all-writers-stopped-and-drained" })
+                                "--output", operatorPair })
                                 spec.ArgumentList.Add(arg);
+                            if (confirmStopped) spec.ArgumentList.Add("--confirm-all-writers-stopped-and-drained");
                             if (confirmRestore) spec.ArgumentList.Add("--confirm-empty-independent-restore");
                             if (closeWriter.HasValue && closeRevision.HasValue)
                             {
@@ -1137,6 +1184,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 {
                                     // Operator emits only static phase and exception type, not connection details.
                                     string reason = (await stderr).Trim();
+                                    if (expectedRefusal is not null) Assert.Equal(expectedRefusal, reason);
                                     if (reason.Length <= 160 && reason.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is ':' or '-'))
                                         Console.WriteLine("V8_MIXED_OPERATOR_REFUSED " + reason);
                                 }
@@ -2660,7 +2708,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.True(nativeGui, "Explicit native GUI project required for native qualification.");
 #endif
 #else
-                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                        // Native isolated test harness only; unchanged product limits and assertions.
+                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeConnection is not null ? 9 : 3));
 #endif
 #if CISTANAS_PG_BROWSER_QA
                         (Guid VolumeId, Guid SlotId) browserCreation = default;
