@@ -139,9 +139,13 @@ public sealed class V8StandardLocalOrdinaryProgramTests
     public Task OrdinaryStandardRecipientControlSurvivesIndependentBackupsAndRestarts()
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true);
 
+    [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryStandardVaultRequiresConsentAcrossIndependentBackupsAndRestarts()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, vaultControl: true);
+
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false)
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false, bool vaultControl = false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -173,6 +177,8 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         byte[] slotSecret = "synthetic standard recipient separate slot"u8.ToArray();
         V8IdentityEnrollment? recipientEnrollment = null;
         Guid recipientSlot = Guid.Empty;
+        byte[] vaultPhrase = "synthetic standard separate vault passphrase"u8.ToArray();
+        byte[]? vaultEnvelopeSha = null;
 
         const string v7GroupName = "qa-standard-v7-group", v7Volume = "group__" + v7GroupName,
             v7Password = "synthetic-v7-volume-password", v7Name = "retained-v7.bin";
@@ -627,7 +633,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.True(client.IsVerifiedNormalWriterSession && client.IsVerifiedMixedV8WriterSession && client.RequiresSignedOwnerVolumeProof);
                     Assert.False(client.IsExclusiveV8VolumeHome);
                     Assert.Equal(createSecondVolume && phase == 1, client.CanCreateSignedOwnerVolume);
-                    Assert.True(client.CanWriteExistingVolumeControlPlane); Assert.False(client.CanUsePasswordVault);
+                    Assert.True(client.CanWriteExistingVolumeControlPlane); Assert.True(client.CanUsePasswordVault);
                     if (createSecondVolume && phase == 1)
                         Assert.Equal(V8SigningIdentityRegistration.AlreadyRegistered, await client.PutOwnAsync(own, enrollment, ct));
                     var session = client.BindOwnerVolumes(own, deployment, pin);
@@ -696,7 +702,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             using var receiver = new CistaNasV8SigningIdentityClient(origin, recipientToken, Trust());
                             var recipientState = Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(ct));
                             Assert.True(receiver.CanWriteExistingVolumeControlPlane && receiver.RequiresSignedOwnerVolumeProof);
-                            Assert.False(receiver.CanCreateSignedOwnerVolume || receiver.CanUsePasswordVault);
+                            Assert.False(receiver.CanCreateSignedOwnerVolume); Assert.True(receiver.CanUsePasswordVault);
                             if (phase == 1)
                             {
                                 Assert.Null(recipientState.Enrollment);
@@ -736,6 +742,49 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             // The recipient gets no owner volume or creation authority.
                             Assert.Null(await receiver.ReadOwnOwnerVolumeAsync(
                                 receiver.BindOwnerVolumes(recipientState, deployment, recipientPin), volume, ct));
+                            if (vaultControl)
+                            {
+                                var ownerConsent = Assert.IsType<V8VaultConsentSnapshot>(await client.GetVaultConsentAsync(deployment, owner, ct));
+                                Assert.False(ownerConsent.Enabled); Assert.Equal(0, ownerConsent.Revision);
+                                var consent = Assert.IsType<V8VaultConsentSnapshot>(await receiver.GetVaultConsentAsync(deployment, otherOwner, ct));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => receiver.GetVaultConsentAsync(deployment, owner, ct));
+                                if (phase == 1)
+                                {
+                                    Assert.False(consent.Enabled); Assert.Equal(0, consent.Revision);
+                                    consent = Assert.IsType<V8VaultConsentSnapshot>(await receiver.SetAndVerifyVaultConsentAsync(consent, true, ct));
+                                    Assert.Equal(1, consent.Revision);
+                                    Assert.Equal(V8VaultEnvelopeWrite.Invalid, await receiver.PutVaultEnvelopeAsync(consent, 0, new byte[16], ct));
+                                    Assert.Equal(V8VaultEnvelopeWrite.Written, await receiver.SaveLocalVaultAsync(consent, 0, vaultPhrase,
+                                        [new(V8VaultSecretKind.Communication, Guid.Empty, recipientPhrase), new(V8VaultSecretKind.Slot, recipientSlot, slotSecret)], ct));
+                                }
+                                else if (phase == 3)
+                                {
+                                    Assert.False(consent.Enabled); Assert.Equal(2, consent.Revision);
+                                    consent = Assert.IsType<V8VaultConsentSnapshot>(await receiver.SetAndVerifyVaultConsentAsync(consent, true, ct));
+                                    Assert.Equal(3, consent.Revision);
+                                }
+                                var opaque = Assert.IsType<V8VaultEnvelope>(await receiver.GetVaultEnvelopeAsync(consent, ct));
+                                Assert.Equal(1, opaque.Revision);
+                                byte[] currentVaultSha = SHA256.HashData(opaque.Bytes);
+                                if (vaultEnvelopeSha is null) vaultEnvelopeSha = currentVaultSha;
+                                else Assert.Equal(vaultEnvelopeSha, currentVaultSha);
+                                using (var unlocked = Assert.IsType<V8UnlockedPasswordVault>(await receiver.UnlockLocalVaultAsync(consent, vaultPhrase, ct)))
+                                {
+                                    Assert.Equal(1, unlocked.Revision);
+                                    byte[] slot = Assert.IsType<byte[]>(unlocked.CopySecret(V8VaultSecretKind.Slot, recipientSlot));
+                                    try { Assert.Equal(slotSecret, slot); } finally { CryptographicOperations.ZeroMemory(slot); }
+                                }
+                                if (phase == 2)
+                                {
+                                    var disabled = Assert.IsType<V8VaultConsentSnapshot>(await receiver.SetAndVerifyVaultConsentAsync(consent, false, ct));
+                                    Assert.Equal(2, disabled.Revision);
+                                    Assert.Null(await receiver.UnlockLocalVaultAsync(consent, vaultPhrase, ct));
+                                    Assert.Equal(V8VaultEnvelopeWrite.Conflict, await receiver.SaveLocalVaultAsync(consent, 1, vaultPhrase,
+                                        [new(V8VaultSecretKind.Communication, Guid.Empty, recipientPhrase)], ct));
+                                    Console.WriteLine("V8_STANDARD_VAULT_DISABLED_STALE_CONSENT_REFUSED");
+                                }
+                                Console.WriteLine($"V8_STANDARD_VAULT_REAL_HTTPS G{phase} MANUAL_UNLOCK DEFAULT_OFF_OTHER_ACCOUNT");
+                            }
                             if (phase == 3)
                             {
                                 Assert.True(await receiver.RevokeReceivedVolumeAsync(recipientSession, received, ct, ct));
@@ -1269,6 +1318,18 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                         await V8StoppedControlPlaneVerifier.VerifyAsync(restored, [new(new(deployment, volume, 1, catalog), pin)],
                             TimeSpan.FromMinutes(1), ct, requireSignedVolumeCreationProofs: true));
                     Console.WriteLine($"V8_STANDARD_RECIPIENT_CONTROL_INDEPENDENT G{phase} SLOT_ENROLLMENT_VERIFIED REVOKED={phase == 3}");
+                    if (vaultControl)
+                    {
+                        var report = await V8StoppedVaultVerifier.VerifyAsync(restored, deployment, ct);
+                        Assert.Equal(new V8StoppedVaultVerifier.Report(1, phase == 2 ? 0 : 1, 1), report);
+                        var savedVault = await restored.Set<V8PasswordVaultRecord>().AsNoTracking().SingleAsync(ct);
+                        Assert.Equal(otherOwner, savedVault.AccountId); Assert.Equal(1, savedVault.Revision);
+                        Assert.Equal(vaultEnvelopeSha, SHA256.HashData(savedVault.Envelope));
+                        using var opened = V8PasswordVaultCodec.Open(deployment, otherOwner, savedVault.Revision, vaultPhrase, savedVault.Envelope);
+                        byte[] slot = Assert.IsType<byte[]>(opened.CopySecret(V8VaultSecretKind.Slot, recipientSlot));
+                        try { Assert.Equal(slotSecret, slot); } finally { CryptographicOperations.ZeroMemory(slot); }
+                        Console.WriteLine($"V8_STANDARD_VAULT_INDEPENDENT G{phase} COMPLETE_ENVELOPE_SHA CONSENT_STATE_RETAINED MANUAL_UNLOCK");
+                    }
                 }
                 var verifiedVolume = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await new V8VolumeBootstrap(restored)
                     .ReadVerifiedCreationAsync(deployment, volume, pin, ct));
@@ -1445,7 +1506,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         {
             CryptographicOperations.ZeroMemory(phrase); CryptographicOperations.ZeroMemory(password);
             CryptographicOperations.ZeroMemory(secondPassword);
-            CryptographicOperations.ZeroMemory(recipientPhrase); CryptographicOperations.ZeroMemory(slotSecret);
+            CryptographicOperations.ZeroMemory(recipientPhrase); CryptographicOperations.ZeroMemory(slotSecret); CryptographicOperations.ZeroMemory(vaultPhrase);
             if (group is not null) CryptographicOperations.ZeroMemory(group);
             CryptographicOperations.ZeroMemory(v7Master);
             root.Delete(recursive: true);

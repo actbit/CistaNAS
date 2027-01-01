@@ -106,6 +106,8 @@ public sealed class V8OwnerVolumeClientTests
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-v1", false)]
     [InlineData("verified-normal-writer-mixed-standard-existing-control-v1", false)]
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-control-v1", false)]
+    [InlineData("verified-normal-writer-mixed-standard-existing-vault-control-v1", true)]
+    [InlineData("verified-normal-writer-mixed-standard-signed-volume-vault-control-v1", true)]
     public async Task StrictNormalReadRequiresMatchingIndependentSignedProof(string mode, bool vault)
     {
         V8SignedOwnerVolumeBootstrap? signed = null;
@@ -136,7 +138,7 @@ public sealed class V8OwnerVolumeClientTests
         }, servingMode: mode));
         var own = (await client.GetOwnAsync())!;
         Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof);
-        bool existingOnly = mode is "verified-normal-writer-mixed-existing-signed-v1" or "verified-normal-writer-mixed-standard-existing-control-v1";
+        bool existingOnly = mode is "verified-normal-writer-mixed-existing-signed-v1" or "verified-normal-writer-mixed-standard-existing-control-v1" or "verified-normal-writer-mixed-standard-existing-vault-control-v1";
         Assert.Equal(!existingOnly, client.CanCreateSignedOwnerVolume);
         if (mode == "verified-normal-writer-mixed-standard-signed-volume-v1") Assert.False(client.CanWriteExistingVolumeControlPlane);
         if (mode == "verified-normal-writer-mixed-standard-signed-volume-control-v1") Assert.True(client.CanWriteExistingVolumeControlPlane);
@@ -151,7 +153,7 @@ public sealed class V8OwnerVolumeClientTests
         {
             // Existing-only owner creation and mutable recipient control are
             // independent capabilities in the new admitted standard mode.
-            Assert.Equal(mode == "verified-normal-writer-mixed-standard-existing-control-v1",
+            Assert.Equal(mode is "verified-normal-writer-mixed-standard-existing-control-v1" or "verified-normal-writer-mixed-standard-existing-vault-control-v1",
                 client.CanWriteExistingVolumeControlPlane);
             Assert.Throws<NotSupportedException>(() => client.PrepareSignedOwnerVolume(session, Volume,
                 "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8));

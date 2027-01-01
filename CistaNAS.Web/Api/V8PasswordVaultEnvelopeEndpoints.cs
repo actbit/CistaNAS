@@ -17,7 +17,7 @@ internal static class V8PasswordVaultEnvelopeEndpoints
     private const string Binary = "application/octet-stream";
 
     internal static void MapV8PasswordVaultEnvelope(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null,
-        V8PostgreSqlWriterAdmission.State? active = null)
+        V8PostgreSqlWriterAdmission.State? active = null, bool strictStandard = false)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));
@@ -35,7 +35,7 @@ internal static class V8PasswordVaultEnvelopeEndpoints
             if (consentRevision <= 0) return Results.BadRequest();
             var envelope = await store.ReadWithConsentAsync(account, consentRevision, ctx.RequestAborted);
             if (envelope is null) return Results.NotFound();
-            if (active is not null && !V8VaultEnvelopeWire.IsSupportedShape(envelope.Envelope)) return Results.Conflict();
+            if ((active is not null || strictStandard) && !V8VaultEnvelopeWire.IsSupportedShape(envelope.Envelope)) return Results.Conflict();
             ctx.Response.Headers["X-CistaNAS-Vault-Deployment"] = deploymentId.ToString("D");
             ctx.Response.Headers["X-CistaNAS-Vault-Account"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(account.AccountId));
             ctx.Response.Headers["X-CistaNAS-Vault-Revision"] = envelope.Revision.ToString(CultureInfo.InvariantCulture);
@@ -60,7 +60,7 @@ internal static class V8PasswordVaultEnvelopeEndpoints
             try { await ctx.Request.Body.ReadExactlyAsync(bytes, ctx.RequestAborted); }
             catch (EndOfStreamException) { return Results.BadRequest(); }
 
-            if (active is not null && !V8VaultEnvelopeWire.IsSupportedShape(bytes)) return Results.BadRequest();
+            if ((active is not null || strictStandard) && !V8VaultEnvelopeWire.IsSupportedShape(bytes)) return Results.BadRequest();
             return (await store.WriteWithConsentAsync(account, consentRevision, expectedRevision, bytes,
                 ctx.RequestAborted, active)) switch
             {
