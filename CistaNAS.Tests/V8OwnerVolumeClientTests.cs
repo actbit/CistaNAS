@@ -139,6 +139,7 @@ public sealed class V8OwnerVolumeClientTests
         bool existingOnly = mode is "verified-normal-writer-mixed-existing-signed-v1" or "verified-normal-writer-mixed-standard-existing-control-v1";
         Assert.Equal(!existingOnly, client.CanCreateSignedOwnerVolume);
         if (mode == "verified-normal-writer-mixed-standard-signed-volume-v1") Assert.False(client.CanWriteExistingVolumeControlPlane);
+        if (mode == "verified-normal-writer-mixed-standard-signed-volume-control-v1") Assert.True(client.CanWriteExistingVolumeControlPlane);
         bool mixed = mode.Contains("-mixed-", StringComparison.Ordinal);
         Assert.Equal(mixed, client.IsVerifiedMixedV8WriterSession);
         Assert.Equal(!mixed, client.IsExclusiveV8VolumeHome);
@@ -148,7 +149,10 @@ public sealed class V8OwnerVolumeClientTests
         var session = client.BindOwnerVolumes(own, Deployment, Pin);
         if (existingOnly)
         {
-            Assert.False(client.CanWriteExistingVolumeControlPlane);
+            // Existing-only owner creation and mutable recipient control are
+            // independent capabilities in the new admitted standard mode.
+            Assert.Equal(mode == "verified-normal-writer-mixed-standard-existing-control-v1",
+                client.CanWriteExistingVolumeControlPlane);
             Assert.Throws<NotSupportedException>(() => client.PrepareSignedOwnerVolume(session, Volume,
                 "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8));
             // This volume was already signed during registration; reading it
