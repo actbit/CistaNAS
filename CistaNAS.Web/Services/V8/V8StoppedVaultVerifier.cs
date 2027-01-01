@@ -9,7 +9,7 @@ namespace CistaNAS.Web.Services.V8;
 /// authenticated by the server. No password, signing key or clear payload is read.</summary>
 internal static class V8StoppedVaultVerifier
 {
-    private const int MaxAccounts = 4096;
+    internal const int MaxAccounts = 4096;
     internal sealed record Report(int Consents, int Enabled, int Envelopes);
 
     internal static async Task<Report> VerifyAsync(AppDbContext db, Guid deployment, CancellationToken ct)

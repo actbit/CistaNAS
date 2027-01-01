@@ -276,6 +276,8 @@ public sealed class DesktopV8ReceiverSessionTests
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-v1", false, true, false)]
     [InlineData("verified-normal-writer-mixed-standard-existing-control-v1", true, false, false)]
     [InlineData("verified-normal-writer-mixed-standard-signed-volume-control-v1", true, true, false)]
+    [InlineData("verified-normal-writer-mixed-standard-existing-vault-control-v1", true, false, true)]
+    [InlineData("verified-normal-writer-mixed-standard-signed-volume-vault-control-v1", true, true, true)]
     public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned, bool canUseVault)
     {
         var enrollment = MakeEnrollment();
