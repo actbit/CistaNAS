@@ -31,7 +31,7 @@ internal sealed class AndroidUiFixture
         string OwnerCard, Guid SlotId, Guid VolumeId, Guid VideoFileId, string Username, string LoginPassword,
         string SlotPassword, string ExpectedSha, string? Mode = null, string? RootCertificate = null,
         string? VolumePassword = null, string? CommunicationPassword = null, string[]? OwnerFiles = null,
-        long[]? OwnerLengths = null);
+        long[]? OwnerLengths = null, bool LockPreview = false);
     private readonly Config _config;
     private readonly Uri _origin;
     private int _mixedV8MutationRequests;
@@ -842,6 +842,62 @@ internal sealed class AndroidUiFixture
                 if (Field<bool>(viewer, "_mediaFailed") || Android.OS.Process.MyPid() != pid)
                     throw new IOException("Native playback failed or process replaced.");
                 var play = Field<AButton>(viewer, "_play");
+                if (_config.LockPreview && i == 1)
+                {
+                    // This is the ordinary signed recipient's actual native video viewer,
+                    // on the separately identified, synthetic Debug-only fixture.
+                    var keyguard = (Android.App.KeyguardManager?)viewer.GetSystemService(Android.Content.Context.KeyguardService)
+                        ?? throw new InvalidOperationException("Missing keyguard service.");
+                    bool Secure() => ((viewer.Window?.Attributes?.Flags ?? default)
+                        & Android.Views.WindowManagerFlags.Secure) != 0;
+                    if (keyguard.IsDeviceSecure || keyguard.IsKeyguardSecure || keyguard.IsKeyguardLocked
+                        || !Secure() || !player.IsPlaying)
+                        throw new IOException("Unexpected initial recipient swipe-keyguard state.");
+                    Log("ANDROID_RECIPIENT_REAL_LOCK_READY");
+                    bool paused = false;
+                    string? last = null;
+                    await WaitAsync(() =>
+                    {
+                        bool locked = keyguard.IsKeyguardLocked;
+                        bool resumed = Field<bool>(viewer, "_resumed");
+                        bool playing = player.IsPlaying;
+                        string state = $"KEYGUARD={locked} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
+                        if (last != state) { Log("ANDROID_RECIPIENT_LOCK_OBSERVED " + state); last = state; }
+                        if (!paused && !resumed && !playing)
+                        {
+                            if (!Secure() || content.Cancellation.IsCancellationRequested || Field<bool>(viewer, "_mediaFailed"))
+                                throw new IOException("Sleep did not preserve private recipient viewer.");
+                            paused = true;
+                            Log("ANDROID_RECIPIENT_REAL_SLEEP_PAUSED");
+                        }
+                        return paused && locked && !resumed && !playing;
+                    }, ct);
+                    if (!Secure() || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
+                        throw new IOException("Lock did not retain recipient viewer.");
+                    Log("ANDROID_RECIPIENT_REAL_LOCKED_PAUSED");
+                    await WaitAsync(() => !keyguard.IsKeyguardLocked && Field<bool>(viewer, "_resumed"), ct);
+                    if (player.IsPlaying || !Secure() || Field<bool>(viewer, "_mediaFailed")
+                        || Android.OS.Process.MyPid() != pid || content.Cancellation.IsCancellationRequested)
+                        throw new IOException("Unlock resumed or replaced recipient viewer.");
+                    int beforeResume = player.CurrentPosition;
+                    play.PerformClick();
+                    await WaitAsync(() => player.IsPlaying && player.CurrentPosition > beforeResume + 100, ct);
+                    using var after = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    byte[] afterBuffer = new byte[ReadOnlyFileContent.MaxReadBytes];
+                    try
+                    {
+                        for (long offset = 0; offset < content.Length;)
+                        {
+                            int got = await content.ReadAsync(offset, afterBuffer, ct);
+                            if (got <= 0) throw new EndOfStreamException("Recipient fixture ended early after lock.");
+                            after.AppendData(afterBuffer, 0, got); offset += got;
+                        }
+                        if (Convert.ToHexString(after.GetHashAndReset()) != _config.ExpectedSha)
+                            throw new IOException("Recipient video digest differs after lock.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(afterBuffer); }
+                    Log($"ANDROID_RECIPIENT_REAL_UNLOCK_MANUAL_UI_RESUME SAME_PID={pid} FULL_SHA={_config.ExpectedSha} SECURE");
+                }
                 play.PerformClick();
                 await WaitAsync(() => !player.IsPlaying, ct);
                 play.PerformClick();
