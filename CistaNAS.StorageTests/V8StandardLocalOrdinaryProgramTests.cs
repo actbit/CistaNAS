@@ -140,7 +140,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true);
 
     [V8StandardLocalOrdinaryProgramFact]
-    public Task OrdinaryUnusedReceiverSlotEditSurvivesIndependentBackupsAndRestarts()
+    public Task OrdinaryReceiverSlotEditPreservesActiveGrantAcrossIndependentBackupsAndRestarts()
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, slotEdit: true);
 
     [V8StandardLocalOrdinaryProgramFact]
@@ -768,20 +768,35 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                 if (slotEdit)
                                 {
                                     var policyBeforeActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
-                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [verifiedOwner], 3, recipientPhrase, ct);
-                                    Assert.False(await workspace.SubmitUpdateAsync(later, ct)); // active grant must not become orphaned
+                                    var replacement = V8VerifiedSlotOwner.Confirm(recipientEnrollment!.Card, deployment, otherOwner, recipientPin.Fingerprint);
+                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [replacement], 1, recipientPhrase, ct);
+                                    Assert.True(await workspace.SubmitUpdateAsync(later, ct));
+                                    Assert.False(await workspace.SubmitUpdateAsync(later, ct));
                                     var policyAfterActiveEdit = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
-                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(policyBeforeActiveEdit.Policy), V8SlotSignatures.GetPolicyDigest(policyAfterActiveEdit.Policy));
-                                    Assert.Equal(policyBeforeActiveEdit.PolicySignature, policyAfterActiveEdit.PolicySignature);
-                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE_REFUSED POLICY_UNCHANGED");
+                                    Assert.Equal(3, policyAfterActiveEdit.Policy.Generation);
+                                    Assert.Equal(1, policyAfterActiveEdit.Policy.MaxVolumes);
+                                    Assert.Equal(otherOwner, Assert.Single(policyAfterActiveEdit.Policy.Owners).UserId);
+                                    Assert.Equal(policyBeforeActiveEdit.SlotEncryptionPublicKey, policyAfterActiveEdit.SlotEncryptionPublicKey);
+                                    Assert.Equal(policyBeforeActiveEdit.Policy.DerivationSalt, policyAfterActiveEdit.Policy.DerivationSalt);
+                                    Assert.Null(await client.ReadShareTargetAsync(session, recipientSlot, recipientPin, ct));
+                                    var historical = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadBoundReceivedPolicyAsync(
+                                        recipientSession, volume, 1, policyAfterActiveEdit, ct));
+                                    Assert.Equal(2, historical.Policy.Generation);
+                                    Assert.Equal(policyBeforeActiveEdit.PolicySignature, historical.PolicySignature);
+                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(policyBeforeActiveEdit.Policy), V8SlotSignatures.GetPolicyDigest(historical.Policy));
+                                    Assert.Null(await receiver.ReadBoundReceivedPolicyAsync(recipientSession, volume, 2, policyAfterActiveEdit, ct));
+                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE RETAINED_SIGNED_HISTORY REMOVED_OWNER_NEW_TARGET_REFUSED STALE_EPOCH_REFUSED");
                                 }
                             }
                             var registered = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(recipientSession, recipientSlot, ct));
-                            Assert.Equal(slotEdit ? 2 : 1, registered.Policy.Generation);
-                            var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, registered.Policy.Generation,
-                                V8SlotSignatures.GetPolicyDigest(registered.Policy));
+                            Assert.Equal(slotEdit ? 3 : 1, registered.Policy.Generation);
+                            var bound = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadBoundReceivedPolicyAsync(
+                                recipientSession, volume, 1, registered, ct));
+                            Assert.Equal(slotEdit ? 2 : 1, bound.Policy.Generation);
+                            var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, bound.Policy.Generation,
+                                V8SlotSignatures.GetPolicyDigest(bound.Policy));
                             var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
-                                await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, registered, pin, ct));
+                                await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, bound, pin, ct));
                             var receivedNames = Assert.IsType<V8VerifiedNamespace>(await receiver.ListVerifiedReceiverNamespaceAsync(
                                 recipientSession, received, slotSecret, ct));
                             var receivedEntry = Assert.Single(receivedNames.Entries, e => e.RelativePath == name);
@@ -838,7 +853,7 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                             if (phase == 3)
                             {
                                 Assert.True(await receiver.RevokeReceivedVolumeAsync(recipientSession, received, ct, ct));
-                                Assert.Null(await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, registered, pin, ct));
+                                Assert.Null(await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, bound, pin, ct));
                                 using var afterRevoke = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved, entry.VerifiedMetadata!, group!, ct);
                                 Assert.Equal(SHA256.HashData(oracle), await HashAsync(afterRevoke, ct));
                             }
@@ -1351,17 +1366,29 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.Equal(recipientEnrollment!.Card.Fingerprint, recoveredIdentity.Card.Fingerprint);
                     var registry = new V8VolumeSlotRegistry(restored);
                     var registered = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadOwnAsync(otherOwner, deployment, recipientSlot, ct));
-                    Assert.Equal(slotEdit ? 2 : 1, registered.Policy.Generation);
+                    Assert.Equal(slotEdit ? 3 : 1, registered.Policy.Generation);
                     byte[]? envelope = await registry.ReadEnvelopeAsync(deployment, otherOwner, recipientSlot, volume, 1, ct);
-                    if (phase == 3) Assert.Null(envelope);
+                    if (slotEdit)
+                    {
+                        var history = await restored.Set<V8SlotPolicyHistoryRecord>().AsNoTracking().SingleAsync(h => h.SlotId == recipientSlot, ct);
+                        Assert.Equal(2, history.PolicyGeneration);
+                    }
+                    if (phase == 3)
+                    {
+                        Assert.Null(envelope);
+                        Assert.Null(await registry.ReadBoundReceivedPolicyAsync(deployment, otherOwner, recipientSlot, volume, 1, ct));
+                    }
                     else
                     {
                         var attachment = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(Assert.IsType<byte[]>(envelope)));
-                        var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, registered.Policy.Generation,
-                            V8SlotSignatures.GetPolicyDigest(registered.Policy));
-                        byte[] recoveredGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, shareScope, registered.Policy,
-                            registered.PolicySignature, new(otherOwner, recoveredIdentity.Card.Fingerprint), recoveredIdentity.Card.SigningPublicKey,
-                            registered.SlotEncryptionPublicKey, attachment.Attachment, attachment.Signature, enrollment.Card.SigningPublicKey);
+                        var bound = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadBoundReceivedPolicyAsync(deployment,
+                            otherOwner, recipientSlot, volume, 1, ct));
+                        Assert.Equal(slotEdit ? 2 : 1, bound.Policy.Generation);
+                        var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, bound.Policy.Generation,
+                            V8SlotSignatures.GetPolicyDigest(bound.Policy));
+                        byte[] recoveredGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, shareScope, bound.Policy,
+                            bound.PolicySignature, new(otherOwner, recoveredIdentity.Card.Fingerprint), recoveredIdentity.Card.SigningPublicKey,
+                            bound.SlotEncryptionPublicKey, attachment.Attachment, attachment.Signature, enrollment.Card.SigningPublicKey);
                         try { Assert.Equal(group, recoveredGroup); }
                         finally { CryptographicOperations.ZeroMemory(recoveredGroup); }
                     }

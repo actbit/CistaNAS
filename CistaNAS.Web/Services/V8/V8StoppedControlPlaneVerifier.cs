@@ -69,6 +69,18 @@ internal static class V8StoppedControlPlaneVerifier
             || s.Owners is < 0 or > 64 || s.Links < 0 || s.Links > cuts.Length)
             || slots.Sum(s => (long)s.Links) > MaxLinks)
             throw new InvalidDataException("The stopped V8 slot registry has an invalid bound or shape.");
+        // Check aggregate size and row bounds before loading registration blobs.
+        // The database is stopped; no other writer can interleave these checks.
+        var historyQuery = db.Set<V8SlotPolicyHistoryRecord>().AsNoTracking();
+        var historySizes = await historyQuery.Select(h => new { h.SlotId, h.PolicyGeneration,
+            Bytes = h.Registration.Length, DigestBytes = h.PolicySha256.Length })
+            .Take(V8SlotPolicyHistoryCodec.MaxHistoryRecords + 1).ToArrayAsync(stop);
+        if (historySizes.Length > V8SlotPolicyHistoryCodec.MaxHistoryRecords
+            || historySizes.Any(h => h.SlotId == Guid.Empty || h.PolicyGeneration < 1
+                || h.Bytes < 1 || h.Bytes > V8SlotPolicyHistoryCodec.MaxRecordBytes || h.DigestBytes != 32)
+            || historySizes.Sum(h => (long)h.Bytes) > V8SlotPolicyHistoryCodec.MaxTotalHistoryBytes)
+            throw new InvalidDataException("The stopped historical slot policy set exceeds its bound or shape.");
+        int verifiedHistory = 0;
         var slotRegistry = new V8VolumeSlotRegistry(db);
         int live = 0, revoked = 0, ownerEntries = 0;
         foreach (var slot in slots)
@@ -86,6 +98,20 @@ internal static class V8StoppedControlPlaneVerifier
                 || !V8SlotSignatures.MatchesSlotEncryptionKey(registration.Policy, registration.SlotEncryptionPublicKey)
                 || registration.UserSet.Any(e => !V8SlotSignatures.VerifyUserSetEntry(registration.Policy, e, pin, recipient.SigningPublicKey)))
                 throw new InvalidDataException("The stopped V8 slot policy or signed allowed-owner set is invalid.");
+            // Validate every retained policy, even if its only attachment was
+            // revoked. A historical policy cannot authorize a new grant.
+            var historical = new Dictionary<int, V8ReceiverSlotRegistration>();
+            var slotHistory = await historyQuery.Where(h => h.SlotId == slot.SlotId)
+                .ToArrayAsync(stop);
+            foreach (var record in slotHistory)
+            {
+                stop.ThrowIfCancellationRequested();
+                var old = V8SlotPolicyHistoryCodec.DecodeVerified(record, deployment, slot.SlotId,
+                    record.PolicyGeneration, record.PolicySha256, registration, pin, recipient.SigningPublicKey);
+                if (old is null || !historical.TryAdd(record.PolicyGeneration, old))
+                    throw new InvalidDataException("Invalid stopped historical receiver policy.");
+                verifiedHistory++;
+            }
             ownerEntries += slot.Owners;
             var links = await db.Set<V8SlotVolume>().AsNoTracking().Where(v => v.SlotId == slot.SlotId)
                 .Take(cuts.Length + 1).ToArrayAsync(stop);
@@ -107,17 +133,24 @@ internal static class V8StoppedControlPlaneVerifier
                 V8SignedOwnerAttachment? signed;
                 try { signed = JsonSerializer.Deserialize<V8SignedOwnerAttachment>(link.SignedEnvelope, StrictEnvelope); }
                 catch (JsonException ex) { throw new InvalidDataException("Invalid stopped signed envelope framing.", ex); }
-                if (signed?.Attachment is not { } attachment || attachment.OwnerId != link.OwnerId || attachment.RecipientId != slot.RecipientId
+                // A legacy null binding can only refer to the exact current
+                // signed policy. Never guess an old generation from the envelope.
+                int generation = link.PolicyGeneration ?? registration.Policy.Generation;
+                var bound = generation == registration.Policy.Generation ? registration
+                    : historical.GetValueOrDefault(generation);
+                if (bound is null || signed?.Attachment is not { } attachment
+                    || attachment.PolicyGeneration != generation || attachment.OwnerId != link.OwnerId || attachment.RecipientId != slot.RecipientId
                     || signed.Signature?.Length != V8SlotSignatures.SignatureLength
                     || !V8SlotGroupKeyEnvelope.HasSupportedShape(attachment.EncryptedKeyEnvelope)
-                    || !V8SlotSignatures.VerifyAttachment(registration.Policy, registration.PolicySignature, pin, recipient.SigningPublicKey,
-                        attachment, signed.Signature, owner.SigningPublicKey, registration.SlotEncryptionPublicKey,
-                        deployment, slot.SlotId, link.VolumeId, link.Epoch, 1))
+                    || !V8SlotSignatures.VerifyAttachment(bound.Policy, bound.PolicySignature, pin, recipient.SigningPublicKey,
+                        attachment, signed.Signature, owner.SigningPublicKey, bound.SlotEncryptionPublicKey,
+                        deployment, slot.SlotId, link.VolumeId, link.Epoch, generation))
                     throw new InvalidDataException("A stopped signed attachment is invalid.");
                 live++;
             }
         }
-        if (await db.Set<V8SlotAllowedOwner>().AsNoTracking().CountAsync(stop) != ownerEntries
+        if (verifiedHistory != historySizes.Length
+            || await db.Set<V8SlotAllowedOwner>().AsNoTracking().CountAsync(stop) != ownerEntries
             || await db.Set<V8SlotVolume>().AsNoTracking().CountAsync(stop) != live + revoked)
             throw new InvalidDataException("The stopped V8 registry contains unexpected orphan records.");
         // Vault is a distinct, optional per-account encrypted store. Its framing

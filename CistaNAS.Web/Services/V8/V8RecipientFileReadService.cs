@@ -93,7 +93,12 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
         }
     }
 
-    private async Task<Authorized?> AuthorizeExactAsync(V8FileDekContext scope, string authenticatedRecipient,
+    private Task<Authorized?> AuthorizeExactAsync(V8FileDekContext scope, string authenticatedRecipient,
+        Guid slotId, long expectedGeneration, CancellationToken ct)
+        => V8DeltaCommittedStore.InReadSnapshotAsync(db,
+            () => AuthorizeExactInSnapshotAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct), ct);
+
+    private async Task<Authorized?> AuthorizeExactInSnapshotAsync(V8FileDekContext scope, string authenticatedRecipient,
         Guid slotId, long expectedGeneration, CancellationToken ct)
     {
         if (scope is null || scope.DeploymentId == Guid.Empty || scope.VolumeId == Guid.Empty
@@ -102,9 +107,9 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
             || authenticatedRecipient.Length > 256)
             return null;
 
-        // One statement: no separately loaded grant or current descriptor can be mixed
-        // with a different policy, epoch or save. The bounded flat projection also avoids
-        // split-query snapshots when materializing the recipient's signed owner roster.
+        // The exact grant, file, receipt and both enrollments are selected together.
+        // Current and historical policy validation use the SAME repeatable snapshot;
+        // no request can pair the grant with a policy from a different commit.
         var candidates = await (
             from file in db.Set<V8FileDescriptorRecord>().AsNoTracking()
             join authority in db.V8VolumeAuthorities
@@ -120,7 +125,6 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
             join receipt in db.Set<V8SaveOperationReceipt>()
                 on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
                 equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
-            from member in slot.AllowedOwners
             where !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
                 && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)
                 && file.DeploymentId == scope.DeploymentId && file.VolumeId == scope.VolumeId && file.FileId == scope.FileId
@@ -134,27 +138,18 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 && grant.OwnerId == authority.OwnerId
                 && receipt.OwnerId == authority.OwnerId && receipt.KeyEpoch == scope.KeyEpoch
                 && receipt.ExpectedGeneration == expectedGeneration - 1
-                && slot.AllowedOwners.Any(m => m.OwnerId == authority.OwnerId && m.SigningFingerprint == owner.Fingerprint)
+                && slot.AllowedOwners.Count <= 64
             select new
             {
                 File = file, GrantEnvelope = grant.SignedEnvelope!,
-                slot.PolicySignature, slot.PolicyGeneration, slot.MaxVolumes, slot.Salt, slot.DerivationVersion,
-                SlotPublicKey = slot.PublicKey, SlotFingerprint = slot.PublicKeyFingerprint,
-                Owner = owner, Recipient = recipient, Member = member,
+                GrantPolicyGeneration = grant.PolicyGeneration,
+                Owner = owner, Recipient = recipient,
                 Receipt = receipt
-            }).Take(65).ToListAsync(ct);
+            }).Take(2).ToListAsync(ct);
 
-        if (candidates.Count is < 1 or > 64) return null;
+        if (candidates.Count != 1) return null;
         var entry = candidates[0];
-        if (entry.GrantEnvelope.Length is < 1 or > 65536
-            || entry.SlotFingerprint is not { Length: 64 } || !entry.SlotFingerprint.All(Uri.IsHexDigit)
-            || candidates.Any(row => row.Receipt.SaveId != entry.Receipt.SaveId))
-            return null;
-
-        var members = candidates.Select(c => new V8SignedUserSetEntry(c.Member.OwnerId, c.Member.SigningFingerprint,
-            c.Member.EntrySignature)).ToArray();
-        if (members.Select(m => m.UserId).Distinct(StringComparer.Ordinal).Count() != members.Length)
-            return null;
+        if (entry.GrantEnvelope.Length is < 1 or > 65536) return null;
 
         try
         {
@@ -172,13 +167,27 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 return null;
 
             var pinnedRecipient = new V8SlotSignerPin(authenticatedRecipient, recipient.Card.Fingerprint);
-            var policy = new V8SlotPolicy(scope.DeploymentId, slotId, authenticatedRecipient,
-                Convert.FromHexString(entry.SlotFingerprint), entry.Salt, entry.DerivationVersion,
-                entry.MaxVolumes, entry.PolicyGeneration, members.Select(m => new V8SlotSignerPin(m.UserId, m.Fingerprint)).ToArray());
-            if (!V8SlotSignatures.VerifyAttachment(policy, entry.PolicySignature, pinnedRecipient,
+            var current = await new V8VolumeSlotRegistry(db).ReadOwnAsync(authenticatedRecipient,
+                scope.DeploymentId, slotId, ct);
+            if (current is null || !V8SlotPolicyHistoryCodec.VerifyRegistration(current, scope.DeploymentId,
+                slotId, pinnedRecipient, recipient.Card.SigningPublicKey)) return null;
+            int generation = entry.GrantPolicyGeneration ?? current.Policy.Generation;
+            if (attachment.PolicyGeneration != generation || generation < 1 || generation > current.Policy.Generation)
+                return null;
+            V8ReceiverSlotRegistration? bound = current;
+            if (generation != current.Policy.Generation)
+            {
+                var history = await db.Set<V8SlotPolicyHistoryRecord>().AsNoTracking()
+                    .Where(h => h.SlotId == slotId && h.PolicyGeneration == generation
+                        && h.Registration.Length <= V8SlotPolicyHistoryCodec.MaxRecordBytes
+                        && h.PolicySha256.Length == 32).SingleOrDefaultAsync(ct);
+                if (history is null) return null;
+                bound = V8SlotPolicyHistoryCodec.DecodeVerified(history, scope.DeploymentId, slotId, generation,
+                    attachment.SlotPolicySha256, current, pinnedRecipient, recipient.Card.SigningPublicKey);
+            }
+            if (bound is null || !V8SlotSignatures.VerifyAttachment(bound.Policy, bound.PolicySignature, pinnedRecipient,
                     recipient.Card.SigningPublicKey, attachment, signed.Signature, owner.Card.SigningPublicKey,
-                    entry.SlotPublicKey, scope.DeploymentId, slotId, scope.VolumeId, scope.KeyEpoch, entry.PolicyGeneration)
-                || members.Any(m => !V8SlotSignatures.VerifyUserSetEntry(policy, m, pinnedRecipient, recipient.Card.SigningPublicKey)))
+                    bound.SlotEncryptionPublicKey, scope.DeploymentId, slotId, scope.VolumeId, scope.KeyEpoch, generation))
                 return null;
 
             return new(entry.File, entry.Receipt, owner.Card);

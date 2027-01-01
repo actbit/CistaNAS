@@ -62,14 +62,16 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         var migrator = db.GetService<IMigrator>();
+        await VerifyReceiverPolicyHistorySchemaAsync(db, migrator, pg);
         await migrator.MigrateAsync(prior);
         string proofMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
         string historyMigration = pg ? "20261227230937_V8ExpandedDifferentialHistory" : "20261227230931_V8ExpandedDifferentialHistory";
         string terminalMigration = pg ? "20261228190001_V8NamedInitialAbandonment" : "20261228190000_V8NamedInitialAbandonment";
         string expandedOverlayMigration = pg ? "20261228220801_V8ExpandedInitialOverlayCandidates" : "20261228220800_V8ExpandedInitialOverlayCandidates";
-        Assert.Equal(new[] { latest, proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
+        string slotHistoryMigration = pg ? "20270102031001_V8ReceiverSlotPolicyHistory" : "20270102031000_V8ReceiverSlotPolicyHistory";
+        Assert.Equal(new[] { latest, proofMigration, historyMigration, terminalMigration, expandedOverlayMigration, slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         await migrator.MigrateAsync(latest);
-        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration, slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         Guid deployment = Guid.NewGuid(), writer = Guid.NewGuid(), revision = Guid.NewGuid();
         db.Set<V8LocalWriterAdmissionRecord>().Add(new()
         {
@@ -81,7 +83,7 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(prior));
         Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { proofMigration, historyMigration, terminalMigration, expandedOverlayMigration, slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         var claim = await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync();
@@ -101,11 +103,11 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         // SQLite may commit individual migration steps before an older guard
         // refuses, so compare the exact proof schema across its own refusal.
         await migrator.MigrateAsync(proofMigration);
-        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration, slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         var withProof = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(latest));
         Assert.Equal(withProof, await db.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration }, await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new[] { historyMigration, terminalMigration, expandedOverlayMigration, slotHistoryMigration }, await db.Database.GetPendingMigrationsAsync());
         await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         Assert.Equal(new byte[] { 1 }, (await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleAsync()).Proof);
@@ -154,4 +156,58 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         Assert.Equal(2048, (await drafts.AsNoTracking().SingleAsync()).MaxCandidates);
         Console.WriteLine($"V8_GIB_INITIAL_OVERLAY_MIGRATION {(pg ? "PG" : "SQLITE")} OLD_CANDIDATE_PRESERVED EXPANDED_2048_DOWNGRADE_REFUSED HARD_8193_REFUSED");
     }
+
+    // Schema-only qualification in the existing isolated disposable fixture.
+    // Opaque synthetic bytes deliberately do not claim signature or restore qualification.
+    private static async Task VerifyReceiverPolicyHistorySchemaAsync(AppDbContext db, IMigrator migrator, bool pg)
+    {
+        string old = pg ? "20261228220801_V8ExpandedInitialOverlayCandidates" : "20261228220800_V8ExpandedInitialOverlayCandidates";
+        string next = pg ? "20270102031001_V8ReceiverSlotPolicyHistory" : "20270102031000_V8ReceiverSlotPolicyHistory";
+        Guid slot = Guid.NewGuid(), volume = Guid.NewGuid(), revokedVolume = Guid.NewGuid(), deployment = Guid.NewGuid();
+        byte[] signature = [7, 8, 9], publicKey = [2, 3, 4], envelope = [11, 12, 13], salt = [6, 5];
+        db.Add(new V8VolumeSlotRecord { SlotId = slot, DeploymentId = deployment, RecipientId = "schema-fixture",
+            PolicyGeneration = 1, PolicySignature = signature, DerivationVersion = 1, Salt = salt, PublicKey = publicKey,
+            PublicKeyFingerprint = new string('A', 64), MaxVolumes = 2, VolumeCount = 1,
+            AllowedOwners = [new() { SlotId = slot, OwnerId = "schema-owner", SigningFingerprint = new string('B', 64), EntrySignature = [1, 2] }],
+            Volumes = [new() { SlotId = slot, VolumeId = volume, OwnerId = "schema-owner", Epoch = 1, SignedEnvelope = envelope },
+                new() { SlotId = slot, VolumeId = revokedVolume, OwnerId = "schema-owner", Epoch = 1, IsRevoked = true }] });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        // Empty history and null legacy bindings can be represented by the old schema.
+        await migrator.MigrateAsync(old);
+        Assert.Equal(new[] { next }, await db.Database.GetPendingMigrationsAsync());
+        await migrator.MigrateAsync(next);
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        var copy = await db.V8VolumeSlots.AsNoTracking().Include(x => x.Volumes).Include(x => x.AllowedOwners).SingleAsync(x => x.SlotId == slot);
+        Assert.Equal(deployment, copy.DeploymentId); Assert.Equal(signature, copy.PolicySignature);
+        Assert.Equal(publicKey, copy.PublicKey); Assert.Equal(salt, copy.Salt); Assert.Equal(1, copy.PolicyGeneration);
+        Assert.Equal(2, copy.MaxVolumes); Assert.Equal(1, copy.VolumeCount);
+        Assert.Equal(new byte[] { 1, 2 }, Assert.Single(copy.AllowedOwners).EntrySignature);
+        Assert.Equal(2, copy.Volumes.Count); Assert.All(copy.Volumes, x => Assert.Null(x.PolicyGeneration));
+        Assert.Equal(envelope, copy.Volumes.Single(v => v.VolumeId == volume).SignedEnvelope);
+        Assert.True(copy.Volumes.Single(v => v.VolumeId == revokedVolume).IsRevoked);
+        Assert.Null(copy.Volumes.Single(v => v.VolumeId == revokedVolume).SignedEnvelope);
+        var history = db.Set<V8SlotPolicyHistoryRecord>();
+        Assert.Empty(await history.AsNoTracking().ToArrayAsync());
+        db.Add(new V8SlotPolicyHistoryRecord { SlotId = slot, PolicyGeneration = 1, PolicySha256 = new byte[32], Registration = [1, 2, 3] });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(old));
+        Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new byte[] { 1, 2, 3 }, (await history.AsNoTracking().SingleAsync()).Registration);
+        // Fixture-only removal to test a separate explicit grant binding guard.
+        Assert.Equal(1, await history.Where(h => h.SlotId == slot).ExecuteDeleteAsync());
+        var link = db.Set<V8SlotVolume>().Where(v => v.SlotId == slot && v.VolumeId == volume);
+        Assert.Equal(1, await link.ExecuteUpdateAsync(u => u.SetProperty(x => x.PolicyGeneration, (int?)1)));
+        await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(old));
+        Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(1, (await link.AsNoTracking().SingleAsync()).PolicyGeneration);
+        Assert.Equal(envelope, (await link.AsNoTracking().SingleAsync()).SignedEnvelope);
+        // Remove only our synthetic fixture after proving both refusal paths.
+        Assert.Equal(2, await db.Set<V8SlotVolume>().Where(v => v.SlotId == slot).ExecuteDeleteAsync());
+        Assert.Equal(1, await db.Set<V8SlotAllowedOwner>().Where(o => o.SlotId == slot).ExecuteDeleteAsync());
+        Assert.Equal(1, await db.V8VolumeSlots.Where(x => x.SlotId == slot).ExecuteDeleteAsync());
+        Console.WriteLine($"V8_RECEIVER_SLOT_HISTORY_SCHEMA_{(pg ? "PG" : "SQLITE")} LEGACY_LINK_BYTES_UNCHANGED NULL_BINDING HISTORY_AND_BOUND_ROLLBACK_REFUSED");
+    }
+
 }
