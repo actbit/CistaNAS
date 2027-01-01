@@ -24,6 +24,7 @@
     <Compile Include="../CistaNAS.Tests/V8OwnerVolumeEndpointTests.AndroidUi.cs" Link="V8OwnerVolumeEndpointTests.AndroidUi.cs" />
     <Compile Include="../CistaNAS.Tests/V8OwnerVolumeEndpointTests.MobileOwner.cs" Link="V8OwnerVolumeEndpointTests.MobileOwner.cs" />
     <Compile Include="../CistaNAS.Tests/V8OwnerVolumeEndpointTests.MobileReceived.cs" Link="V8OwnerVolumeEndpointTests.MobileReceived.cs" />
+    <Compile Include="../CistaNAS.Tests/MobileAppE2ETests.cs" Link="MobileAppE2ETests.cs" />
     <Using Include="Xunit" />
     <Using Include="System.Net" />
     <Using Include="Microsoft.Extensions.DependencyInjection" />
