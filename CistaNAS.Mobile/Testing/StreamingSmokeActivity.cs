@@ -419,8 +419,20 @@ public sealed class StreamingSmokeActivity : Activity
                         if (keyguard.IsKeyguardLocked || !Secure() || !player.IsPlaying)
                             throw new IOException("Unexpected initial viewer lock state");
                         Log.Info("CistaNASSmoke", "V8_R283_NATIVE_VIEWER_LOCK_READY");
-                        await WaitUntilAsync(() => keyguard.IsKeyguardLocked
-                            && !Field<bool>(viewer, "_resumed") && !player.IsPlaying);
+                        string? lastLockState = null;
+                        await WaitUntilAsync(() =>
+                        {
+                            bool locked = keyguard.IsKeyguardLocked;
+                            bool resumed = Field<bool>(viewer, "_resumed");
+                            bool playing = player.IsPlaying;
+                            string state = $"KEYGUARD={locked} RESUMED={resumed} PLAYING={playing} SECURE={Secure()}";
+                            if (state != lastLockState)
+                            {
+                                lastLockState = state;
+                                Log.Info("CistaNASSmoke", "V8_R283_NATIVE_LOCK_OBSERVED " + state);
+                            }
+                            return locked && !resumed && !playing;
+                        });
                         if (!Secure() || Field<bool>(viewer, "_mediaFailed")
                             || content.Cancellation.IsCancellationRequested || Android.OS.Process.MyPid() != pid)
                             throw new IOException("Lock did not preserve expected private viewer state");

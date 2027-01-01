@@ -374,9 +374,18 @@ internal static class V8StockPgNativeAndroidQualification
             while (true)
             {
                 string logs = await AdbAsync(stop, "logcat", "-d", "-s", "CistaNASSmoke:I", "AndroidRuntime:E");
-                if (logs.Contains("FAIL", StringComparison.Ordinal) || logs.Contains("FATAL EXCEPTION", StringComparison.Ordinal))
-                    throw new InvalidDataException("Synthetic native viewer lock qualification failed.");
-                if (logs.Contains(marker, StringComparison.Ordinal)) return logs;
+                bool failed = logs.Contains("FAIL", StringComparison.Ordinal) || logs.Contains("FATAL EXCEPTION", StringComparison.Ordinal);
+                if (failed || logs.Contains(marker, StringComparison.Ordinal))
+                {
+                    // Preserve the isolated synthetic smoke evidence even if the
+                    // assertion fails, before the outer cleanup stops the app.
+                    string results = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RESULTS")!;
+                    Directory.CreateDirectory(results);
+                    await File.WriteAllTextAsync(Path.Combine(results, "android-synthetic-native-viewer-lock.log"),
+                        logs.Length > 32768 ? logs[^32768..] : logs, stop);
+                    if (failed) throw new InvalidDataException("Synthetic native viewer lock qualification failed.");
+                    return logs;
+                }
                 await Task.Delay(250, stop);
             }
         }
