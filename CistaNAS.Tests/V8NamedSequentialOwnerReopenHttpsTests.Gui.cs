@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Avalonia;
@@ -315,6 +316,152 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         finally { peer.Delete(recursive: false); }
     }
 
+    private static class HostedLinuxFolderPicker
+    {
+        private const string ExpectedTitle = "空の非公開マウント先フォルダを選択";
+        internal static async Task CancelFocusedAsync(nuint owner, CancellationToken ct)
+        {
+            Assert.True(OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
+                && System.Text.RegularExpressions.Regex.IsMatch(Environment.GetEnvironmentVariable("DISPLAY") ?? "", "^:[0-9]+(\\.0)?$"));
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(20));
+            nint display = XOpenDisplay(null);
+            Assert.NotEqual(nint.Zero, display);
+            try
+            {
+                nuint root = XDefaultRootWindow(display);
+                nuint titleAtom = XInternAtom(display, "_NET_WM_NAME", 1);
+                nuint pidAtom = XInternAtom(display, "_NET_WM_PID", 1);
+                int titleMatches = 0, ownedMatches = 0, viewableMatches = 0;
+                try
+                {
+                    while (true)
+                    {
+                        limit.Token.ThrowIfCancellationRequested();
+                        XGetInputFocus(display, out nuint focus, out _);
+                        // Xvfb runs without a window manager. A real GTK chooser
+                        // can be viewable but never receive focus automatically.
+                        // Enumerate only the private display's root children,
+                        // with exact title and owner binding, never any desktop
+                        // outside this dedicated hosted test.
+                        var matching = new List<nuint>();
+                        titleMatches = ownedMatches = viewableMatches = 0;
+                        if (XQueryTree(display, root, out _, out _, out nint children, out uint count) != 0)
+                        {
+                            try
+                            {
+                                Assert.InRange(count, 0u, 256u);
+                                for (int index = 0; index < count; index++)
+                                {
+                                    nuint candidate = unchecked((nuint)Marshal.ReadIntPtr(children, index * IntPtr.Size));
+                                    if (candidate == owner || Title(display, candidate, titleAtom) != ExpectedTitle) continue;
+                                    titleMatches++;
+                                    if (!(XGetTransientForHint(display, candidate, out nuint transient) != 0 && transient == owner
+                                        || WindowPid(display, candidate, pidAtom) == Environment.ProcessId)) continue;
+                                    ownedMatches++;
+                                    if (XGetWindowAttributes(display, candidate, out var attributes) == 0
+                                        || attributes.MapState != 2) continue; // IsViewable
+                                    viewableMatches++;
+                                    matching.Add(candidate);
+                                }
+                            }
+                            finally { if (children != 0) XFree(children); }
+                        }
+                        if (matching.Count == 1)
+                        {
+                            nuint dialog = matching[0];
+                            // Verify the exact owned dialog is still viewable,
+                            // then explicitly focus it on this private Xvfb.
+                            Assert.Equal(ExpectedTitle, Title(display, dialog, titleAtom));
+                            Assert.True(XGetTransientForHint(display, dialog, out nuint transient) != 0 && transient == owner
+                                || WindowPid(display, dialog, pidAtom) == Environment.ProcessId);
+                            Assert.True(XGetWindowAttributes(display, dialog, out var attrs) != 0 && attrs.MapState == 2);
+                            XSetInputFocus(display, dialog, 2, 0); // RevertToParent, CurrentTime
+                            XSync(display, 0);
+                            XGetInputFocus(display, out nuint observed, out _);
+                            Assert.Equal(dialog, observed);
+                            uint escape = XKeysymToKeycode(display, XStringToKeysym("Escape"));
+                            Assert.NotEqual(0u, escape);
+                            Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 1, 0));
+                            Assert.NotEqual(0, XTestFakeKeyEvent(display, escape, 0, 0));
+                            XSync(display, 0);
+                            Console.WriteLine($"V8_R280_LINUX_HOSTED_PICKER_DIALOG VIEWABLE=1 OWNED=1 REQUIRED_FOCUS={focus != dialog}");
+                            return;
+                        }
+                        await Task.Delay(100, limit.Token);
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"Native chooser not uniquely viewable: exact titles={titleMatches}, owned={ownedMatches}, viewable={viewableMatches}.");
+                }
+            }
+            finally { XCloseDisplay(display); }
+        }
+        private static string? Title(nint display, nuint window, nuint atom)
+        {
+            if (atom != 0 && XGetWindowProperty(display, window, atom, 0, 256, 0, 0, out _, out int format,
+                out nuint count, out _, out nint data) == 0)
+            {
+                try
+                {
+                    if (data != 0 && format == 8 && count is > 0 and <= 1024)
+                    {
+                        byte[] bytes = new byte[(int)count];
+                        Marshal.Copy(data, bytes, 0, bytes.Length);
+                        return Encoding.UTF8.GetString(bytes).TrimEnd('\0');
+                    }
+                }
+                finally { if (data != 0) XFree(data); }
+            }
+            if (XFetchName(display, window, out nint text) == 0 || text == 0) return null;
+            try { return Marshal.PtrToStringUTF8(text); }
+            finally { XFree(text); }
+        }
+        private static int WindowPid(nint display, nuint window, nuint atom)
+        {
+            if (atom == 0 || XGetWindowProperty(display, window, atom, 0, 1, 0, 0, out _, out int format,
+                out nuint count, out _, out nint data) != 0) return -1;
+            try { return data != 0 && format == 32 && count == 1 ? Marshal.ReadInt32(data) : -1; }
+            finally { if (data != 0) XFree(data); }
+        }
+        // Xlib ABI on the qualified Linux x64 hosted runner.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct XWindowAttributes
+        {
+            public int X, Y, Width, Height, BorderWidth, Depth;
+            public nint Visual;
+            public nuint Root;
+            public int Class, BitGravity, WinGravity, BackingStore;
+            public nuint BackingPlanes, BackingPixel;
+            public int SaveUnder;
+            public nuint Colormap;
+            public int MapInstalled, MapState;
+            public nint AllEventMasks, YourEventMask, DoNotPropagateMask;
+            public int OverrideRedirect;
+            public nint Screen;
+        }
+        [DllImport("libX11.so.6")] private static extern int XGetWindowAttributes(nint display, nuint window, out XWindowAttributes attributes);
+        [DllImport("libX11.so.6")] private static extern int XSetInputFocus(nint display, nuint focus, int revertTo, nuint time);
+        [DllImport("libX11.so.6")] private static extern nint XOpenDisplay(string? display);
+        [DllImport("libX11.so.6")] private static extern int XCloseDisplay(nint display);
+        [DllImport("libX11.so.6")] private static extern nuint XDefaultRootWindow(nint display);
+        [DllImport("libX11.so.6")] private static extern nuint XInternAtom(nint display, string name, int onlyIfExists);
+        [DllImport("libX11.so.6")] private static extern int XGetInputFocus(nint display, out nuint focus, out int revertTo);
+        [DllImport("libX11.so.6")] private static extern int XGetTransientForHint(nint display, nuint window, out nuint transient);
+        [DllImport("libX11.so.6")] private static extern int XQueryTree(nint display, nuint window, out nuint root, out nuint parent, out nint children, out uint childCount);
+        [DllImport("libX11.so.6")] private static extern int XGetWindowProperty(nint display, nuint window, nuint property, nint offset,
+            nint length, int delete, nuint requestedType, out nuint actualType, out int format, out nuint count, out nuint remaining, out nint data);
+        [DllImport("libX11.so.6")] private static extern int XFetchName(nint display, nuint window, out nint name);
+        [DllImport("libX11.so.6")] private static extern int XFree(nint data);
+        [DllImport("libX11.so.6")] private static extern nuint XStringToKeysym(string name);
+        [DllImport("libX11.so.6")] private static extern byte XKeysymToKeycode(nint display, nuint keysym);
+        [DllImport("libX11.so.6")] private static extern int XSync(nint display, int discard);
+        [DllImport("libXtst.so.6")] private static extern int XTestFakeKeyEvent(nint display, uint keycode, int press, nuint delay);
+    }
+
     private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
         => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
             fixture.Identity.DeploymentId, fixture.VolumeId, fixture.Pin, fixture.RelativePath,
@@ -359,6 +506,50 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             await WaitAsync("main connect", () => model!.InitializeCommand.ExecutionTask?.IsCompletedSuccessfully == true
                 && model.HasUsers);
             await LoginAndOpenOwnerAsync();
+            if (mixed && !dense && !riskBoundaries && !riskRandom
+                && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_LEGACY_NATIVE_PASSWORD") is null
+                && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_RISK_PINNED_READ") != "1"
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted")
+            {
+                // Hosted Xvfb only: confirm the native OS dialog and direct
+                // parent/process before sending a real Esc key. No injected
+                // storage provider, no real user display, no mount mutation.
+                Assert.Equal(32, await MountpointAsync(mount.FullName));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(mount.FullName));
+                string? beforeStatus = null, beforeMountStatus = null;
+                nuint ownerHandle = 0;
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
+                    window.FindControl<TextBox>("LinuxMountFolder")!.Text = mount.FullName;
+                    beforeStatus = window.FindControl<TextBlock>("Status")!.Text;
+                    beforeMountStatus = window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text;
+                    Assert.True(window.StorageProvider.CanPickFolder);
+                    var handle = window.TryGetPlatformHandle();
+                    Assert.NotNull(handle);
+                    Assert.NotEqual(IntPtr.Zero, handle!.Handle);
+                    ownerHandle = unchecked((nuint)handle.Handle.ToInt64());
+                });
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() => Invoke(window!, "PickLinuxMountFolder"));
+                    await WaitAsync("actual folder picker busy", () => !window!.FindControl<StackPanel>("Panel")!.IsEnabled);
+                    await HostedLinuxFolderPicker.CancelFocusedAsync(ownerHandle, fixture.Stop);
+                    await WaitAsync("actual folder picker canceled", () => window!.FindControl<StackPanel>("Panel")!.IsEnabled);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(mount.FullName, window!.FindControl<TextBox>("LinuxMountFolder")!.Text);
+                        Assert.Equal(fixture.VolumeId, window.FindControl<ListBox>("VolumeIds")!.SelectedItem);
+                        Assert.Equal(beforeStatus, window.FindControl<TextBlock>("Status")!.Text);
+                        Assert.Equal(beforeMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.True(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                    });
+                    Assert.Equal(32, await MountpointAsync(mount.FullName));
+                    Assert.Empty(Directory.EnumerateFileSystemEntries(mount.FullName));
+                }
+                Console.WriteLine("V8_R280_LINUX_REAL_FOLDER_PICKER_CANCEL TWICE SAME_PATH NO_MOUNT RETRY_READY");
+            }
             string local = Path.Combine(mount.FullName, fixture.RelativePath);
             for (int iteration = 0; iteration < 3; iteration++)
             {
