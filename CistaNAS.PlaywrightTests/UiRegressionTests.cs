@@ -72,9 +72,12 @@ public class UiRegressionTests(PlaywrightWebAppFixture fixture)
         await Assertions.Expect(page.Locator(".alert-danger")).ToContainTextAsync("60 秒待ってから再試行");
         Assert.Equal(1, Volatile.Read(ref attempts));
         Assert.EndsWith("/login", page.Url, StringComparison.Ordinal);
-        // A later user action, not an automatic credential replay, can recover
-        // against the real fixture after the imposed test response is removed.
+        // Failed authentication clears the password field. Recovery requires
+        // the user's explicit re-entry, not an automatic credential replay.
+        await Assertions.Expect(password).ToHaveValueAsync("");
         await page.UnrouteAsync("**/api/v1/auth/login");
+        await password.FillAsync(PlaywrightWebAppFixture.Password);
+        await password.PressAsync("Tab");
         await login.ClickAsync();
         await page.WaitForURLAsync("**/volumes", new PageWaitForURLOptions { Timeout = 20000 });
         Assert.Equal(1, Volatile.Read(ref attempts));
