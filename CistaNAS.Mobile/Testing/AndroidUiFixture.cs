@@ -281,7 +281,7 @@ internal sealed class AndroidUiFixture
                     && mixed.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")
                     && root.GetVisualDescendants().OfType<ListBox>().Any(x => x.Name == "VolumesList" && x.IsEffectivelyVisible)
                     && root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed")
-                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."))
+                    && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "V8 で作成（既定）"))
                     && root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）")), ct);
                 Log("ANDROID_OWNER_MIXED_PG_V8_DEFAULT_V7_VISIBLE");
             }
@@ -343,7 +343,7 @@ internal sealed class AndroidUiFixture
                 await VerifyOwnerHomeAsync();
             }
             stage = "owner-pin";
-            await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
+            await ClickAsync(root, IsMixedPg ? "V8 で作成（既定）" : "V8 所有ボリューム", ct);
             await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel { Available: true, IsBusy: false }, ct);
             var vm = (V8OwnerVolumesViewModel)services.Navigation.Current!;
             if (vm.IsReadOnly || ((IsStrictPg || IsMixedPg) ? vm.IsControlReadOnly || !vm.UsesSignedCreation : !vm.IsControlReadOnly))
@@ -513,7 +513,7 @@ internal sealed class AndroidUiFixture
                 }
                 await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
                 if (IsMixedPg) { stage = "mixed-relogin-home"; await VerifyOwnerHomeAsync(); }
-                await ClickAsync(root, IsMixedPg ? "作成..." : "V8 所有ボリューム", ct);
+                await ClickAsync(root, IsMixedPg ? "V8 で作成（既定）" : "V8 所有ボリューム", ct);
                 await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel
                     { Available: true, IsBusy: false, UsesSignedCreation: true, IsControlReadOnly: false, IsReadOnly: false }, ct);
                 var reopened = (V8OwnerVolumesViewModel)services.Navigation.Current!;
@@ -561,7 +561,7 @@ internal sealed class AndroidUiFixture
                     {
                         var list = root.GetVisualDescendants().OfType<ListBox>().FirstOrDefault(x => x.Name == "VolumesList");
                         bool oldText = root.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == "group__qa-old-v7-mixed");
-                        bool create = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "作成..."));
+                        bool create = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && x.IsEffectivelyEnabled && Equals(x.Content, "V8 で作成（既定）"));
                         bool legacy = root.GetVisualDescendants().OfType<Button>().Any(x => x.IsEffectivelyVisible && Equals(x.Content, "旧方式で作成（任意）"));
                         Log($"ANDROID_OWNER_MIXED_DIAGNOSTICS NAV=VOLUMES BUSY={home.IsBusy} ERROR={home.Error is not null} PROFILE={home.V8CreationProfileResolved} DEFAULT={home.IsV8DefaultCreation} OWNER={home.HasV8OwnerVolumes} TOTAL={home.Volumes.Count} LEGACY_MODEL={home.Volumes.Any(v => v.Name == "group__qa-old-v7-mixed")} LIST_VISIBLE={list?.IsEffectivelyVisible == true} LIST_WIDTH={list?.Bounds.Width ?? 0:F0} LIST_HEIGHT={list?.Bounds.Height ?? 0:F0} LEGACY_TEXT={oldText} CREATE={create} LEGACY_BUTTON={legacy}");
                     }
