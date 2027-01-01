@@ -65,7 +65,7 @@ internal static class V8StoppedControlPlaneVerifier
             Owners = s.AllowedOwners.Count, Links = s.Volumes.Count,
         }).Take(MaxSlots + 1).ToArrayAsync(stop);
         if (slots.Length > MaxSlots || slots.Any(s => s.DeploymentId != deployment || s.SlotId == Guid.Empty
-            || s.PolicyGeneration != 1 || s.MaxVolumes is < 1 or > 1024 || s.VolumeCount < 0 || s.VolumeCount > s.MaxVolumes
+            || s.PolicyGeneration < 1 || s.MaxVolumes is < 1 or > 1024 || s.VolumeCount < 0 || s.VolumeCount > s.MaxVolumes
             || s.Owners is < 0 or > 64 || s.Links < 0 || s.Links > cuts.Length)
             || slots.Sum(s => (long)s.Links) > MaxLinks)
             throw new InvalidDataException("The stopped V8 slot registry has an invalid bound or shape.");

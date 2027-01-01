@@ -140,12 +140,16 @@ public sealed class V8StandardLocalOrdinaryProgramTests
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true);
 
     [V8StandardLocalOrdinaryProgramFact]
+    public Task OrdinaryUnusedReceiverSlotEditSurvivesIndependentBackupsAndRestarts()
+        => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, slotEdit: true);
+
+    [V8StandardLocalOrdinaryProgramFact]
     public Task OrdinaryStandardVaultRequiresConsentAcrossIndependentBackupsAndRestarts()
         => VerifyAsync(namespaceMutations: false, v7Group: true, recipientControl: true, vaultControl: true);
 
     private static async Task VerifyAsync(bool namespaceMutations, bool createSecondVolume = false, bool v7Group = false,
         bool raceCreation = false, bool actualFirstSetup = false, bool interruptMixedBackup = false,
-        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false, bool vaultControl = false)
+        bool failLegacyDestination = false, bool doubleRestore = false, bool lowBudgetGuard = false, bool accountRotation = false, bool blockedRotation = false, bool logAudit = false, bool v8StoreOutage = false, bool legacyMissingChunk = false, string legacyCorruption = "missing", bool activeBackupGuard = false, bool recipientControl = false, bool vaultControl = false, bool slotEdit = false)
     {
         string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
         Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
@@ -721,14 +725,60 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                                 var draftSlot = workspace.PrepareCreate([verifiedOwner], 1, slotSecret, recipientPhrase, ct);
                                 recipientSlot = draftSlot.SlotId;
                                 Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(draftSlot, ct));
+                                if (slotEdit)
+                                {
+                                    var original = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    var prepared = await workspace.PrepareUpdateAsync(recipientSlot, [verifiedOwner], 2, recipientPhrase, ct);
+                                    Assert.Equal(2, prepared.Generation);
+                                    // Raw ordinary HTTPS checks deliberately do not rely on client-side signature checks.
+                                    using var raw = new HttpClient(Trust()) { BaseAddress = origin };
+                                    string updatePath = $"/api/v8/receiver-slots/{recipientSlot:D}";
+                                    raw.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                                    using (var foreignEdit = await raw.PutAsJsonAsync(updatePath, prepared.Update, ct))
+                                        Assert.Equal(HttpStatusCode.BadRequest, foreignEdit.StatusCode);
+                                    raw.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", recipientToken);
+                                    var forged = prepared.Update.Registration.PolicySignature.ToArray();
+                                    forged[0] ^= 1;
+                                    using (var invalidSignature = await raw.PutAsJsonAsync(updatePath,
+                                        prepared.Update with { Registration = prepared.Update.Registration with { PolicySignature = forged } }, ct))
+                                        Assert.Equal(HttpStatusCode.Conflict, invalidSignature.StatusCode);
+                                    var wrongDigest = prepared.Update.ExpectedPolicySha256.ToArray();
+                                    wrongDigest[0] ^= 1;
+                                    using (var invalidDigest = await raw.PutAsJsonAsync(updatePath,
+                                        prepared.Update with { ExpectedPolicySha256 = wrongDigest }, ct))
+                                        Assert.Equal(HttpStatusCode.Conflict, invalidDigest.StatusCode);
+                                    var unchanged = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    Assert.Equal(original.PolicySignature, unchanged.PolicySignature);
+                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(original.Policy), V8SlotSignatures.GetPolicyDigest(unchanged.Policy));
+                                    Assert.True(await workspace.SubmitUpdateAsync(prepared, ct));
+                                    Assert.False(await workspace.SubmitUpdateAsync(prepared, ct)); // exact stale CAS
+                                    var edited = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    Assert.Equal(2, edited.Policy.Generation);
+                                    Assert.Equal(2, edited.Policy.MaxVolumes);
+                                    Assert.Equal(original.SlotEncryptionPublicKey, edited.SlotEncryptionPublicKey);
+                                    Assert.Equal(original.Policy.DerivationSalt, edited.Policy.DerivationSalt);
+                                    Assert.Equal(original.Policy.DerivationVersion, edited.Policy.DerivationVersion);
+                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_UNUSED CAS_STALE_REFUSED KEM_KEY_UNCHANGED");
+                                }
                                 var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
                                     await client.ReadShareTargetAsync(session, recipientSlot, recipientPin, ct));
                                 var delivery = client.PreparePasswordOwnerDelivery(session, volume, ownVolume, target, password, phrase, ct);
                                 Assert.Equal(V8OwnerDeliveryResult.Shared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
                                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, ct));
+                                if (slotEdit)
+                                {
+                                    var before = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    var later = await workspace.PrepareUpdateAsync(recipientSlot, [verifiedOwner], 3, recipientPhrase, ct);
+                                    Assert.False(await workspace.SubmitUpdateAsync(later, ct)); // active grant must not become orphaned
+                                    var after = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(recipientSlot, ct));
+                                    Assert.Equal(V8SlotSignatures.GetPolicyDigest(before.Policy), V8SlotSignatures.GetPolicyDigest(after.Policy));
+                                    Assert.Equal(before.PolicySignature, after.PolicySignature);
+                                    Console.WriteLine("V8_STANDARD_SLOT_EDIT_ACTIVE_REFUSED POLICY_UNCHANGED");
+                                }
                             }
                             var registered = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(recipientSession, recipientSlot, ct));
-                            var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, 1,
+                            Assert.Equal(slotEdit ? 2 : 1, registered.Policy.Generation);
+                            var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, registered.Policy.Generation,
                                 V8SlotSignatures.GetPolicyDigest(registered.Policy));
                             var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
                                 await receiver.ReadReceivedKeyAsync(recipientSession, shareScope, registered, pin, ct));
@@ -1301,12 +1351,13 @@ public sealed class V8StandardLocalOrdinaryProgramTests
                     Assert.Equal(recipientEnrollment!.Card.Fingerprint, recoveredIdentity.Card.Fingerprint);
                     var registry = new V8VolumeSlotRegistry(restored);
                     var registered = Assert.IsType<V8ReceiverSlotRegistration>(await registry.ReadOwnAsync(otherOwner, deployment, recipientSlot, ct));
+                    Assert.Equal(slotEdit ? 2 : 1, registered.Policy.Generation);
                     byte[]? envelope = await registry.ReadEnvelopeAsync(deployment, otherOwner, recipientSlot, volume, 1, ct);
                     if (phase == 3) Assert.Null(envelope);
                     else
                     {
                         var attachment = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(Assert.IsType<byte[]>(envelope)));
-                        var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, 1,
+                        var shareScope = new V8SlotGroupKeyScope(deployment, recipientSlot, volume, owner, 1, registered.Policy.Generation,
                             V8SlotSignatures.GetPolicyDigest(registered.Policy));
                         byte[] recoveredGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, shareScope, registered.Policy,
                             registered.PolicySignature, new(otherOwner, recoveredIdentity.Card.Fingerprint), recoveredIdentity.Card.SigningPublicKey,

@@ -7,3 +7,5 @@ public sealed record V8ReceiverSlotRegistration(V8SlotPolicy Policy, byte[] Poli
 public sealed record V8ReceiverSlotSummary(Guid SlotId, int MaxVolumes, int ActiveVolumes);
 
 public sealed record V8ReceiverSlotPage(IReadOnlyList<V8ReceiverSlotSummary> Slots, int? NextOffset);
+
+public sealed record V8ReceiverSlotUpdate(int ExpectedGeneration, byte[] ExpectedPolicySha256, V8ReceiverSlotRegistration Registration);

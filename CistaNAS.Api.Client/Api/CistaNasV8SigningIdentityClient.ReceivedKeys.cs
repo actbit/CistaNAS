@@ -35,14 +35,14 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(expected);
         ArgumentNullException.ThrowIfNull(trustedOwner);
         if (expected.DeploymentId != scope.DeploymentId || expected.SlotId == Guid.Empty || expected.VolumeId == Guid.Empty
-            || expected.KeyEpoch < 1 || expected.PolicyGeneration != 1 || expected.PolicySha256?.Length != 32
+            || expected.KeyEpoch < 1 || expected.PolicyGeneration < 1 || expected.PolicySha256?.Length != 32
             || !ValidReceiverPin(trustedOwner.UserId, trustedOwner.Fingerprint)
             || !string.Equals(trustedOwner.UserId, expected.OwnerId, StringComparison.Ordinal))
             throw new ArgumentException("Expected V8 receiver, volume and owner scope are required.", nameof(expected));
         expected = expected with { PolicySha256 = expected.PolicySha256.ToArray() };
         var slot = CaptureReceiverSlot(currentReceiverSlot);
         RequireVerifiedSlot(slot, scope, expected.SlotId);
-        if (!slot.Policy.Owners.Any(o => string.Equals(o.UserId, trustedOwner.UserId, StringComparison.Ordinal)
+        if (slot.Policy.Generation != expected.PolicyGeneration || !slot.Policy.Owners.Any(o => string.Equals(o.UserId, trustedOwner.UserId, StringComparison.Ordinal)
                 && string.Equals(o.Fingerprint, trustedOwner.Fingerprint, StringComparison.OrdinalIgnoreCase))
             || !CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(slot.Policy), expected.PolicySha256))
             throw new InvalidDataException("The signed V8 receiver slot does not authorize the expected owner.");
