@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Automation.Peers;
@@ -132,6 +133,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private static async Task UseWindowsStockPgGuiAsync(GuiMountFixture fixture, X509Certificate2 ca, bool mixed, bool riskBoundaries, bool riskRandom)
     {
+        bool auditProfile = mixed && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R272_PROFILE_AUDIT") == "1";
+        if (auditProfile)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted");
+            string isolatedTemp = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_R272_TEMP_ROOT") ?? "";
+            Assert.True(Path.IsPathFullyQualified(isolatedTemp) && Directory.Exists(isolatedTemp)
+                && Path.TrimEndingDirectorySeparator(Path.GetFullPath(isolatedTemp))
+                    .Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), StringComparison.OrdinalIgnoreCase));
+            AuditAppProfile(expectSaved: false);
+        }
         // Refuse every already-assigned drive, including not-ready and protected
         // drives. Only an otherwise unused T-Z drive can be touched.
         var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -347,6 +359,33 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await WaitDetachedAsync(fixture.Stop);
                 Console.WriteLine(mixed ? $"V8_MIXED_WINDOWS_NATIVE_DETACHED {iteration}" : $"V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED {iteration}");
             }
+            if (auditProfile)
+            {
+                // Use the real MainWindow settings action after normal login,
+                // signed owner mount, ordinary writes, detach and logout.
+                PreviewSettingsWindow? preferences = null;
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    var action = main!.GetVisualDescendants().OfType<Button>().First(b => b.IsEffectivelyVisible
+                        && b.IsEffectivelyEnabled && Equals(b.Content, "RAMプレビュー設定"));
+                    new ButtonAutomationPeer(action).Invoke();
+                });
+                await WaitAsync("native profile settings dialog", () =>
+                    (preferences = main!.OwnedWindows.OfType<PreviewSettingsWindow>().SingleOrDefault())?.IsVisible == true);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    var boxes = preferences!.GetVisualDescendants().OfType<TextBox>().ToArray();
+                    Assert.Equal(4, boxes.Length);
+                    boxes[0].Text = "18"; boxes[1].Text = "64"; boxes[2].Text = "512"; boxes[3].Text = "128";
+                    var save = preferences.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "保存"));
+                    new ButtonAutomationPeer(save).Invoke();
+                });
+                await WaitAsync("native numeric settings saved", () => preferences!.GetVisualDescendants().OfType<TextBlock>()
+                    .Any(b => b.Text == "保存しました。次のプレビューから適用します。"));
+                await Dispatcher.UIThread.InvokeAsync(() => preferences!.Close());
+                AuditAppProfile(expectSaved: true);
+                Console.WriteLine("V8_R272_WINDOWS_APP_PROFILE_NUMERIC_ONLY POST_LOGIN_SIGNED_MOUNT_LOGOUT NO_OTHER_APP_FILES");
+            }
             Console.WriteLine(mixed ? "V8_MIXED_WINDOWS_DOKAN_G1_G2_G3" : "V8_PG_NORMAL_GUI_WINDOWS_DOKAN_STRICT");
         }
         finally
@@ -361,6 +400,46 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await WaitDetachedAsync(cleanup.Token);
             }
             finally { uiDone.Cancel(); }
+        }
+
+        static void AuditAppProfile(bool expectSaved)
+        {
+            // Only the product-owned profile directories of the dedicated
+            // GitHub-hosted Windows user, never a real user's profile.
+            string roaming = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CistaNAS");
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CistaNAS");
+            Assert.True(Path.IsPathFullyQualified(roaming) && Path.IsPathFullyQualified(local)
+                && !roaming.Equals(local, StringComparison.OrdinalIgnoreCase));
+            static string[] Files(string root)
+            {
+                if (!Directory.Exists(root)) return [];
+                Assert.False((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0);
+                Assert.False(Directory.EnumerateDirectories(root, "*", SearchOption.TopDirectoryOnly).Any(),
+                    "Unexpected app-owned profile directory.");
+                string[] files = Directory.GetFiles(root, "*", SearchOption.TopDirectoryOnly);
+                Assert.False(files.Any(f => (File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0),
+                    "Unexpected app-owned profile reparse point.");
+                return files;
+            }
+            Assert.Equal(0, Files(roaming).Length);
+            string[] localFiles = Files(local);
+            if (expectSaved) Assert.Equal(1, localFiles.Length);
+            Assert.True(localFiles.All(f => Path.GetFileName(f) == "preview-limits.json"),
+                "Unexpected app-owned profile file.");
+            if (localFiles.Length == 0) return;
+            Assert.Equal(1, localFiles.Length);
+            Assert.InRange(new FileInfo(localFiles[0]).Length, 1L, 1024L);
+            using var document = JsonDocument.Parse(File.ReadAllText(localFiles[0]));
+            var json = document.RootElement;
+            string[] numbers = ["ImageFileMiB", "ImageDecodedMiB", "TextKiB", "TotalMiB"];
+            Assert.All(numbers, k => Assert.True(json.TryGetProperty(k, out var v) && v.TryGetInt32(out _)));
+            Assert.All(json.EnumerateObject(), p => Assert.True(numbers.Contains(p.Name, StringComparer.Ordinal)
+                || p.Name == "IsValid" && p.Value.ValueKind == JsonValueKind.True));
+            Assert.InRange(json.EnumerateObject().Count(), 4, 5);
+            var limits = Assert.IsType<CistaNAS.Shared.Media.BufferedPreviewLimits>(
+                JsonSerializer.Deserialize<CistaNAS.Shared.Media.BufferedPreviewLimits>(json.GetRawText()));
+            Assert.True(limits.IsValid);
+            if (expectSaved) Assert.Equal(new CistaNAS.Shared.Media.BufferedPreviewLimits(18, 64, 512, 128), limits);
         }
 
         // Only the isolated generated CA is trusted; standard TLS hostname
