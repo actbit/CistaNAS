@@ -3983,8 +3983,12 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
     }
 
+    internal Task VerifyRestoredClaimRefusesBeforeListenAsync(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
+        => RunAsync(true, cuts, (_, _, _, _, _) => throw new InvalidOperationException("Restored claim unexpectedly served."),
+            expectedStartupRefusal: "The matching closed PostgreSQL V8 writer admission was refused.");
+
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null, bool expectedCrash = false, Action<Process>? hostStarted = null)
+        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null, bool expectedCrash = false, Action<Process>? hostStarted = null, string? expectedStartupRefusal = null)
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
@@ -4184,6 +4188,19 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         hostStarted?.Invoke(host);
         try
         {
+            if (expectedStartupRefusal is not null)
+            {
+                var exited = host.WaitForExitAsync(ct);
+                await Task.WhenAny(exited, ready.Task).WaitAsync(ct);
+                Assert.False(ready.Task.IsCompletedSuccessfully);
+                await exited;
+                host.WaitForExit(); // Drain asynchronous output before checking refusal.
+                _ = ready.Task.Exception;
+                Assert.NotEqual(0, host.ExitCode);
+                Assert.DoesNotContain(lines, line => line.Contains("Now listening on:", StringComparison.Ordinal));
+                Assert.Contains(lines, line => line.Contains(expectedStartupRefusal, StringComparison.Ordinal));
+                return;
+            }
             await ready.Task.WaitAsync(ct);
             HttpClientHandler Trust() => new() { AllowAutoRedirect = false,
                 ServerCertificateCustomValidationCallback = (_, c, _, _) => c is not null && c.GetCertHashString(HashAlgorithmName.SHA256) == sha };

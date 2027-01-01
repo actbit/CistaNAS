@@ -1745,6 +1745,98 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 mixed: mixed with { Retained = actualLegacy }));
                         }
                         Console.WriteLine("V8_MIXED_STOCK_JOINT_RESTORE V7_V8_FULL_BYTES EXACT_ACTIVE_CLOSE");
+                        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PG_R139_RESTORE_AUTH") == "1")
+                        {
+                            // Native isolated fixture only. Capture a fresh closed
+                            // source, not its earlier active-claim backup. Keep
+                            // all claims and both sets of data intact.
+                            Assert.NotNull(nativeConnection);
+                            var sourceClosed = Assert.IsType<(V8PostgreSqlWriterAdmission.State State, bool Matches)>(
+                                await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed));
+                            Assert.True(sourceClosed.Matches); Assert.Null(sourceClosed.State.WriterId);
+                            string sourceLogicalBefore = await V8PostgreSqlLogicalCut.ComputeAsync(candidate);
+                            string sourceLegacyBefore = await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate);
+                            var sourceV8Before = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes);
+                            var sourceLegacyObjectsBefore = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes);
+                            await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName("mixed_r139_retained"));
+                            await using var retainedDb = Open("mixed_r139_retained");
+                            string retainedPair = Path.Combine(root.FullName, "mixed-r139-closed-retained");
+                            Assert.Equal(0, await RunCapture(retainedPair, retainedDb, true, false));
+                            var retainedV8 = new LocalStorageProvider(Path.Combine(retainedPair, V8QuiescedLocalPair.ObjectsDirectory));
+                            var r139RetainedLegacy = new LocalStorageProvider(Path.Combine(retainedPair, "legacy-objects"));
+                            string dumpPath = Path.Combine(retainedPair, V8QuiescedPostgreSqlPair.DumpFile);
+                            byte[] dumpSha;
+                            await using (var r139DumpStream = File.OpenRead(dumpPath)) dumpSha = await SHA256.HashDataAsync(r139DumpStream);
+                            await using var inputDump = File.OpenRead(dumpPath);
+                            await using var restoredCandidate = await RestoreMulti(inputDump, "mixed_r139_candidate", default);
+                            await V8PostgreSqlWriterAdmission.RequireIndependentDatabaseAsync(candidate, restoredCandidate, default);
+                            await V8PostgreSqlWriterAdmission.RequireIndependentDatabaseAsync(retainedDb, restoredCandidate, default);
+                            Assert.Equal(sourceLogicalBefore, await V8PostgreSqlLogicalCut.ComputeAsync(restoredCandidate));
+                            Assert.Equal(sourceLegacyBefore, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(restoredCandidate));
+                            string restoredV8Bucket = "qa-mixed-v8-" + Guid.NewGuid().ToString("N");
+                            string restoredLegacyBucket = "qa-mixed-v7-" + Guid.NewGuid().ToString("N");
+                            using (var sdk = new AmazonS3Client(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!,
+                                Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!, new AmazonS3Config
+                                { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true }))
+                            {
+                                await sdk.PutBucketAsync(restoredV8Bucket, default);
+                                await sdk.PutBucketAsync(restoredLegacyBucket, default);
+                            }
+                            await using var restoredV8 = OpenMultiSeaweedFixture("-r139-restored", false, restoredV8Bucket);
+                            await using var restoredLegacy = OpenMultiSeaweedFixture("-r139-restored", false, restoredLegacyBucket);
+                            var restoredMixed = new V8MixedLegacyStorageSet(restoredLegacy, r139RetainedLegacy, legacyBudget);
+                            foreach (var (source, dest) in new (IStorageProvider Source, S3StorageProvider Dest)[]
+                                { (retainedV8, restoredV8), (r139RetainedLegacy, restoredLegacy) })
+                            {
+                                Assert.Empty(await dest.ListAsync(null));
+                                await dest.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                                foreach (string key in await source.ListAsync(null))
+                                {
+                                    byte[] bytes = Assert.IsType<byte[]>(await source.ReadAsync(key));
+                                    using var data = new MemoryStream(bytes, writable: false);
+                                    Assert.True(await dest.TryCreateImmutableAsync(key, data));
+                                }
+                            }
+                            foreach (var cut in actualCuts)
+                            {
+                                var retainedReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(retainedDb, retainedV8,
+                                    cut.Expected, cut.IndependentlyPinnedOwner, default, budget);
+                                Assert.Equal(retainedReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredCandidate, restoredV8,
+                                    cut.Expected, cut.IndependentlyPinnedOwner, default, budget));
+                            }
+                            var restoredLegacyBefore = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredLegacy, legacyBudget.MaxCiphertextBytes);
+                            var restoredV8Before = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredV8, budget.MaxCiphertextBytes);
+                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(r139RetainedLegacy, legacyBudget.MaxCiphertextBytes), restoredLegacyBefore);
+                            Assert.Equal(await V8MixedLegacyCutVerifier.ComputeObjectsAsync(retainedV8, budget.MaxCiphertextBytes), restoredV8Before);
+                            var copied = Assert.IsType<(V8PostgreSqlWriterAdmission.State State, bool Matches)>(
+                                await V8PostgreSqlWriterAdmission.InspectStoppedAsync(restoredCandidate, restoredV8, default, restoredMixed));
+                            Assert.Equal(sourceClosed.State, copied.State); Assert.False(copied.Matches);
+                            var refusal = await Assert.ThrowsAsync<InvalidDataException>(() => V8PostgreSqlWriterAdmission.PrepareStoppedAsync(
+                                retainedDb, retainedV8, restoredCandidate, restoredV8, actualCuts, true, budget,
+                                explicitlyQualifyCompatibleS3: true, requireSignedVolumeCreationProofs: true, mixed: restoredMixed));
+                            Assert.Equal("Existing or copied writer admission requires explicit recovery.", refusal.Message);
+                            string runtimeRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "r139-independent-runtime")).FullName;
+                            using var restoredProtocol = new V8MixedStockProtocolQualification(
+                                Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!, runtimeRoot, restoredCandidate, deployment,
+                                "paired-multi/" + deployment.ToString("N") + "-r139-restored", restoredLegacyBucket,
+                                restoredV8Bucket, owner, stockLoginPassword);
+                            await restoredProtocol.VerifyRestoredClaimRefusesBeforeListenAsync(actualCuts);
+                            Assert.Equal(sourceClosed, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed));
+                            Assert.Equal(copied, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(restoredCandidate, restoredV8, default, restoredMixed));
+                            Assert.Null(await V8WriterStorageAdmission.ReadAsync(restoredV8, default));
+                            Assert.Null(await V8WriterStorageAdmission.ReadAsync(restoredLegacy, default));
+                            Assert.Equal(sourceLogicalBefore, await V8PostgreSqlLogicalCut.ComputeAsync(candidate));
+                            Assert.Equal(sourceLegacyBefore, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(candidate));
+                            Assert.Equal(sourceLogicalBefore, await V8PostgreSqlLogicalCut.ComputeAsync(restoredCandidate));
+                            Assert.Equal(sourceLegacyBefore, await V8PostgreSqlLogicalCut.ComputeLegacyAsync(restoredCandidate));
+                            Assert.Equal(sourceV8Before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveV8, budget.MaxCiphertextBytes));
+                            Assert.Equal(sourceLegacyObjectsBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(liveLegacy, legacyBudget.MaxCiphertextBytes));
+                            Assert.Equal(restoredV8Before, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredV8, budget.MaxCiphertextBytes));
+                            Assert.Equal(restoredLegacyBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredLegacy, legacyBudget.MaxCiphertextBytes));
+                            await using (var r139DumpStream = File.OpenRead(dumpPath)) Assert.Equal(dumpSha, await SHA256.HashDataAsync(r139DumpStream));
+                            Console.WriteLine("V8_R139_PG_INDEPENDENT_CLOSED_RESTORE EXACT_PAIRED_DATA COPIED_CLAIM_PREPARE_REFUSED ORDINARY_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
+                        }
+
 
                         if (V8MixedStockProtocolQualification.CommitCrashRequested)
                         {
