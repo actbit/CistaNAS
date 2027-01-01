@@ -291,7 +291,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode is 14 or 15 or 17 or 18 or 19 or 20)
             && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 17 or 18 or 19 or 20) && IsScopedExistingControlMutation(method, path))
             && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13 or 15 or 18 or 20) && IsScopedSignedVolumeCreation(method, path))
-            && !((servingMode is 7 or 8 or 11 or 13 or 19 or 20) && IsScopedVaultMutation(method, path)))
+            && !((servingMode is 7 or 8 or 11 or 13 or 19 or 20) && IsScopedVaultMutation(method, path))
+            && !((servingMode is 17 or 18 or 19 or 20) && IsScopedStandardReceiverSlotUpdate(method, path)))
             throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
@@ -324,6 +325,15 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         if (method != HttpMethod.Put || !path.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
         string[] parts = path[OwnerVolumesPath.Length..].Split('/');
         return parts.Length == 2 && parts[1] == "signed-creation" && Guid.TryParseExact(parts[0], "D", out var id) && id != Guid.Empty;
+    }
+
+    // StandardLocal alone exposes the signed unused-slot update route. No
+    // extra segments, query, arbitrary control mutation or older writer mode.
+    private static bool IsScopedStandardReceiverSlotUpdate(HttpMethod method, string path)
+    {
+        if (method != HttpMethod.Put || !path.StartsWith(ReceiverSlotsPath + "/", StringComparison.Ordinal)) return false;
+        string target = path[(ReceiverSlotsPath.Length + 1)..];
+        return target.Length == 36 && Guid.TryParseExact(target, "D", out var slot) && slot != Guid.Empty;
     }
 
     private static bool IsScopedExistingControlMutation(HttpMethod method, string path)
