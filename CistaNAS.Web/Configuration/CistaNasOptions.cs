@@ -96,13 +96,31 @@ public sealed class V8Options
 
 public sealed class V8StandardLocalOptions
 {
-    // Independent pins are authority input, not a test-mode flag. They must
-    // cover every existing standard V8 volume before ordinary writes start.
+    // Independent pins are authority input, not a test-mode flag. Previously
+    // admitted extensions must match an existing independent owner and the exact
+    // closed signed cut; a new owner's enrollment never establishes a pin.
     public List<V8StandardLocalOwnerPin> VolumePins { get; set; } = [];
     public string? BackupRoot { get; set; }
+    // Additional signed volumes require explicit verification headroom for the
+    // planned retained ceilings. Insufficient headroom disables creation.
     public long? VerificationMaxCiphertextBytes { get; set; }
     public int VerificationTimeoutSeconds { get; set; } = 60;
+    public V8StandardLocalFirstSetupOptions FirstSetup { get; set; } = new();
 }
+
+public sealed class V8StandardLocalFirstSetupOptions
+{
+    public bool Enabled { get; set; }
+    public bool ConfirmNewLocations { get; set; }
+    public bool PreviousWritersStopped { get; set; }
+    public int LoopbackPort { get; set; }
+    public string CertificatePath { get; set; } = "";
+    public string? CertificatePassword { get; set; }
+    // Empty in account setup, then independently confirmed before first creation.
+    public string OwnerId { get; set; } = "";
+    public string OwnerFingerprint { get; set; } = "";
+}
+
 public sealed class V8StandardLocalOwnerPin
 {
     public Guid VolumeId { get; set; }

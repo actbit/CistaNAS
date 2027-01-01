@@ -81,6 +81,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM' -Quiet)) { throw 'Native normal V8 file UI evidence missing.' }
           if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 REMOVED_SCOPE_DENIED' -Quiet)) { throw 'Native normal V8 independent restore evidence missing.' }
+      - name: Verify native Windows V8 first setup and independent normal write restore
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:RUNNER_TEMP "native-first-setup-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'Refusing to reuse a native first setup fixture.' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $program = (Resolve-Path 'CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll').Path
+          $hook = (Resolve-Path 'CistaNAS.StorageTests/bin/Release/net10.0/CistaNAS.StorageTests.dll').Path
+          $log = Join-Path $root 'native-first-setup.log'
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- --v8-first-setup-native $root $program $hook | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -LiteralPath $log -SimpleMatch 'V8_NATIVE_FIRST_SETUP_REAL_PROGRAM_UI_PASS' -Quiet)) { throw 'Native first setup UI evidence missing.' }
+          $fixtures = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -Like 'native-v8-setup-*')
+          if ($fixtures.Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $fixtures[0].FullName 'native-proof.json') -PathType Leaf)) { throw 'Expected exactly one completed native fixture.' }
+          $env:CISTANAS_QA_NATIVE_FIRST_SETUP_RUN = $fixtures[0].FullName
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release --no-build --no-restore --filter "FullyQualifiedName=CistaNAS.StorageTests.V8NativeFirstSetupIndependentRestoreTests.NativeUiFirstSetupAndNormalWriteRestoreFromIndependentClosedPair" --logger "console;verbosity=normal" --logger "trx;LogFileName=windows-v8-first-setup.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = 'artifacts/test-results/windows-v8-first-setup.trx'
+          [xml]$trx = Get-Content -LiteralPath $report -Raw
+          $counts = $trx.TestRun.ResultSummary.Counters
+          if ([int]$counts.total -ne 1 -or [int]$counts.passed -ne 1 -or [int]$counts.failed -ne 0 -or [int]$counts.executed -ne 1) { throw 'Native independent restore must pass exactly one test.' }
+          if (-not (Select-String -LiteralPath $report -Pattern 'V8_NATIVE_FIRST_SETUP_INDEPENDENT_PAIR_SHA [0-9A-F]{64} BYTES=1048589 NATIVE_DIR_AND_FILE_SIGNED' -Quiet)) { throw 'Native first setup independent SHA evidence missing.' }
+          if (-not (Select-String -LiteralPath $report -SimpleMatch 'V8_NATIVE_FIRST_SETUP_INITIAL_AND_NORMAL_PAIRED_RESTORE_EXACT' -Quiet)) { throw 'Native first setup paired restore evidence missing.' }
       - name: Exercise the Windows viewer window and playback controls
         shell: pwsh
         timeout-minutes: 5
@@ -1215,6 +1241,7 @@ jobs:
           docker pull postgres:17-alpine
       - run: >-
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
+          --filter "FullyQualifiedName!=CistaNAS.StorageTests.V8NativeFirstSetupIndependentRestoreTests.NativeUiFirstSetupAndNormalWriteRestoreFromIndependentClosedPair"
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
         env:
@@ -2065,6 +2092,7 @@ jobs:
           grep -F 'V8_DELTA_EXPANDED_HISTORY_SQLITE_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_LOCAL_INDEPENDENT_LEGACY_SHA EE9DD1394B6B287DF7AC8810DB355EB437550EAF73F02C416B2136B63F355781' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_LOCAL_INDEPENDENT_G1_SHA B0500CA9FA74D7236ADDDED6E1E6874BAD3BD3B590F7687B71E95882FC0ECB7C' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_LOCAL_SIGNED_EXTENSION_GUARDS_MARKER_PRIOR_PROOF_REFUSED_EXACT_CLOSED_PAIR_REOPENED' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_ORDINARY_PROGRAM_INDEPENDENT_SHA GENERATION=1 BYTES=1048613 FULL_SHA=7170948E4542E9AB9039B7749ACDB1A3BAC8C0EB706740D404F6A09826730CA2' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_ORDINARY_PROGRAM_INDEPENDENT_SHA GENERATION=2 BYTES=1048613 FULL_SHA=F383736E4BEA2D19A84C1AB38F59496E070A584C9002D1C22177D26AA0E1EF05' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_ORDINARY_PROGRAM_INDEPENDENT_SHA GENERATION=3 BYTES=1048613 FULL_SHA=295281B7935869B99C5C72B4E8B9BFA31D512DD9AA41E1FA16A325E4113AC9DB' artifacts/test-results/storage.trx
@@ -2074,13 +2102,28 @@ jobs:
           grep -oE 'V8_STANDARD_ORDINARY_NAMESPACE_TERMINAL_INDEPENDENT_PAIR PHASE=4 CATALOG=8 OBJECTS=[1-9][0-9]* RETAINED_SET_SHA=[0-9A-F]{64} HIDDEN=1' artifacts/test-results/storage.trx
           grep -oE 'V8_STANDARD_ORDINARY_NAMESPACE_TERMINAL_INDEPENDENT_PAIR PHASE=5 CATALOG=8 OBJECTS=[1-9][0-9]* RETAINED_SET_SHA=[0-9A-F]{64} HIDDEN=1' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_ORDINARY_NAMESPACE_HTTPS_MOVE_RENAME_REMOVE_RESTART_INDEPENDENT_RETAINED_PAIR_LEGACY_FILE_PRESERVED' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=1 FULL_SHA=E0DC991AF1D32CABD085FF0C3169786C918DAC5C0B72487C487D483C4110007E' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=1 FULL_SHA=E0DC991AF1D32CABD085FF0C3169786C918DAC5C0B72487C487D483C4110007E' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=2 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=2 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=3 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
-          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=3 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_BACKUP_HEADROOM_THIRD_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_CONCURRENT_LAST_SLOT_ONE_CREATED_ONE_REFUSED_LOSER_ABSENT' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_CONCURRENT_WINNER_THREE_RESTARTS_INDEPENDENT_BOTH_VOLUMES' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_CREATED_EXACT_REPLAY_CONFLICT_UNPINNED_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_SECOND_VOLUME_THREE_RESTARTS_INDEPENDENT_BOTH_VOLUMES' artifacts/test-results/storage.trx
           grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_AND_V8_SAME_HTTPS_THREE_RESTARTS_INDEPENDENT_BOTH_SHA' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_AND_SIGNED_SECOND_VOLUME_THREE_RESTARTS_INDEPENDENT_ALL_SHA' artifacts/test-results/storage.trx
+          for fault in catalog missing sha short; do
+            grep -E "V8_R225_ACTUAL_STOP FAULT=${fault} EXIT=[1-9][0-9]* NEW_FINALS=0 INCOMPLETE_PUBLISHED=0 ACTIVE_WRITER=True PRIOR_PAIRS_UNCHANGED SOURCE_CHUNK_RESTORED" artifacts/test-results/storage.trx
+          done
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_LIVE PHASE=1 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=1 FULL_SHA=E0DC991AF1D32CABD085FF0C3169786C918DAC5C0B72487C487D483C4110007E' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_INDEPENDENT PHASE=1 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=1 FULL_SHA=E0DC991AF1D32CABD085FF0C3169786C918DAC5C0B72487C487D483C4110007E' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_LIVE PHASE=2 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=2 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_INDEPENDENT PHASE=2 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=2 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_LIVE PHASE=3 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_LIVE PHASE=3 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_SIGNED_VOLUME_INDEPENDENT PHASE=3 FULL_SHA=3EFEE2A133920E1FF6C592353F8C6F319BEF5A14AA62676E5AB704C4DD319B0A' artifacts/test-results/storage.trx
+          grep -F 'V8_STANDARD_ORDINARY_V7_GROUP_INDEPENDENT PHASE=3 FULL_SHA=8181CAE15D477246C00793AEFB635E93CB6C71F4BD0B76E5CC10C9FB819558FA' artifacts/test-results/storage.trx
           grep -F 'V8_RISK_RESIZE_HISTORY_SQLITE ID=R-147 GENERATION=3 BYTES=1048593 CHARGE=45 FULL_SHA=FED6286E21E12D47F3502FC757F4985E94B3ABB77F73D2037C9201875A9A305D' artifacts/test-results/storage.trx
           grep -F 'V8_RISK_RESIZE_HISTORY_SQLITE ID=R-147 GENERATION=4 BYTES=3145765 CHARGE=2097273 FULL_SHA=70CADE5B31FAA59C8879A9831A1C831A89E2C70831DD4D05C9FD7B9061A09563' artifacts/test-results/storage.trx
           grep -F 'V8_RISK_RESIZE_HISTORY_SQLITE ID=R-147 GENERATION=5 BYTES=4194464 CHARGE=1048792 FULL_SHA=C7E019F47952C8871A0B7102FB4A6B5462C3E1F292971FAFFAF5ED5BA99C2CC0' artifacts/test-results/storage.trx

@@ -10,12 +10,27 @@ namespace CistaNAS.Web.Services.V8;
 /// <summary>Ordinary startup for an existing, independently pinned and closed
 /// standard local V8 deployment. No special HTTPS listener or private profile,
 /// no migration or automatic recovery. Unbound legacy deployments are unchanged.
-/// The ordinary host retains its original separate legacy provider and routes.</summary>
+/// The ordinary host retains its original separate legacy provider and routes.
+/// Signed new volumes require a previously independently pinned owner and
+/// sufficient explicit stopped-backup verification headroom.</summary>
 internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout, LocalStorageProvider legacy,
     LocalStorageProvider objects, V8StandardLocalEmptyLifecycle.Claim claim, V8StandardLocalOwnerPin[] pins,
-    string backupRoot, V8PairVerificationBudget budget, string[] allowedHosts)
+    string backupRoot, V8PairVerificationBudget budget, string[] allowedHosts,
+    IReadOnlyList<V8QuiescedLocalPair.VolumeCut> priorCuts, int maximumVolumes)
 {
     internal const string OwnerMode = "verified-normal-writer-mixed-existing-signed-v1";
+    internal const string SignedCreationMode = "verified-normal-writer-mixed-standard-signed-volume-v1";
+    internal bool DynamicSignedVolumeCreation => maximumVolumes > priorCuts.Count;
+    internal string OwnerModeForAccount(string ownerId) => !DynamicSignedVolumeCreation || FindPinnedOwner(ownerId) is null
+        ? OwnerMode : SignedCreationMode;
+    internal Task<V8BootstrapResult> CreateSignedVolumeAsync(V8VolumeBootstrap bootstrap, string ownerId, Guid volumeId,
+        V8SignedOwnerVolumeBootstrap? request, CancellationToken ct)
+    {
+        var pin = FindPinnedOwner(ownerId);
+        if (pin is null || !DynamicSignedVolumeCreation) return Task.FromResult(V8BootstrapResult.Invalid);
+        return bootstrap.CreateSignedUnderStandardLocalActiveClaimAsync(
+            new(claim, layout, legacy, objects, priorCuts, maximumVolumes), ownerId, volumeId, pin, request, ct);
+    }
     internal V8SlotSignerPin? FindPinnedOwner(string ownerId)
     {
         var matches = pins.Where(p => p.OwnerId == ownerId).Select(p => p.OwnerFingerprint).Distinct(StringComparer.Ordinal).ToArray();
@@ -53,7 +68,8 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         string oldMarker = Path.Combine(legacyPath, V8WriterStorageAdmission.Key);
         string newMarker = Path.Combine(v8Path, V8WriterStorageAdmission.Key);
         // A missing half of a claimed pair is a refusal, not legacy fallback.
-        if (mode.VolumePins.Count == 0 && !File.Exists(oldMarker) && !File.Exists(newMarker)) return null;
+        bool setupIntent = V8StandardLocalSetupIntent.Exists(legacyPath);
+        if (mode.VolumePins.Count == 0 && !setupIntent && !File.Exists(oldMarker) && !File.Exists(newMarker)) return null;
         if (options.V8.NormalReadServing.Enabled || options.V8.NormalLocalWriteServing.Enabled || options.V8.NormalHttpsWriteServing.Enabled
             || options.V8.NormalPostgreSqlWriteServing.Enabled || options.V8.FirstOwnerCommissionServing.Enabled
             || options.V8.EnrollmentEnabled || options.V8.ReceiverSlotManagementEnabled || options.V8.PasswordVaultEnabled
@@ -74,6 +90,7 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         var pins = mode.VolumePins.Select(p => new V8StandardLocalOwnerPin { VolumeId = p.VolumeId,
             OwnerId = p.OwnerId, OwnerFingerprint = p.OwnerFingerprint.ToUpperInvariant() }).ToArray();
         var layout = V8StandardLocalStorageLayout.Resolve(options);
+        if (setupIntent) V8StandardLocalSetupIntent.RequireExact(layout);
         V8NormalReadAdmission.RequireDirectory(layout.LegacyRoot);
         V8NormalReadAdmission.RequireDirectory(layout.V8Root);
         V8NormalReadAdmission.RejectLink(layout.DatabasePath);
@@ -102,8 +119,6 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         if (options.V8.DeploymentId != Guid.Empty && options.V8.DeploymentId != prior.DeploymentId)
             throw new InvalidDataException("Configured V8 deployment ID differs from the standard binding.");
         if (!await db.Users.AnyAsync(ct)) throw new InvalidDataException("The existing account database is missing.");
-        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
-            TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
         string backup = Path.GetFullPath(mode.BackupRoot ?? Path.Combine(parent, Path.GetFileName(legacyPath) + ".v8-pairs"));
         if (mode.BackupRoot is not null && !Path.IsPathFullyQualified(mode.BackupRoot))
             throw new InvalidDataException("Use an absolute independent standard V8 backup root.");
@@ -124,31 +139,48 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
                 && !V8DeltaMarker.HasRetainedInitial(r.ObjectManifest)))
             throw new InvalidDataException("Ordinary standard writing requires the retained streamed-initial history format; use the existing verified recovery path for inline predecessors.");
         var cuts = await ReadCutsAsync(db, prior.DeploymentId, pins, ct);
+        // The normal default admission geometry is larger than the historical
+        // standalone 64 MiB verifier ceiling. Keep an ordinary backup budget
+        // that can verify a prior fully retained V8 cut plus another full
+        // admitted ceiling, with the historical default as extra legacy room.
+        // This is a verification ceiling, not preallocated storage, a RAM
+        // admission, permission to delete, or a bound on later legacy writes.
+        long perVolumeHeadroom = V8NormalWriterAdmissionLimits.Default.RequiredFutureCiphertextHeadroom(1);
+        long requiredHeadroom = V8NormalWriterAdmissionLimits.Default.RequiredFutureCiphertextHeadroom(cuts.Length);
+        long defaultBudget = checked(V8PairVerificationBudget.Default.MaxCiphertextBytes + 2L * requiredHeadroom);
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? defaultBudget,
+            TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
         // A previously active or only partially closed binding cannot reach
         // this transition; the CAS below is exclusive, not a TTL/recovery.
         // The standard closed state is written only after the previous
         // supported host drained all request/background writers; active or
         // ambiguous claims never establish this condition.
         await using var writerDb = V8LocalWriterAdmission.OpenDatabase(layout.DatabasePath, readOnly: false);
+        long verifiedBytes = 0;
         var claim = await V8StandardLocalVerifiedLifecycle.AcquireClosedAsync(layout, legacy, storage, writerDb,
-            cuts, allPreviousWritersStopped: true, budget, ct);
-        return new(layout, legacy, storage, claim, pins, backup, budget, hosts);
+            cuts, allPreviousWritersStopped: true, budget, ct, observeVerifiedBytes: bytes =>
+            {
+                verifiedBytes = bytes;
+                // This callback follows exact stopped-cut verification and
+                // precedes the active claim transaction/CAS and marker writes.
+                // Refuse the writer before listening or accepting any save if
+                // its bounded V8 admission could exceed the verification cut.
+                if (budget.MaxCiphertextBytes - verifiedBytes < requiredHeadroom)
+                    throw new InvalidDataException("Standard local V8 backup verification budget cannot cover the verified starting cut and retained writer admission ceilings; ordinary startup was not activated.");
+            });
+        // Additional authorities must also fit the explicit independently
+        // trusted verification headroom; the default does not create new
+        // authority pins. Closure still verifies the actual mixed cut.
+        int maximumVolumes = mode.VerificationMaxCiphertextBytes is null ? cuts.Length :
+            Math.Max(cuts.Length, (int)Math.Min(V8QuiescedLocalPair.MaxPairedVolumes,
+                Math.Max(0, budget.MaxCiphertextBytes - verifiedBytes) / perVolumeHeadroom));
+        return new(layout, legacy, storage, claim, pins, backup, budget, hosts, cuts, maximumVolumes);
     }
 
-    private static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadCutsAsync(AppDbContext db, Guid deployment,
+    private static Task<V8QuiescedLocalPair.VolumeCut[]> ReadCutsAsync(AppDbContext db, Guid deployment,
         V8StandardLocalOwnerPin[] pins, CancellationToken ct)
-    {
-        var authorities = await db.V8VolumeAuthorities.AsNoTracking().Take(V8QuiescedLocalPair.MaxPairedVolumes + 1).ToArrayAsync(ct);
-        if (authorities.Length != pins.Length) throw new InvalidDataException("The independent owner pin set is incomplete.");
-        return pins.Select(pin =>
-        {
-            var authority = authorities.SingleOrDefault(v => v.DeploymentId == deployment && v.VolumeId == pin.VolumeId
-                && v.OwnerId == pin.OwnerId && v.KeyEpoch == 1 && v.ProtocolVersion == 8 && !v.IsRetired);
-            if (authority?.CatalogRevision is not long revision || revision is < 0 or > V8PairedSnapshotVerifier.MaxReceipts)
-                throw new InvalidDataException("Pinned standard local authority differs.");
-            return new V8QuiescedLocalPair.VolumeCut(new(deployment, pin.VolumeId, 1, revision), new(pin.OwnerId, pin.OwnerFingerprint));
-        }).ToArray();
-    }
+        => V8StandardLocalVerifiedLifecycle.ReadPinnedCutsAsync(db, deployment, pins.Select(p =>
+            new V8QuiescedLocalPair.VolumeCut(new(deployment, p.VolumeId, 1, 0), new(p.OwnerId, p.OwnerFingerprint))).ToArray(), ct);
 
     internal async Task StopAfterHostAsync(WebApplication app, CancellationToken ct)
     {
@@ -168,8 +200,8 @@ internal sealed class V8StandardLocalServing(V8StandardLocalStorageLayout layout
         Directory.CreateDirectory(backupRoot);
         V8NormalReadAdmission.RequireDirectory(backupRoot);
         await using var db = Open();
-        var cuts = await ReadCutsAsync(db, DeploymentId, pins, ct);
+        var cuts = await V8StandardLocalVerifiedLifecycle.ReadPinnedCutsAsync(db, DeploymentId, priorCuts, ct);
         await V8StandardLocalVerifiedLifecycle.CloseAsync(claim, layout, legacy, objects, db, cuts,
-            Path.Combine(backupRoot, "pair-" + Guid.NewGuid().ToString("N")), budget, ct);
+            Path.Combine(backupRoot, "pair-" + Guid.NewGuid().ToString("N")), budget, ct, priorBoundCuts: priorCuts);
     }
 }

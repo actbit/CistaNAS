@@ -53,6 +53,7 @@ internal static class V8MixedLegacyCutVerifier
         using var setHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendField(setHash, "CistaNAS/mixed/legacy-object-cut/v1"u8);
         long total = 0;
+        var inventory=new Dictionary<string,V8LegacyE2eeReferenceVerifier.ObjectDigest>(StringComparer.Ordinal);
         foreach (string key in initial)
         {
             ct.ThrowIfCancellationRequested();
@@ -64,8 +65,18 @@ internal static class V8MixedLegacyCutVerifier
             var size = new byte[8];
             BinaryPrimitives.WriteInt64BigEndian(size, sink.Length);
             AppendField(setHash, size);
-            AppendField(setHash, sink.Finish());
+            byte[] digest=sink.Finish();
+            AppendField(setHash,digest);
+            inventory.Add(key,new(sink.Length,Convert.ToHexString(digest)));
         }
+        await V8LegacyE2eeReferenceVerifier.VerifyAsync(inventory,async (key,length,token)=>
+        {
+            using var bytes=new MemoryStream(length);
+            using var bounded=new HashSink(length,bytes);
+            if(!await storage.CopyToAsync(key,bounded,token)||bounded.Length!=length)
+                throw new InvalidDataException("Legacy metadata changed during verification.");
+            return bytes.ToArray();
+        },ct);
         string[] final = await ReadKeysAsync(storage, ct);
         if (!initial.SequenceEqual(final, StringComparer.Ordinal))
             throw new InvalidDataException("The legacy object set changed during stopped verification.");

@@ -1,0 +1,59 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8FirstSetupWindow"
+        Title="V8 初期設定" Width="690" Height="680" MinWidth="520" MinHeight="420"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer x:Name="SetupScroll">
+        <StackPanel Margin="16" Spacing="10">
+            <TextBlock FontSize="21" FontWeight="SemiBold" Text="最初の V8 ボリュームを設定" />
+            <TextBlock TextWrapping="Wrap" Text="新規サーバー専用です。既存データの変換や削除は行いません。コミュニケーションパスワード・ボリュームパスワードは端末内でのみ使い、保存や送信はしません。" />
+            <StackPanel x:Name="IdentityEntry" Spacing="6">
+                <TextBlock FontWeight="Bold" Text="1. 署名 ID を端末で準備" />
+                <TextBox x:Name="Communication" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="コミュニケーションパスワード" />
+                <TextBox x:Name="CommunicationRepeat" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="コミュニケーションパスワード（確認）" />
+                <Button x:Name="Prepare" Content="署名 ID を準備する" Click="PrepareClick" />
+            </StackPanel>
+            <StackPanel x:Name="IndependentConfirmation" Spacing="6" IsVisible="False">
+                <TextBlock FontWeight="Bold" Text="2. 独立確認と同じ接続先の再起動" />
+                <TextBlock TextWrapping="Wrap" Text="この端末で生成した公開 ID と指紋を管理者が独立した経路で確認してください。サーバーを正常停止し、初期設定の確認済み所有者を設定して、同じ HTTPS 接続先で再起動します。この画面を閉じると準備情報は破棄されます。" />
+                <TextBlock Text="導入 ID" />
+                <TextBox x:Name="Deployment" IsReadOnly="True" />
+                <TextBlock Text="安定ユーザー ID" />
+                <TextBox x:Name="Owner" IsReadOnly="True" />
+                <TextBlock Text="署名指紋（64 桁・公開情報）" />
+                <TextBox x:Name="Fingerprint" IsReadOnly="True" />
+                <TextBlock Text="最初のボリューム ID" />
+                <TextBox x:Name="VolumeId" IsReadOnly="True" />
+                <TextBlock TextWrapping="Wrap" Text="設定する公開情報（既存の TLS・認証設定は変更しない）" />
+                <TextBox x:Name="SetupConfiguration" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="Wrap" MinHeight="100" />
+                <Button Content="初期設定用の公開情報をコピー" Click="CopySetupClick" />
+            </StackPanel>
+            <StackPanel x:Name="VolumeEntry" Spacing="6" IsVisible="False">
+                <TextBlock FontWeight="Bold" Text="3. 再ログインして最初の V8 ボリュームを確定" />
+                <TextBox x:Name="ConfirmedFingerprint" MaxLength="64" PlaceholderText="独立確認した指紋（64 桁）" />
+                <TextBox x:Name="LoginPassword" MaxLength="256" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="ログインパスワード（再認証）" />
+                <TextBox x:Name="SigningPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="コミュニケーションパスワード（再入力）" />
+                <TextBox x:Name="UnlockPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="最初のボリュームパスワード" />
+                <TextBox x:Name="UnlockRepeat" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="ボリュームパスワード（確認）" />
+                <Button x:Name="Create" Content="再ログインして V8 を作成" Click="CreateClick" />
+            </StackPanel>
+            <Button x:Name="Retry" Content="同じ署名済み作成を再確認・再送" Click="RetryClick" IsVisible="False" />
+            <StackPanel x:Name="Completed" Spacing="6" IsVisible="False">
+                <TextBlock FontWeight="Bold" Text="4. 通常起動へ切り替え" />
+                <TextBlock TextWrapping="Wrap" Text="署名付き作成結果の読み戻しを照合しました。サーバーを正常停止し独立バックアップの成立を確認してから、初期設定を終了し、下の公開所有者情報で通常起動してください。追加の新規 V8 作成には検証可能なバックアップ余裕の設定が必要です。" />
+                <TextBox x:Name="NormalConfiguration" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="Wrap" MinHeight="100" />
+                <Button Content="通常起動用の公開情報をコピー" Click="CopyNormalClick" />
+                <Button x:Name="Done" Content="完了・ログアウト" Click="DoneClick" />
+            </StackPanel>
+            <TextBlock x:Name="Result" TextWrapping="Wrap" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>

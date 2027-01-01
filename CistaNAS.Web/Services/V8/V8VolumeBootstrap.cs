@@ -102,10 +102,65 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
             independentPin, request, null, ct, localFirst: local);
     }
 
+    // A fresh setup submits only public enrollment and a signed encrypted wrap.
+    // Do not persist an enrollment alone: it would prevent the ordinary empty
+    // claim from closing after an interrupted first-volume setup.
+    internal async Task<V8BootstrapResult> CreateFirstSignedWithEnrollmentUnderStandardLocalClaimAsync(
+        V8StandardLocalEmptyLifecycle.FirstOwnerContext local, string authenticatedOwnerId, Guid volumeId,
+        V8SlotSignerPin independentPin, V8IdentityEnrollment? enrollment, V8SignedOwnerVolumeBootstrap? request,
+        CancellationToken ct = default)
+    {
+        if (!db.Database.IsSqlite() || authenticatedOwnerId != independentPin.UserId
+            || enrollment?.Card is null || enrollment.Salt?.Length != 32
+            || enrollment.Card.SigningPublicKey?.Length != 1952 || enrollment.Signature?.Length != 3309)
+            return V8BootstrapResult.Invalid;
+        var snapshot = enrollment with
+        {
+            Card = enrollment.Card with { SigningPublicKey = enrollment.Card.SigningPublicKey.ToArray() },
+            Salt = enrollment.Salt.ToArray(),
+            Signature = enrollment.Signature.ToArray(),
+        };
+        Guid deployment = local.Claim.Active.DeploymentId;
+        if (!V8IdentityEnrollmentProof.Verify(snapshot, deployment, authenticatedOwnerId)
+            || !V8ContactIdentity.TryConfirmPin(snapshot.Card, deployment, authenticatedOwnerId, independentPin.Fingerprint, out _))
+            return V8BootstrapResult.Invalid;
+        using var lease = local.Claim.Drain.TryEnter();
+        if (lease is null || !await V8StandardLocalEmptyLifecycle.CheckFirstOwnerContextAsync(local, db, ct))
+            return V8BootstrapResult.Conflict;
+        return await CreateSignedCoreAsync(deployment, authenticatedOwnerId, volumeId, independentPin, request,
+            null, ct, localFirst: local, firstEnrollment: snapshot);
+    }
+
+    private static bool ExactEnrollment(V8IdentityEnrollment current, V8IdentityEnrollment proposed) =>
+        current.DerivationVersion == proposed.DerivationVersion
+        && current.Card.DeploymentId == proposed.Card.DeploymentId && current.Card.UserId == proposed.Card.UserId
+        && string.Equals(current.Card.Fingerprint, proposed.Card.Fingerprint, StringComparison.OrdinalIgnoreCase)
+        && current.Card.SigningPublicKey.AsSpan().SequenceEqual(proposed.Card.SigningPublicKey)
+        && current.Salt.AsSpan().SequenceEqual(proposed.Salt) && current.Signature.AsSpan().SequenceEqual(proposed.Signature);
+
+    internal async Task<V8BootstrapResult> CreateSignedUnderStandardLocalActiveClaimAsync(
+        V8StandardLocalVerifiedLifecycle.ActiveOwnerContext local, string authenticatedOwnerId, Guid volumeId,
+        V8SlotSignerPin independentPin, V8SignedOwnerVolumeBootstrap? request, CancellationToken ct = default)
+    {
+        if (!db.Database.IsSqlite() || authenticatedOwnerId != independentPin.UserId
+            || local.Claim.Active.WriterId is null || local.Claim.Active.DeploymentId == Guid.Empty)
+            return V8BootstrapResult.Invalid;
+        using var lease = local.Claim.Drain.TryEnter();
+        if (lease is null) return V8BootstrapResult.Conflict;
+        string location = await V8StandardLocalEmptyLifecycle.RequireContextAsync(local.Layout, local.Legacy, local.Objects, db, ct);
+        if (location != local.Claim.Active.StorageIdentitySha256
+            || V8StandardLocalVerifiedLifecycle.OwnerSetDigest(local.PriorCuts, local.Claim.Active.DeploymentId)
+                != local.Claim.Active.VerifiedOwnerSetSha256)
+            return V8BootstrapResult.Conflict;
+        return await CreateSignedCoreAsync(local.Claim.Active.DeploymentId, authenticatedOwnerId, volumeId,
+            independentPin, request, null, ct, localActive: local);
+    }
+
     private async Task<V8BootstrapResult> CreateSignedCoreAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, V8SlotSignerPin independentlyPinnedOwner, V8SignedOwnerVolumeBootstrap? request,
         V8PostgreSqlWriterAdmission.State? active, CancellationToken ct, bool firstOnly = false,
-        V8StandardLocalEmptyLifecycle.FirstOwnerContext? localFirst = null)
+        V8StandardLocalEmptyLifecycle.FirstOwnerContext? localFirst = null,
+        V8StandardLocalVerifiedLifecycle.ActiveOwnerContext? localActive = null, V8IdentityEnrollment? firstEnrollment = null)
     {
         if (deploymentId == Guid.Empty || volumeId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
             || authenticatedOwnerId.Length > 256 || independentlyPinnedOwner.UserId != authenticatedOwnerId
@@ -116,7 +171,8 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         var snapshot = new V8SignedOwnerVolumeBootstrap(V8OwnerVolumeCreationVerification.SnapshotWrap(request.PasswordWrap),
             proof with { WrapSha256 = proof.WrapSha256.ToArray(), Signature = proof.Signature.ToArray() });
         var expected = new V8OwnerBootstrapScope(deploymentId, volumeId, authenticatedOwnerId, ProtocolVersion, 1);
-        var enrollment = await new V8SigningIdentityRegistry(db).ReadOwnAsync(deploymentId, authenticatedOwnerId, ct);
+        var registry = new V8SigningIdentityRegistry(db);
+        var enrollment = firstEnrollment ?? await registry.ReadOwnAsync(deploymentId, authenticatedOwnerId, ct);
         if (enrollment is null || !V8OwnerVolumeCreationVerification.Verify(snapshot, expected, independentlyPinnedOwner, enrollment.Card))
             return V8BootstrapResult.Invalid;
         byte[] encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot.PasswordWrap);
@@ -136,11 +192,21 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                         if (await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().AnyAsync(ct)) return V8BootstrapResult.Conflict;
                     }
                     else if (!await V8StandardLocalEmptyLifecycle.ConfirmFirstOwnerClaimInTransactionAsync(localFirst!, db,
-                        authenticatedOwnerId, ct)) return V8BootstrapResult.Conflict;
+                        authenticatedOwnerId, ct, allowUnenrolled: firstEnrollment is not null)) return V8BootstrapResult.Conflict;
                     if (await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking().AnyAsync(ct)
                         || !await db.Users.AsNoTracking().AnyAsync(u => u.Id == authenticatedOwnerId, ct))
                         return V8BootstrapResult.Conflict;
                     int count = await db.V8VolumeAuthorities.AsNoTracking().Take(2).CountAsync(ct);
+                    // A combined first-owner transaction accepts either a demonstrably
+                    // empty set or the exact complete replay. It never repairs an
+                    // enrollment-only or authority-only partial state on its own.
+                    if (firstEnrollment is not null)
+                    {
+                        var priorEnrollment = await registry.ReadOwnAsync(deploymentId, authenticatedOwnerId, ct);
+                        if ((count == 0 && priorEnrollment is not null) || (count != 0
+                            && (priorEnrollment is null || !ExactEnrollment(priorEnrollment, firstEnrollment))))
+                            return V8BootstrapResult.Conflict;
+                    }
                     if (count != 0)
                     {
                         if (count != 1 || !await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == deploymentId
@@ -150,6 +216,28 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                         return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
                     }
                     if (await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().AnyAsync(ct))
+                        return V8BootstrapResult.Conflict;
+                    if (firstEnrollment is not null)
+                    {
+                        // Same transaction as both authority rows below. No
+                        // EF-tracked enrollment can escape a rollback.
+                        var identity = firstEnrollment.Card;
+                        string fingerprint = V8SlotSignatures.GetFingerprint(identity.SigningPublicKey);
+                        await db.Database.ExecuteSqlInterpolatedAsync($"""
+                            INSERT INTO "V8SigningIdentities"
+                                ("DeploymentId", "UserId", "DerivationVersion", "Salt", "SigningPublicKey", "Fingerprint", "EnrollmentSignature")
+                            VALUES ({deploymentId}, {authenticatedOwnerId}, {firstEnrollment.DerivationVersion}, {firstEnrollment.Salt},
+                                {identity.SigningPublicKey}, {fingerprint}, {firstEnrollment.Signature})
+                            """, ct);
+                    }
+                }
+                if (localActive is not null)
+                {
+                    if (!await V8StandardLocalVerifiedLifecycle.ConfirmActiveOwnerClaimInTransactionAsync(localActive, db, independentlyPinnedOwner, ct))
+                        return V8BootstrapResult.Conflict;
+                    if (await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId, ct))
+                        return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
+                    if (await db.V8VolumeAuthorities.AsNoTracking().CountAsync(ct) >= localActive.MaximumVolumes)
                         return V8BootstrapResult.Conflict;
                 }
                 if (active is not null)
@@ -178,7 +266,7 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                 or PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 await tx.RollbackAsync(ct);
-                if (firstOnly || localFirst is not null) return V8BootstrapResult.Conflict;
+                if (firstOnly || localFirst is not null || localActive is not null) return V8BootstrapResult.Conflict;
             }
         }
         return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);

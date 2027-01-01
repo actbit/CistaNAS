@@ -48,15 +48,18 @@ internal static class V8VerifiedServingEndpoints
         IStorageProvider objects = writer.Storage;
         var drain = writer.Drain;
         app.MapV8SigningIdentity(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
-            useMetadataReadRateLimit: true, normalSignedOwnerMode: V8StandardLocalServing.OwnerMode);
+            useMetadataReadRateLimit: true, signedOwnerModeForAccount: writer.OwnerModeForAccount);
         app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: drain, normalResolvedWriter: true,
             useMetadataReadRateLimit: true, standardWriter: writer);
-        // A navigation hint only; no signed creation/control capability is
-        // advertised until those ordinary paths have been separately admitted.
+        // A navigation hint only. The authenticated owner capability still
+        // independently restricts creation to the verified owner roster; the
+        // existing receiver/slot control plane remains read-only.
         app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
-            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-mixed-existing-v1";
+            // Capacity or an unauthenticated owner must never silently
+            // select legacy creation; the V8 page checks the signed capability.
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "standard-mixed-signed-create-v1";
             return Results.NoContent();
         });
         app.MapV8ReceiverSlots(deployment, writerDrain: drain, readOnly: true, useMetadataReadRateLimit: true);

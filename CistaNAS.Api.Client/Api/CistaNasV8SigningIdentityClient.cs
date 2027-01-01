@@ -62,12 +62,15 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string MixedSignedOwnerMode = "verified-normal-writer-mixed-strict-signed-volume-control-v1";
     private const string MixedSignedVaultMode = "verified-normal-writer-mixed-strict-signed-volume-vault-control-v1";
     private const string StandardMixedExistingSignedMode = "verified-normal-writer-mixed-existing-signed-v1";
-    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13 or 14;
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14;
-    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13 or 14;
+    private const string StandardMixedSignedCreationMode = "verified-normal-writer-mixed-standard-signed-volume-v1";
+    internal bool IsVerifiedMixedV8WriterSession => Volatile.Read(ref _servingMode) is 12 or 13 or 14 or 15;
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15;
+    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16;
     private const string FirstOwnerCommissionMode = "verified-first-owner-commission-v1";
-    internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) == 9;
-    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13;
+    private const string StandardFirstSetupMode = "verified-standard-local-first-setup-v1";
+    public bool IsStandardLocalFirstSetupSession => Volatile.Read(ref _servingMode) == 16;
+    internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) is 9 or 16;
+    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11 or 12 or 13 or 15;
     public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11 or 13;
     // Existing-volume control only, not owner-volume creation, vault or legacy APIs.
     internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13;
@@ -240,6 +243,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             else if (values.SequenceEqual([MixedSignedOwnerMode], StringComparer.Ordinal)) mode = 12;
             else if (values.SequenceEqual([MixedSignedVaultMode], StringComparer.Ordinal)) mode = 13;
             else if (values.SequenceEqual([StandardMixedExistingSignedMode], StringComparer.Ordinal)) mode = 14;
+            else if (values.SequenceEqual([StandardMixedSignedCreationMode], StringComparer.Ordinal)) mode = 15;
+            else if (values.SequenceEqual([StandardFirstSetupMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 16;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -260,6 +265,9 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         ObjectDisposedException.ThrowIf(authorization is null, this);
         int servingMode = Volatile.Read(ref _servingMode);
         if (servingMode == 2) throw new InvalidDataException("The V8 serving mode is no longer valid.");
+        if (servingMode == 16 && !(method == HttpMethod.Get && path == Path)
+            && !IsScopedStandardFirstCreation(method, path))
+            throw new NotSupportedException("First standard local setup permits only identity read and the combined signed first-volume wire.");
         if (servingMode == 9 && (path.StartsWith("/api/v8/private/", StringComparison.Ordinal)
             || method != HttpMethod.Get && method != HttpMethod.Head && !IsScopedSignedVolumeCreation(method, path)))
             throw new NotSupportedException("First-owner commissioning permits only explicit signed volume registration.");
@@ -268,13 +276,13 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         // Apply the identical explicit scoped wire to every normal writer,
         // including strict and mixed modes. Use the one captured mode so a
         // concurrent invalidation cannot accidentally loosen an authorization.
-        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14;
+        bool normalWriter = servingMode is 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15;
         if (normalWriter && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
             throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
         if ((servingMode == 3 || normalWriter) && method != HttpMethod.Get && method != HttpMethod.Head
-            && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode == 14)
+            && !IsScopedWriterFileMutation(path, normalWriter, streamOnly: servingMode is 14 or 15)
             && !((servingMode is 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13) && IsScopedExistingControlMutation(method, path))
-            && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13) && IsScopedSignedVolumeCreation(method, path))
+            && !((servingMode is 6 or 8 or 10 or 11 or 12 or 13 or 15) && IsScopedSignedVolumeCreation(method, path))
             && !((servingMode is 7 or 8 or 11 or 13) && IsScopedVaultMutation(method, path)))
             throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);

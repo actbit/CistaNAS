@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +21,8 @@ internal static class V8StandardLocalVerifiedLifecycle
     internal static async Task CloseAsync(V8StandardLocalEmptyLifecycle.Claim claim,
         V8StandardLocalStorageLayout layout, LocalStorageProvider legacy, LocalStorageProvider objects,
         AppDbContext db, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> supplied, string newIndependentPair,
-        V8PairVerificationBudget budget, CancellationToken ct = default)
+        V8PairVerificationBudget budget, CancellationToken ct = default,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorBoundCuts = null)
     {
         await claim.Drain.StopAndDrainAsync(ct);
         string location = await V8StandardLocalEmptyLifecycle.RequireContextAsync(layout, legacy, objects, db, ct);
@@ -30,26 +32,41 @@ internal static class V8StandardLocalVerifiedLifecycle
         string backup = RequireNewPair(layout, newIndependentPair);
         V8LocalWriterAdmissionRecord next;
         byte[] before = V8StandardLocalBindingGate.Encode(claim.Active);
-        await using (var tx = await db.Database.BeginTransactionAsync(ct))
+        string? stagingRoot = null;
+        try
         {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
             await RequireExactAsync(db, legacy, objects, before, ct);
             var verified = await VerifyAsync(layout, objects, cuts, budget, ct);
             if (claim.Active.VerifiedOwnerSetSha256 != verified.Owners
                 && !(cuts.Length == 1 && V8StandardLocalEmptyLifecycle.IsEmptyBinding(claim.Active, location)))
-                throw new InvalidDataException("The independent prior owner set differs.");
-            // A brand-new independently validated backup, including retained
-            // differential history, is mandatory before closing this claim.
-            var copied = await V8QuiescedLocalPair.CopyManyAsync(layout.DatabasePath, layout.V8Root, backup,
+            {
+                // Only an independently verified signed extension of the exact
+                // active prior owner set may change the closed owner digest.
+                // Existing authority identities may never disappear or change.
+                if (priorBoundCuts is null || OwnerSetDigest(priorBoundCuts, claim.Active.DeploymentId) != claim.Active.VerifiedOwnerSetSha256)
+                    throw new InvalidDataException("The independent prior owner set differs.");
+                var extensions = await ReadPinnedCutsAsync(db, claim.Active.DeploymentId, priorBoundCuts, ct);
+                if (!extensions.SequenceEqual(cuts))
+                    throw new InvalidDataException("The signed extension does not match the current verified cut.");
+            }
+            // A V8-only receipt is not a completed mixed backup. Keep the
+            // entire candidate in a private same-parent staging directory until
+            // the legacy objects, retained history, DB and source cut all match.
+            // On interruption, no incomplete directory is visible at its final path.
+            stagingRoot = CreateMixedStagingRoot(backup);
+            string stagedPair = Path.Combine(stagingRoot, "pair");
+            var copied = await V8QuiescedLocalPair.CopyManyAsync(layout.DatabasePath, layout.V8Root, stagedPair,
                 cuts, ct, budget, includeRetainedDeltaHistory: true);
             if (!copied.SequenceEqual(verified.Reports))
                 throw new InvalidDataException("Independent pair did not match the verified source.");
             // Preserve the complete separately located legacy object tree at
             // the same quiesced DB cut; never copy the live SQLite WAL as an
             // object or trust a V8-only pair as a mixed deployment backup.
-            await V8StandardLocalLegacySnapshot.CopyAsync(layout, backup, verified.LegacyInventory, budget, ct);
-            string copyDb = Path.Combine(backup, V8QuiescedLocalPair.DatabaseFile);
-            string copyRoot = V8NormalReadAdmission.RequireDirectory(Path.Combine(backup, V8QuiescedLocalPair.ObjectsDirectory));
-            string historyRoot = V8NormalReadAdmission.RequireDirectory(Path.Combine(backup, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
+            await V8StandardLocalLegacySnapshot.CopyAsync(layout, stagedPair, verified.LegacyInventory, budget, ct);
+            string copyDb = Path.Combine(stagedPair, V8QuiescedLocalPair.DatabaseFile);
+            string copyRoot = V8NormalReadAdmission.RequireDirectory(Path.Combine(stagedPair, V8QuiescedLocalPair.ObjectsDirectory));
+            string historyRoot = V8NormalReadAdmission.RequireDirectory(Path.Combine(stagedPair, V8RetainedDeltaHistorySupplement.ObjectsDirectory));
             var copyStorage = new LocalStorageProvider(copyRoot, true);
             var history = new LocalStorageProvider(historyRoot, true);
             await using (var restored = V8LocalWriterAdmission.OpenDatabase(copyDb, readOnly: true))
@@ -68,9 +85,23 @@ internal static class V8StandardLocalVerifiedLifecycle
             // backup and final comparison. Never close after a changed source.
             var again = await VerifyAsync(layout, objects, cuts, budget, ct);
             if (again.Digest != verified.Digest) throw new InvalidDataException("The stopped source changed.");
+            // Publish only the complete independently verified mixed pair.
+            // A crash after this atomic rename but before the DB/marker close
+            // may leave a complete pair and an active claim; it must not reopen
+            // automatically. A crash earlier leaves only hidden staging.
+            ct.ThrowIfCancellationRequested();
+            _ = RequireNewPair(layout, backup);
+            _ = V8NormalReadAdmission.RequireDirectory(stagedPair);
+            Directory.Move(stagedPair, backup);
             next = Next(claim.Active, verified, writer: null);
             await ReplaceDbAsync(db, claim.Active, next, ct);
             await tx.CommitAsync(ct);
+        }
+        finally
+        {
+            // Do not delete any candidate contents on failure, nor any existing
+            // backup. Remove only our now-empty staging wrapper when possible.
+            if (stagingRoot is not null) TryRemoveEmptyMixedStagingRoot(stagingRoot);
         }
         await V8StandardLocalEmptyLifecycle.PublishAsync(legacy, objects, db, before, V8StandardLocalBindingGate.Encode(next), ct);
     }
@@ -78,7 +109,7 @@ internal static class V8StandardLocalVerifiedLifecycle
     internal static async Task<V8StandardLocalEmptyLifecycle.Claim> AcquireClosedAsync(
         V8StandardLocalStorageLayout layout, LocalStorageProvider legacy, LocalStorageProvider objects,
         AppDbContext db, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> supplied, bool allPreviousWritersStopped,
-        V8PairVerificationBudget budget, CancellationToken ct = default)
+        V8PairVerificationBudget budget, CancellationToken ct = default, Action<long>? observeVerifiedBytes = null)
     {
         if (!allPreviousWritersStopped) throw new InvalidOperationException("Stopped previous writers are required.");
         string location = await V8StandardLocalEmptyLifecycle.RequireContextAsync(layout, legacy, objects, db, ct);
@@ -96,6 +127,7 @@ internal static class V8StandardLocalVerifiedLifecycle
             if (closed.StorageIdentitySha256 != location || closed.VerifiedOwnerSetSha256 != checkedCut.Owners
                 || closed.VerifiedCutSha256 != checkedCut.Digest)
                 throw new InvalidDataException("The exact closed signed authority cut no longer matches.");
+            observeVerifiedBytes?.Invoke(checked(checkedCut.Inventory.Sum(i => i.Bytes) + checkedCut.LegacyInventory.Sum(i => i.Bytes)));
             next = Next(closed, checkedCut, Guid.NewGuid());
             await ReplaceDbAsync(db, closed, next, ct);
             await tx.CommitAsync(ct);
@@ -130,6 +162,73 @@ internal static class V8StandardLocalVerifiedLifecycle
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.WriterId, next.WriterId).SetProperty(r => r.Revision, next.Revision)
                 .SetProperty(r => r.VerifiedOwnerSetSha256, next.VerifiedOwnerSetSha256).SetProperty(r => r.VerifiedCutSha256, next.VerifiedCutSha256), ct) != 1)
             throw new InvalidDataException("A concurrent database transition was refused.");
+    }
+
+    // The prior cuts come from an independently pinned, verified closed
+    // binding, not from enrollment rows or an untrusted request. New authority
+    // IDs are admitted only under a unique already pinned owner and a valid
+    // signed creation proof. Catalog revisions are always read from the DB.
+    internal static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadPinnedCutsAsync(AppDbContext db, Guid deployment,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> prior, CancellationToken ct)
+    {
+        var pins = Freeze(prior, deployment);
+        var actual = await db.V8VolumeAuthorities.AsNoTracking().Take(V8QuiescedLocalPair.MaxPairedVolumes + 1).ToArrayAsync(ct);
+        if (actual.Length > V8QuiescedLocalPair.MaxPairedVolumes || actual.Length < pins.Length)
+            throw new InvalidDataException("The independent prior authority set is incomplete.");
+        var derived = new List<V8QuiescedLocalPair.VolumeCut>(actual.Length);
+        var bootstrap = new V8VolumeBootstrap(db);
+        foreach (var row in actual)
+        {
+            var original = pins.SingleOrDefault(c => c.Expected.VolumeId == row.VolumeId);
+            var ownerPins = pins.Where(c => c.IndependentlyPinnedOwner.UserId == row.OwnerId)
+                .Select(c => c.IndependentlyPinnedOwner.Fingerprint).Distinct(StringComparer.Ordinal).ToArray();
+            if (row.DeploymentId != deployment || row.VolumeId == Guid.Empty || row.KeyEpoch != 1
+                || row.ProtocolVersion != 8 || row.IsRetired || row.CatalogRevision is not long revision
+                || revision is < 0 or > V8PairedSnapshotVerifier.MaxReceipts || ownerPins.Length != 1
+                || original is not null && original.IndependentlyPinnedOwner.UserId != row.OwnerId)
+                throw new InvalidDataException("The authority is not part of the independent owner roster.");
+            var pin = new V8SlotSignerPin(row.OwnerId, ownerPins[0]);
+            if (original is not null && original.IndependentlyPinnedOwner != pin
+                || !await bootstrap.VerifyCreationProofAsync(deployment, row.VolumeId, pin, ct))
+                throw new InvalidDataException("The signed authority creation proof differs.");
+            derived.Add(new(new(deployment, row.VolumeId, 1, revision), pin));
+        }
+        if (pins.Any(p => !derived.Any(c => c.Expected.VolumeId == p.Expected.VolumeId
+            && c.IndependentlyPinnedOwner == p.IndependentlyPinnedOwner)))
+            throw new InvalidDataException("A prior independently pinned volume is missing.");
+        return Freeze(derived, deployment);
+    }
+
+    internal static string OwnerSetDigest(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> supplied, Guid deployment)
+    {
+        var cuts = Freeze(supplied, deployment);
+        return Digest(new { Format = "standard-local-v8-owners-v1", Pins = cuts.Select(c => new
+        { c.Expected.DeploymentId, c.Expected.VolumeId, c.Expected.KeyEpoch, c.IndependentlyPinnedOwner }) });
+    }
+
+    internal sealed record ActiveOwnerContext(V8StandardLocalEmptyLifecycle.Claim Claim,
+        V8StandardLocalStorageLayout Layout, LocalStorageProvider Legacy, LocalStorageProvider Objects,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> PriorCuts, int MaximumVolumes);
+
+    internal static async Task<bool> ConfirmActiveOwnerClaimInTransactionAsync(ActiveOwnerContext context,
+        AppDbContext db, V8SlotSignerPin pin, CancellationToken ct)
+    {
+        if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Transaction required.");
+        var active = context.Claim.Active;
+        if (active.WriterId is null || context.MaximumVolumes <= context.PriorCuts.Count
+            || context.MaximumVolumes > V8QuiescedLocalPair.MaxPairedVolumes
+            || OwnerSetDigest(context.PriorCuts, active.DeploymentId) != active.VerifiedOwnerSetSha256
+            || !context.PriorCuts.Any(c => c.IndependentlyPinnedOwner == pin))
+            return false;
+        var row = await V8StandardLocalEmptyLifecycle.Rows(db).SingleOrDefaultAsync(ct);
+        byte[] exact = V8StandardLocalBindingGate.Encode(active);
+        if (row is null || !exact.AsSpan().SequenceEqual(V8StandardLocalBindingGate.Encode(row))
+            || !await V8StandardLocalEmptyLifecycle.MarkersMatchAsync(context.Legacy, context.Objects, exact, ct))
+            return false;
+        // The claim row is checked under the SQLite write transaction. The
+        // complete prior/extended set must still be valid before any insert.
+        _ = await ReadPinnedCutsAsync(db, active.DeploymentId, context.PriorCuts, ct);
+        return await db.Users.AsNoTracking().AnyAsync(u => u.Id == pin.UserId, ct);
     }
 
     private static V8QuiescedLocalPair.VolumeCut[] Freeze(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> supplied, Guid deployment)
@@ -191,8 +290,7 @@ internal static class V8StandardLocalVerifiedLifecycle
             throw new InvalidDataException("The exact mixed source inventory exceeds its verification budget.");
         if (logical != await V8LocalWriterAdmission.LogicalMixedRowsDigestForDatabaseAsync(database, stop))
             throw new InvalidDataException("The logical stopped database changed.");
-        string owners = Digest(new { Format = "standard-local-v8-owners-v1", Pins = cuts.Select(c => new
-        { c.Expected.DeploymentId, c.Expected.VolumeId, c.Expected.KeyEpoch, c.IndependentlyPinnedOwner }) });
+        string owners = OwnerSetDigest(cuts, cuts[0].Expected.DeploymentId);
         string digest = Digest(new { Format = "standard-local-mixed-cut-v2", Owners = owners, Logical = logical, Inventory = inventory, LegacyInventory = legacyInventory,
             Volumes = reports.Select(r => new { r.Expected, r.Report.CatalogRevision, r.Report.Files, r.Report.CompletedReceipts,
                 r.Report.Objects, r.Report.CiphertextBytes, r.Report.ReferencedCiphertextSetSha256 }) });
@@ -227,6 +325,31 @@ internal static class V8StandardLocalVerifiedLifecycle
             files.Add(new(key, length, sha));
         }
         return files.OrderBy(x => x.Key, StringComparer.Ordinal).ToArray();
+    }
+
+    private static string CreateMixedStagingRoot(string backup)
+    {
+        string parent = V8NormalReadAdmission.RequireDirectory(Path.GetDirectoryName(backup)!);
+        string stage = Path.Combine(parent, ".v8-standard-pair-tmp-" + Guid.NewGuid().ToString("N"));
+        V8NormalReadAdmission.RejectLink(stage);
+        if (File.Exists(stage) || Directory.Exists(stage))
+            throw new InvalidDataException("A new mixed pair staging directory is required.");
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(stage);
+        else Directory.CreateDirectory(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return V8NormalReadAdmission.RequireDirectory(stage);
+    }
+
+    private static void TryRemoveEmptyMixedStagingRoot(string stage)
+    {
+        try
+        {
+            V8NormalReadAdmission.RejectLink(stage);
+            if (Directory.Exists(stage) && !Directory.EnumerateFileSystemEntries(stage).Any())
+                Directory.Delete(stage, recursive: false);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (InvalidDataException) { }
     }
 
     private static string RequireNewPair(V8StandardLocalStorageLayout layout, string path)

@@ -145,6 +145,7 @@ public partial class MainViewModel : ObservableObject
     private readonly SemaphoreSlim _driveOperations = new(1, 1);
     private readonly Func<Uri, HttpClient> _connect;
     private readonly Func<Uri, HttpClient>? _connectE2eeWrites;
+    private readonly Func<Uri, HttpClient> _connectV8SetupLogin;
     private readonly Func<Task> _unmountAll;
     private bool _signingOut;
 
@@ -155,9 +156,13 @@ public partial class MainViewModel : ObservableObject
 
     internal MainViewModel(Func<Uri, HttpClient> connect, Func<Task>? unmountAll = null,
         Func<Uri, HttpClient>? connectE2eeWrites = null,
-        Func<Uri, string, CistaNasV8SigningIdentityClient>? connectV8 = null)
+        Func<Uri, string, CistaNasV8SigningIdentityClient>? connectV8 = null,
+        Func<Uri, HttpClient>? connectV8SetupLogin = null)
     {
         _connect = connect;
+        _connectV8SetupLogin = connectV8SetupLogin ?? (uri => new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+            { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(30) });
         _connectE2eeWrites = connectE2eeWrites;
         _connectV8 = connectV8;
         _unmountAll = unmountAll ?? _mountService.UnmountAllAsync;
@@ -244,13 +249,15 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
+        string setupUsername = SetupUsername, setupPassword = SetupPassword;
+        SetupPassword = SetupConfirmPassword = "";
         IsBusy = true;
         StatusMessage = "セットアップ中...";
         CistaNasApiClient? api = null;
         try
         {
             api = ConnectSession();
-            var ok = await api.SetupAsync(SetupUsername, SetupPassword);
+            var ok = await api.SetupAsync(setupUsername, setupPassword);
             if (!ReferenceEquals(_api, api)) return;
             if (!ok)
             {
@@ -259,14 +266,14 @@ public partial class MainViewModel : ObservableObject
             }
 
             // 自動ログイン
-            var token = await api.LoginAsync(SetupUsername, SetupPassword);
+            var token = await api.LoginAsync(setupUsername, setupPassword);
             if (!ReferenceEquals(_api, api)) return;
             api.SetToken(token);
-            Username = SetupUsername;
+            Username = setupUsername;
             IsLoggedIn = true;
             IsAdmin = true;
             HasUsers = true;
-            StatusMessage = $"{SetupUsername} としてセットアップ完了。";
+            StatusMessage = $"{setupUsername} としてセットアップ完了。";
             _ = ProbeV8ReceiverAsync(api, token);
             await RefreshVolumesAsync();
         }
@@ -275,7 +282,12 @@ public partial class MainViewModel : ObservableObject
             if (ReferenceEquals(_api, api) || (api is null && !_signingOut))
                 StatusMessage = $"セットアップ失敗: {ex.Message}";
         }
-        finally { if (ReferenceEquals(_api, api) || (api is null && !_signingOut)) IsBusy = false; }
+        finally
+        {
+            setupPassword = "";
+            if (ReferenceEquals(_api, api) || (api is null && !_signingOut))
+            { SetupPassword = SetupConfirmPassword = ""; IsBusy = false; }
+        }
     }
 
     // ================================================================

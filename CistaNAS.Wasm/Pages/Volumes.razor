@@ -522,12 +522,17 @@ else
     {
         Auth.StateChanged += OnAuthStateChanged;
         Auth.SessionInvalidated += ClearSessionState;
+        if (await Profile.IsFirstSetupAsync())
+        {
+            Nav.NavigateTo("/v8-first-setup", replace: true);
+            return;
+        }
         if (await Profile.IsPreparedNormalAsync())
         {
             Nav.NavigateTo("/v8-owner", replace: true);
             return;
         }
-        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasExistingVolumeControlAsync();
+        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasSignedVolumeCreationAsync();
         _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
         try { _sharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
         await LoadVolumesAsync();
@@ -537,12 +542,17 @@ else
     {
         _creationProfileKnown = _showLegacyCreation = false;
         Profile.Invalidate();
+        if (await Profile.IsFirstSetupAsync())
+        {
+            Nav.NavigateTo("/v8-first-setup", replace: true);
+            return;
+        }
         if (await Profile.IsPreparedNormalAsync())
         {
             Nav.NavigateTo("/v8-owner", replace: true);
             return;
         }
-        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasExistingVolumeControlAsync();
+        _v8DefaultCreation = await Profile.IsMixedAsync() && await Profile.HasSignedVolumeCreationAsync();
         _creationProfileKnown = await Profile.IsCreationProfileKnownAsync();
     }
 

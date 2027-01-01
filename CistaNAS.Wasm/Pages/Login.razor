@@ -14,7 +14,7 @@
 @if (Auth.IsLoggedIn)
 {
     <p>既にログインしています。</p>
-    <a href="@(_preparedNormal ? "/v8-owner" : "/volumes")" class="btn btn-primary">ボリューム一覧へ</a>
+    @if (_known) { <a href="@EntryPath" class="btn btn-primary">@(_firstSetup ? "V8 初回設定へ" : "ボリューム一覧へ")</a> }
 }
 else
 {
@@ -42,7 +42,8 @@ else
 
 @code {
     private LoginModel _model = new();
-    private bool _loading, _preparedNormal;
+    private bool _loading, _preparedNormal, _firstSetup, _known;
+    private string EntryPath => _firstSetup ? "/v8-first-setup" : _preparedNormal ? "/v8-owner" : "/volumes";
     private string? _error;
     private readonly CancellationTokenSource _lifetime = new();
 
@@ -56,6 +57,8 @@ else
     {
         Auth.StateChanged += StateChanged;
         _preparedNormal = await Profile.UsesV8DefaultAsync();
+        _firstSetup = await Profile.IsFirstSetupAsync();
+        _known = await Profile.IsCreationProfileKnownAsync();
     }
 
     private async Task HandleLogin()
@@ -72,8 +75,11 @@ else
             {
                 Profile.Invalidate();
                 _preparedNormal = await Profile.UsesV8DefaultAsync();
+                _firstSetup = await Profile.IsFirstSetupAsync();
+                _known = await Profile.IsCreationProfileKnownAsync();
+                if (!_known) { _error = "接続方式を確認できません。"; return; }
                 Authentication.EnsureCurrent(version + 1, _lifetime.Token);
-                Nav.NavigateTo(_preparedNormal ? "/v8-owner" : "/volumes", forceLoad: false);
+                Nav.NavigateTo(EntryPath, forceLoad: false);
             }
             else
             {
@@ -91,6 +97,7 @@ else
         }
         finally
         {
+            _model.Password = "";
             _loading = false;
         }
     }

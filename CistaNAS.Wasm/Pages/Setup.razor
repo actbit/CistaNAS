@@ -4,10 +4,15 @@
 @inject AuthApiClient AuthApi
 @inject BrowserAuthenticationService Authentication
 @inject NavigationManager Nav
+@inject BrowserServingProfile Profile
 
 <PageTitle>初回セットアップ - CistaNAS</PageTitle>
 
-@if (_hasUsers)
+@if (!_profileChecked || !_known)
+{
+    <p>セットアップ方式を確認できません。サーバーを確認してください。</p>
+}
+else if (_hasUsers)
 {
     <p>既にセットアップ済みです。</p>
     <a href="/login" class="btn btn-primary">ログイン画面へ</a>
@@ -39,6 +44,8 @@ else
                         <label class="form-label">パスワード（確認）</label>
                         <InputText type="password" @bind-Value="_model.ConfirmPassword" class="form-control" />
                     </div>
+                    @if (!_firstSetup)
+                    {
                     <hr />
                     <div class="mb-3 form-check">
                         <InputCheckbox @bind-Value="_model.CreateVolume" class="form-check-input" id="chkVol" />
@@ -51,6 +58,7 @@ else
                             <InputText @bind-Value="_model.VolumeName" class="form-control" />
                         </div>
                     }
+                    }
                     <button type="submit" class="btn btn-primary w-100" disabled="@_loading">セットアップ完了</button>
                 </EditForm>
             </div>
@@ -62,7 +70,7 @@ else
     private bool _hasUsers = true; // 初期値 true（ロード中はセットアップ済みと表示）
     private SetupModel _model = new();
     private string? _error;
-    private bool _loading;
+    private bool _loading, _profileChecked, _firstSetup, _known;
     private readonly CancellationTokenSource _lifetime = new();
 
     private sealed class SetupModel
@@ -76,7 +84,14 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        try { _hasUsers = await AuthApi.HasAnyUsersAsync(_lifetime.Token); }
+        try
+        {
+            _firstSetup = await Profile.IsFirstSetupAsync();
+            _known = await Profile.IsCreationProfileKnownAsync();
+            _profileChecked = true;
+            if (_firstSetup) _model.CreateVolume = false;
+            if (_known) _hasUsers = await AuthApi.HasAnyUsersAsync(_lifetime.Token);
+        }
         catch (OperationCanceledException) { }
     }
 
@@ -101,10 +116,14 @@ else
 
             long version = Authentication.Version;
             string username = _model.Username, password = _model.Password;
-            string? volume = _model.CreateVolume ? _model.VolumeName : null;
+            Profile.Invalidate();
+            bool first = await Profile.IsFirstSetupAsync();
+            if (!await Profile.IsCreationProfileKnownAsync() || first != _firstSetup)
+            { _error = "セットアップ方式が変わりました。画面を開き直してください。"; return; }
+            string? volume = !first && _model.CreateVolume ? _model.VolumeName : null;
             await Authentication.SetupAsync(username, password, volume, version, _lifetime.Token);
             Authentication.EnsureCurrent(version + 1, _lifetime.Token);
-            Nav.NavigateTo("/volumes", forceLoad: false);
+            Nav.NavigateTo(_firstSetup ? "/v8-first-setup" : "/volumes", forceLoad: false);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -113,6 +132,7 @@ else
         }
         finally
         {
+            _model.Password = _model.ConfirmPassword = "";
             _loading = false;
         }
     }

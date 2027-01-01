@@ -27,17 +27,18 @@
 <div class="actions">
     @if (_profileChecked)
     {
-        <a id="home-volume-entry" href="@(_preparedNormal ? "v8-owner" : "volumes")" class="btn btn-primary btn-lg">ボリューム一覧</a>
+        <a id="home-volume-entry" href="@(_firstSetup ? "v8-first-setup" : _preparedNormal ? "v8-owner" : "volumes")" class="btn btn-primary btn-lg">@(_firstSetup ? "V8 初回設定" : "ボリューム一覧")</a>
     }
     @* <a href="upload" class="btn btn-outline-primary btn-lg">ファイルアップロード</a> *@
 </div>
 
 
 @code {
-    private bool _profileChecked, _preparedNormal;
+    private bool _profileChecked, _preparedNormal, _firstSetup;
     protected override async Task OnInitializedAsync()
     {
         _preparedNormal = await Profile.UsesV8DefaultAsync();
-        _profileChecked = true;
+        _firstSetup = await Profile.IsFirstSetupAsync();
+        _profileChecked = await Profile.IsCreationProfileKnownAsync();
     }
 }

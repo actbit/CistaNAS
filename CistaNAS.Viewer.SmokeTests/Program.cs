@@ -26,6 +26,7 @@ public sealed class NativeViewerSmokeApp : Application
     public static int Main(string[] args)
     {
         if (args is ["--windows-prepare-race", var clip]) return WindowsVideoPreparationSmokeApp.Run(clip);
+        if (args is ["--v8-first-setup-native", var root, var program, var hook]) return NativeV8FirstSetupSmokeApp.Run(root, program, hook);
         if (args is ["--preview-settings"]) return PreviewSettingsSmokeApp.Run();
         if (args is ["--japanese-font"]) return JapaneseFontSmokeApp.Run();
         if (args is ["--delayed-seek-notice", ..]) return DelayedSeekNoticeSmokeApp.Run(args[1..]);

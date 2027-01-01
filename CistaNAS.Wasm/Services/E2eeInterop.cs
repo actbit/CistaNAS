@@ -155,9 +155,10 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
             }, ct);
 
     internal async Task<V8IdentityEnrollment> PrepareV8EnrollmentAsync(CistaNasV8SigningIdentityClient client,
-        V8OwnSigningIdentity state, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
+        V8OwnSigningIdentity state, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct, bool firstSetup = false)
     {
-        if (communicationPassphraseUtf8.Length is < 1 or > 1024 || state.Enrollment is not null || !client.CanWriteExistingVolumeControlPlane)
+        if (communicationPassphraseUtf8.Length is < 1 or > 1024 || state.Enrollment is not null
+            || !(firstSetup ? client.IsStandardLocalFirstSetupSession : client.CanWriteExistingVolumeControlPlane))
             throw new CryptographicException("Invalid V8 enrollment scope or passphrase.");
         byte[] password = communicationPassphraseUtf8.ToArray();
         byte[] salt = V8CommunicationIdentity.CreateSalt();
@@ -170,7 +171,8 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
             baseKey = await mod.InvokeAsync<byte[]>("deriveV8CommunicationArgonBase", ct, password,
                 Convert.ToBase64String(salt), V8CommunicationIdentity.DerivationVersion);
             ct.ThrowIfCancellationRequested();
-            return client.PrepareEnrollmentFromArgonBase(state, baseKey, salt);
+            return firstSetup ? client.PrepareStandardFirstSetupEnrollmentFromArgonBase(state, baseKey, salt)
+                : client.PrepareEnrollmentFromArgonBase(state, baseKey, salt);
         }
         finally
         {
@@ -181,9 +183,15 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
 
     internal async Task<V8CommunicationIdentity.ScopedSigner> CreateV8OwnerSignerAsync(
         V8OwnerVolumesSession login, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
+        => await CreateV8ScopedSignerAsync(login.DeploymentId, login.Pin, login.SigningSalt,
+            login.SigningDerivationVersion, communicationPassphraseUtf8, ct);
+
+    internal async Task<V8CommunicationIdentity.ScopedSigner> CreateV8ScopedSignerAsync(Guid deploymentId,
+        V8SlotSignerPin pin, byte[] signingSalt, int derivationVersion,
+        ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
     {
         if (communicationPassphraseUtf8.Length is < 1 or > 1024
-            || login.SigningDerivationVersion != V8CommunicationIdentity.DerivationVersion)
+            || derivationVersion != V8CommunicationIdentity.DerivationVersion)
             throw new CryptographicException("Invalid V8 communication identity passphrase or derivation.");
         byte[] password = communicationPassphraseUtf8.ToArray();
         byte[]? baseKey = null;
@@ -195,10 +203,10 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
             var mod = await GetModule();
             ct.ThrowIfCancellationRequested();
             baseKey = await mod.InvokeAsync<byte[]>("deriveV8CommunicationArgonBase", ct, password,
-                Convert.ToBase64String(login.SigningSalt), login.SigningDerivationVersion);
+                Convert.ToBase64String(signingSalt), derivationVersion);
             ct.ThrowIfCancellationRequested();
-            signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, login.SigningSalt,
-                login.SigningDerivationVersion, login.DeploymentId, login.Pin);
+            signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, signingSalt,
+                derivationVersion, deploymentId, pin);
             ct.ThrowIfCancellationRequested();
             var owned = signer;
             signer = null;
