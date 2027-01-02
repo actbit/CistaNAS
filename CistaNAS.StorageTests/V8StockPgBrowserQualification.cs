@@ -218,7 +218,60 @@ internal static class V8StockPgBrowserQualification
                 Assert.Equal(expected, await ReadRecipient(secondPage));
                 Console.WriteLine($"V8_RISK_RECIPIENT_TWO_BROWSER ID=R-079 INDEPENDENT_UI_LOGINS PARALLEL_DOWNLOAD_G1 SHA={expected} ONE_LOGOUT_CLEARS_FIRST_SECOND_PREVIEW_AND_FULL_DOWNLOAD");
             }
-            else Assert.Equal(Convert.ToHexString(SHA256.HashData(Oracle)), await ReadRecipient(page));
+            else
+            {
+                // Real recipient UI on the prepared PostgreSQL/SeaweedFS origin.
+                // Repeatedly close the selected file (not just the text element),
+                // reselect and unlock it. No route mock, injected token, rate
+                // limit change, download or mutation during the measured cycle.
+                int previewWrites = 0, previewChunks = 0, previewLimited = 0, previewDownloads = 0;
+                bool measuring = true;
+                page.Request += (_, request) =>
+                {
+                    if (!Volatile.Read(ref measuring)) return;
+                    string path = new Uri(request.Url).AbsolutePath;
+                    if (path.StartsWith("/api/v8/", StringComparison.Ordinal)
+                        && request.Method is ("POST" or "PUT" or "PATCH" or "DELETE"))
+                        Interlocked.Increment(ref previewWrites);
+                    if (path.StartsWith("/api/v8/", StringComparison.Ordinal)
+                        && path.Contains("/chunks/", StringComparison.Ordinal))
+                        Interlocked.Increment(ref previewChunks);
+                };
+                page.Response += (_, response) => { if (Volatile.Read(ref measuring) && response.Status == 429) Interlocked.Increment(ref previewLimited); };
+                page.Download += (_, _) => { if (Volatile.Read(ref measuring)) Interlocked.Increment(ref previewDownloads); };
+                string? revision = await page.Locator("#v8-received-revision").TextContentAsync();
+                Assert.False(string.IsNullOrWhiteSpace(revision));
+                var selectedFile = page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button,
+                    new() { Name = "ファイル: " + FileName, Exact = true });
+                var close = page.GetByRole(AriaRole.Button, new() { Name = "プレビューを閉じる", Exact = true });
+                double heapBefore = await page.EvaluateAsync<double>("() => performance.memory?.usedJSHeapSize ?? -1");
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 100; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    // OpenRecipient selected the file for the first cycle.
+                    if (i > 0) await selectedFile.ClickAsync(new() { Timeout = timeout });
+                    await ShowPreview(page);
+                    await Assertions.Expect(page.Locator("#v8-received-error")).ToHaveCountAsync(0);
+                    await close.ClickAsync(new() { Timeout = timeout });
+                    await Assertions.Expect(page.Locator("#v8-received-preview-text")).ToHaveCountAsync(0);
+                    await Assertions.Expect(page.Locator("#v8-received-preview-image")).ToHaveCountAsync(0);
+                    await Assertions.Expect(page.Locator("#v8-received-preview")).ToHaveCountAsync(0);
+                    await Assertions.Expect(page.Locator("#v8-received-slot-password")).ToHaveValueAsync("");
+                }
+                Volatile.Write(ref measuring, false);
+                elapsed.Stop();
+                double heapAfter = await page.EvaluateAsync<double>("() => performance.memory?.usedJSHeapSize ?? -1");
+                Assert.Equal(0, Volatile.Read(ref previewWrites));
+                Assert.Equal(0, Volatile.Read(ref previewDownloads));
+                Assert.Equal(0, Volatile.Read(ref previewLimited));
+                Assert.True(Volatile.Read(ref previewChunks) > 0);
+                Assert.Equal(revision, await page.Locator("#v8-received-revision").TextContentAsync());
+                Console.WriteLine($"V8_R296_PG_BROWSER_RECIPIENT_ACTUAL_PREVIEW_CYCLES TEXT=100 ELAPSED_MS={elapsed.ElapsedMilliseconds} CHUNK_REQUESTS={Volatile.Read(ref previewChunks)} JS_HEAP_BEFORE={heapBefore} JS_HEAP_AFTER={heapAfter} DOM_CLEARED_EACH_CLOSE NO_WRITES NO_DOWNLOADS NO_RATE_REJECTIONS REVISION_UNCHANGED");
+                // Original explicit download and independent pair verification remain.
+                await selectedFile.ClickAsync(new() { Timeout = timeout });
+                Assert.Equal(Convert.ToHexString(SHA256.HashData(Oracle)), await ReadRecipient(page));
+            }
         }
         Console.WriteLine($"V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA={Convert.ToHexString(SHA256.HashData(Oracle))}");
         return (volume, slot);
