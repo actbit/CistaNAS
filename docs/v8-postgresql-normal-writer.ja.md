@@ -15,3 +15,7 @@
 ## 通常 HTTPS 書込みの追加実証（2027-01-02）
 
 [同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043) は同名・別操作 ID の片方のみ確定（敗者409・本文取得/ステージ/admission/receiptなし）、[順序外保存](https://github.com/actbit/CistaNAS/actions/runs/53298511711) は欠落 ordinal の確定を拒否して旧 G1 を維持し同一操作を確定。[#526](https://github.com/actbit/CistaNAS/pull/526) の実 [Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53304962930)・[Windows Dokan](https://github.com/actbit/CistaNAS/actions/runs/53304962896) の競合では2ファイルの3世代独立復元 SHA と receipt が一致し敗者の admission はなし。 [4GiB+1 B の実 Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53295591263) は明示大容量プロファイルで3世代全 SHA と独立復元を確認した。性能保証、無条件の大容量許可、別物理構成への安全な復旧再稼働は含まない。
+
+追加の [PG/S3 root 上限](https://github.com/actbit/CistaNAS/actions/runs/53308562109) と [SQLite 固定世代・再送](https://github.com/actbit/CistaNAS/actions/runs/53308568732)（`f859aa389`）では、64 root の独立復元と65件目の書込前拒否、旧 G1/G2 固定読取・同一 receipt・独立 SHA を確認。[S3 実容量枯渇](https://github.com/actbit/CistaNAS/actions/runs/53311772158) は初回・更新時とも旧確定状態を保全。初回試験は容量解放直後の G2 再送が HTTP 500 で失敗し、変更なしの再実行で同一暗号文再送と独立 G1/G2・現行 G3 SHA が一致した。容量回復後の即時再開・所要時間は未保証。
+
+[96MiB の実 FUSE ページ試験](https://github.com/actbit/CistaNAS/actions/runs/53311776312) は100,663,296 B の G1–G3 の独立 SHA が一致し、fsync は13.708/15.130/1.720秒。G2 の1 B変更は95 GET（5.411秒）・96 stage（7.953秒）。4GiB+1 B では4096 GET（316.459秒）・4097 stage（516.210秒）・final（44.427秒）。現行 G1→G2 は署名済前世代の全量を送る scoped sequential bootstrap、差分 capability は G2 以降（target G3）。初回更新の高速化は署名付き系譜、exact receipt、保持された不変オブジェクト、独立復元の整合が必要な未実装課題。性能保証・writer gate 緩和ではない。

@@ -15,3 +15,5 @@
 ## 同時予約と大容量実測（2027-01-02）
 
 [実 PG/S3 同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043) で同一名前への二つの予約を競合させ、一方のみを確定し他方は HTTP 409、本文取得・stage・admission・receipt なし。独立復元3ファイルの SHA 一致。明示的に拡大した容量と停止時検証予算の [4GiB+1 B 実 Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53295591263) は G1–G3 を独立復元した。これらは上限値を既定で引き上げるものではない。
+
+追加の [PG/S3 root 上限](https://github.com/actbit/CistaNAS/actions/runs/53308562109) と [SQLite 固定世代・再送](https://github.com/actbit/CistaNAS/actions/runs/53308568732)（`f859aa389`）では、64 root の独立復元と65件目の書込前拒否、旧 G1/G2 固定読取・同一 receipt・独立 SHA を確認。[S3 実容量枯渇](https://github.com/actbit/CistaNAS/actions/runs/53311772158) は初回・更新時とも旧確定状態を保全。初回試験は容量解放直後の G2 再送が HTTP 500 で失敗し、変更なしの再実行で同一暗号文再送と独立 G1/G2・現行 G3 SHA が一致した。容量回復後の即時再開・所要時間は未保証。
