@@ -190,3 +190,27 @@ recipient_pid=""
 grep -F 'ANDROID_UI_FIXTURE_FINISHED' "$results/recipient-real-lock.trx"
 echo QA_HOSTED_ANDROID_REAL_SIGNED_RECIPIENT_LOCK_PASS
 
+# Exercise the already merged StandardLocal unused and active receiver-slot
+# edit through the same dedicated isolated Android smoke app. The fixture
+# owns its loopback HTTPS server, app PID, one-shot config and reverse mapping.
+test "$("$adb" devices | tail -n+2 | grep -v '^[[:space:]]*$' | tr -d '\r')" = $'emulator-5554\tdevice'
+test "$("$adb" -s emulator-5554 shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+test "$("$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
+mkdir -p "$results/standardlocal-slot-edit"
+CISTANAS_QA_ANDROID_SLOT_EDIT_ADB="$adb" \
+  CISTANAS_QA_ANDROID_SLOT_EDIT_SERIAL=emulator-5554 \
+  CISTANAS_QA_ANDROID_SLOT_EDIT_EVIDENCE_DIR="$results/standardlocal-slot-edit" \
+  timeout --kill-after=10s 600s dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj \
+  --no-build -p:V8PgNativeQualification=true \
+  --filter "FullyQualifiedName=CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryUnusedReceiverSlotEditThroughActualAndroidAndIndependentBackups" \
+  --logger "console;verbosity=normal" --logger "trx;LogFileName=standardlocal-android-slot-edit.trx" --results-directory "$results"
+report="$results/standardlocal-android-slot-edit.trx"
+for marker in \
+  V8_STANDARD_LOCAL_ACTUAL_ANDROID_UNUSED_SLOT_EDIT_SIGNED_READBACK_SAME_KEM_LOGOUT \
+  V8_STANDARD_LOCAL_ACTUAL_ANDROID_ACTIVE_SLOT_EDIT_SIGNED_READBACK_SAME_KEM_LOGOUT \
+  V8_STANDARD_LOCAL_ANDROID_EDIT_INDEPENDENT_EXACT_SIGNED_POLICY \
+  V8_STANDARD_LOCAL_ANDROID_ACTIVE_EDIT_INDEPENDENT_EXACT_CURRENT_AND_RETAINED_SIGNED_POLICIES; do
+  grep -F "$marker" "$report"
+done
+test "$(find "$results/standardlocal-slot-edit" -type f -name edited-slot.png | wc -l)" -eq 2
+echo QA_HOSTED_ANDROID_STANDARDLOCAL_UNUSED_AND_ACTIVE_SLOT_EDIT_PASS
