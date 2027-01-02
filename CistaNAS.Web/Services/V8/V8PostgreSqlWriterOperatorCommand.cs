@@ -17,6 +17,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
 {
     internal const string Prepare = "--v8-prepare-stopped-postgresql-writer";
     internal const string Inspect = "--v8-inspect-stopped-postgresql-writer";
+    internal const string VerifyDetachedCopy = "--v8-verify-detached-postgresql-copy";
     internal const string Close = "--v8-close-stopped-postgresql-writer";
     internal const string UpgradeSlotHistory = "--v8-upgrade-stopped-postgresql-slot-history";
     internal const string ResumeSlotHistory = "--v8-resume-stopped-postgresql-slot-history";
@@ -24,23 +25,27 @@ internal static class V8PostgreSqlWriterOperatorCommand
     private const string Stop = "--confirm-all-writers-stopped-and-drained";
     private const string Retain = "--confirm-source-retained", Restored = "--confirm-retained-db-restored-from-dump";
     private const string Compatible = "--qualify-compatible-s3";
+    private const string ConfirmCompatibleEndpoint = "--confirm-compatible-s3-endpoint";
     private const string Bytes = "--max-ciphertext-bytes", Seconds = "--verification-timeout-seconds";
     private const string WriterId = "--expected-writer-id", Revision = "--expected-revision";
     private const string Pair = "--retained-pair", Cuts = "--cuts-json", PriorCuts = "--prior-cuts-json";
-    internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close or UpgradeSlotHistory or ResumeSlotHistory;
+    internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close or UpgradeSlotHistory or ResumeSlotHistory or VerifyDetachedCopy;
 
     internal static async Task<int> RunAsync(string[] args)
     {
         if (args.Length == 0 || !IsCommand(args[0])) return Refuse("InvalidArguments", 2);
         string action = args[0];
         bool upgrade = action is UpgradeSlotHistory or ResumeSlotHistory;
+        bool verifyCopy = action == VerifyDetachedCopy;
         string[] required = action == Inspect ? [] : action == Prepare ? [Pair, Cuts] :
-            upgrade ? [Pair, Cuts, UpgradeIntent] : [Pair, Cuts, WriterId, Revision];
+            verifyCopy ? [Pair, Cuts, Revision] : upgrade ? [Pair, Cuts, UpgradeIntent] : [Pair, Cuts, WriterId, Revision];
         if (args is [_, "--help"])
         {
             Console.WriteLine($"{action} {string.Join(" ", required.Select(f => f + " <value>"))} {Stop}" +
-                (action == Inspect ? "" : $" {Retain} {Restored} [{Compatible}] [{Bytes} <bytes> {Seconds} <seconds>]" + (action == Close ? $" [{PriorCuts} <absolute-path>]" : "")));
+                (action == Inspect ? "" : $" {Retain} {Restored} [{(verifyCopy ? ConfirmCompatibleEndpoint : Compatible)}] [{Bytes} <bytes> {Seconds} <seconds>]" + (action == Close ? $" [{PriorCuts} <absolute-path>]" : "")));
             Console.WriteLine("Configure target CistaNas__Database__Provider=postgresql, CistaNas__Database__ConnectionString and CistaNas__Storage__Provider=s3, BucketOrContainer, PathPrefix, RegionOrConnectionString, EndpointOverride, EnableImmutableCreate. Use AWS credential chain. Retained connection: CISTANAS_V8_RETAINED_PG_CONNECTION. Never pass credentials on the command line.");
+            if (verifyCopy)
+                Console.WriteLine("Verify an independently restored mixed copy against an exact retained closed revision. No DB or marker writes, no storage qualification, no admission, no HTTP host. This result cannot enable serving.");
             if (upgrade)
                 Console.WriteLine("Independently restore the exact old closed dump into three separate PostgreSQL databases. In addition to CISTANAS_V8_RETAINED_PG_CONNECTION use CISTANAS_V8_UPGRADE_CANDIDATE_PG_CONNECTION and CISTANAS_V8_UPGRADE_PROJECTION_PG_CONNECTION. The commands require retained delta history and an independent intent path outside the retained pair. Initial upgrade requires an absent intent; explicit recovery requires the exact existing v2 intent and fresh independent old-schema restores. No writer starts.");
             return 0;
@@ -50,7 +55,8 @@ internal static class V8PostgreSqlWriterOperatorCommand
         for (int i = 1; i < args.Length; i++)
         {
             string key = args[i];
-            if (key == Stop || action != Inspect && (key is Retain or Restored or Compatible))
+            if (key == Stop || action != Inspect && (key is Retain or Restored)
+                || action != Inspect && !verifyCopy && key == Compatible || verifyCopy && key == ConfirmCompatibleEndpoint)
             { if (!flags.Add(key)) return Refuse("InvalidArguments", 2); continue; }
             if ((!required.Contains(key, StringComparer.Ordinal) && !(action != Inspect && (key is Bytes or Seconds)) && !(action == Close && key == PriorCuts))
                 || ++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--", StringComparison.Ordinal)
@@ -64,6 +70,8 @@ internal static class V8PostgreSqlWriterOperatorCommand
         Guid writer = Guid.Empty, revision = Guid.Empty;
         if (action == Close && (!Guid.TryParseExact(fields[WriterId], "D", out writer) || writer == Guid.Empty
             || !Guid.TryParseExact(fields[Revision], "D", out revision) || revision == Guid.Empty)) return Refuse("InvalidArguments", 2);
+        if (verifyCopy && (!Guid.TryParseExact(fields[Revision], "D", out revision) || revision == Guid.Empty))
+            return Refuse("InvalidArguments", 2);
         var budget = V8PairVerificationBudget.Default;
         if (fields.ContainsKey(Bytes) || fields.ContainsKey(Seconds))
         {
@@ -90,7 +98,7 @@ internal static class V8PostgreSqlWriterOperatorCommand
                 || string.IsNullOrWhiteSpace(v8Location.Bucket) || string.IsNullOrWhiteSpace(v8Location.Prefix)
                 || v8Location.Prefix.Trim('/').Length == 0 || v8Location.Prefix != v8Location.Prefix.Trim()
                 || action != Inspect && (!storage.EnableImmutableCreate || !storage.S3ConditionalRequests.PutIfNoneMatch || !storage.S3ConditionalRequests.PutIfMatch)
-                || action != Inspect && (!string.IsNullOrEmpty(storage.EndpointOverride) != flags.Contains(Compatible)))
+                || action != Inspect && (!string.IsNullOrEmpty(storage.EndpointOverride) != flags.Contains(verifyCopy ? ConfirmCompatibleEndpoint : Compatible)))
                 return Refuse("ExplicitQualifiedPostgreSqlS3ConfigurationRequired", 2);
             if (storage.EndpointOverride is { Length: > 0 } endpoint && (!Uri.TryCreate(endpoint, UriKind.Absolute, out var parsed)
                 || parsed.Scheme is not ("https" or "http") || parsed.UserInfo.Length != 0 || parsed.Query.Length != 0 || parsed.Fragment.Length != 0))
@@ -130,6 +138,16 @@ internal static class V8PostgreSqlWriterOperatorCommand
             var retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory)));
             if (mixed is not null)
                 mixed = mixed with { Retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, "legacy-objects"))) };
+            if (verifyCopy)
+            {
+                if (mixed is null || !options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs)
+                    return Refuse("ExplicitStrictMixedDetachedCopyRequired", 3);
+                int volumes = await V8PostgreSqlWriterAdmission.VerifyDetachedClosedMixedCopyAsync(
+                    retainedDb, retained, db, candidate, cuts, revision, true, budget, mixed, cancel.Token);
+                Console.WriteLine(JsonSerializer.Serialize(new { detachedCopyVerified = true, closedRevision = revision,
+                    volumes, writerAdmissionGranted = false, ordinaryWriterStarted = false, normalReadServingStarted = false }));
+                return 0;
+            }
             if (upgrade)
             {
                 if (!options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs
