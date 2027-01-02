@@ -783,14 +783,11 @@ public static class ApiEndpoints
         })
         .WithName("SetUserSharingEnabled");
 
-        account.MapPost("/users", async (HttpContext ctx, AccountService accountSvc) =>
+        account.MapPost("/users", async (CreateUserRequest body, HttpContext ctx, AccountService accountSvc) =>
         {
             string? caller = ctx.User.Identity?.Name;
             if (string.IsNullOrEmpty(caller)) return Results.Unauthorized();
             if (!ctx.User.IsInRole("admin")) return Results.Forbid();
-
-            var body = await ctx.Request.ReadFromJsonAsync<CreateUserRequest>();
-            if (body is null) return Results.BadRequest(new { error = "リクエストボディが無効です。" });
 
             try
             {
@@ -799,6 +796,7 @@ public static class ApiEndpoints
             }
             catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
         })
+        .RequireAuthorization(CistaAuthorities.AdminOnly)
         .WithName("CreateUser");
 
         account.MapDelete("/users/{username}", async (string username, HttpContext ctx, AccountService accountSvc) =>

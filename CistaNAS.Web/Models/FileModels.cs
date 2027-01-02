@@ -95,7 +95,7 @@ public sealed class E2eeCatalogConflictException(string message) : Exception(mes
 /// <remarks>Username フィールドは互換性のために残しているが、サーバー側では使用しない（認証済みユーザーをオーナーとする）。</remarks>
 public sealed record E2eeCreateVolumeRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string VolumeName,
-    [StringLength(128)] string? Username,
+    string? Username,
     [Required] VolumeHeader.UserWrappedKey WrappedMasterKey,
     [Range(4096, 67108864)] int ChunkSize = 1048576);
 
@@ -314,7 +314,7 @@ public sealed record E2eeSetQuotaRequest([Range(0, long.MaxValue)] long MaxBytes
 
 /// <summary>E2EE 共有時の鍵追加リクエスト。</summary>
 public sealed record E2eeAddWrappedKeyRequest(
-    [Required] [StringLength(128)] string Username,
+    [Required] string Username,
     [Required] VolumeHeader.UserWrappedKey WrappedMasterKey, int? ExpectedKeyEpoch = null);
 
 public sealed record E2eeLegacySaveReceipt(Guid Id, string Fingerprint, long Generation);
@@ -345,7 +345,7 @@ public sealed record CreateGroupE2eeVolumeRequest(
     [Range(4096, 67108864)] int ChunkSize = 1048576);
 public sealed record AddE2eeWrappedKeysBatchRequest(
     [Required] [MaxLength(1024)] Dictionary<string, VolumeHeader.UserWrappedKey> WrappedKeys, int? ExpectedKeyEpoch = null);
-public sealed record CreateInvitationRequest([Required] [StringLength(128)] string TargetUsername);
+public sealed record CreateInvitationRequest([Required] string TargetUsername);
 public sealed record AcceptInvitationRequest(
     [Required] [StringLength(Services.InvitationService.MaxEncryptedPublicKeyLength, MinimumLength = 1)] string EncryptedPublicKey,
     [Required] [StringLength(512, MinimumLength = 1)] string Nonce);
