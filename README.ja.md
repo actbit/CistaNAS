@@ -22,6 +22,8 @@
 
 追加の [PG/S3 同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043)、[SQLite](https://github.com/actbit/CistaNAS/actions/runs/53298516855)・[PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53298511711) の順序外書込み、[#526](https://github.com/actbit/CistaNAS/pull/526) の実 [Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53304962930)・[Windows Dokan](https://github.com/actbit/CistaNAS/actions/runs/53304962896) 競合書込みが合格。明示した大容量プロファイルでは [4GiB+1 B](https://github.com/actbit/CistaNAS/actions/runs/53295591263) の実 Linux FUSE 3世代書込・全 SHA・独立復元を確認しました。大容量時の確定・全量読取の時間は長く、性能の合格・既定上限の変更を意味しません。
 
+追加の [PG/S3 root 上限](https://github.com/actbit/CistaNAS/actions/runs/53308562109) と [SQLite 固定世代・再送](https://github.com/actbit/CistaNAS/actions/runs/53308568732)（`f859aa389`）では、64 root の独立復元と65件目の書込前拒否、旧 G1/G2 固定読取・同一 receipt・独立 SHA を確認。[S3 実容量枯渇](https://github.com/actbit/CistaNAS/actions/runs/53311772158) は初回・更新時とも旧確定状態を保全。初回試験は容量解放直後の G2 再送が HTTP 500 で失敗し、変更なしの再実行で同一暗号文再送と独立 G1/G2・現行 G3 SHA が一致した。容量回復後の即時再開・所要時間は未保証。 [96MiB 試験](https://github.com/actbit/CistaNAS/actions/runs/53311776312) も3世代の独立 SHA 一致。初回更新は差分ではなく全量 bootstrap。
+
 - [V8 設計](docs/CistaNAS-v8-volume-slots-design.md)
 - [現行の構成、書き込み資格、復元手順と制約](docs/v8-current-status.ja.md)
 - [全ドキュメント索引](docs/README.md)
