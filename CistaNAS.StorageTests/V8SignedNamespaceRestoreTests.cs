@@ -1822,6 +1822,111 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 restoredV8Bucket, owner, stockLoginPassword);
                             await restoredProtocol.VerifyRestoredClaimRefusesBeforeListenAsync(actualCuts);
                             await restoredProtocol.VerifyRestoredClaimRefusesUnpreparedModesBeforeListenAsync();
+                            // The new offline preflight certifies only the detached
+                            // copies. It cannot grant admission or start any listener.
+                            // Use the real operator entry point and exact closed revision.
+                            string preflightCuts = Path.Combine(root.FullName, "r139-detached-cuts.json");
+                            await File.WriteAllTextAsync(preflightCuts, JsonSerializer.Serialize(actualCuts.Select(c => new
+                            {
+                                deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
+                                keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
+                                ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint
+                            })));
+                            async Task VerifyDetachedOperatorAsync(Guid revision, int expectedExit, string? v8Bucket = null)
+                            {
+                                string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
+                                var start = new ProcessStartInfo("dotnet")
+                                {
+                                    UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+                                    WorkingDirectory = Path.GetDirectoryName(program)!
+                                };
+                                foreach (string arg in new[] { program, V8PostgreSqlWriterOperatorCommand.VerifyDetachedCopy,
+                                    "--retained-pair", retainedPair, "--cuts-json", preflightCuts, "--expected-revision", revision.ToString("D"),
+                                    "--confirm-all-writers-stopped-and-drained", "--confirm-source-retained",
+                                    "--confirm-retained-db-restored-from-dump", "--confirm-compatible-s3-endpoint",
+                                    "--max-ciphertext-bytes", budget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                    "--verification-timeout-seconds", "120" }) start.ArgumentList.Add(arg);
+                                var env = start.Environment;
+                                env["CistaNas__Database__Provider"] = "postgresql";
+                                env["CistaNas__Database__ConnectionString"] = restoredCandidate.Database.GetConnectionString()!;
+                                env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = retainedDb.Database.GetConnectionString()!;
+                                env["CistaNas__Storage__Provider"] = "s3";
+                                env["CistaNas__Storage__BucketOrContainer"] = restoredLegacyBucket;
+                                env["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+                                env["CistaNas__Storage__EndpointOverride"] = endpoint.AbsoluteUri;
+                                env["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-r139-restored";
+                                env["CistaNas__Storage__EnableImmutableCreate"] = "true";
+                                env["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+                                env["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+                                env.Remove("AWS_SESSION_TOKEN");
+                                const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
+                                env[mode + "RequireSignedVolumeCreationProofs"] = "true";
+                                env[mode + "MixedLegacy__Enabled"] = "true";
+                                env[mode + "MixedLegacy__V8BucketOrContainer"] = v8Bucket ?? restoredV8Bucket;
+                                env[mode + "MixedLegacy__V8PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-r139-restored";
+                                env[mode + "MixedLegacy__VerificationMaxBytes"] = legacyBudget.MaxCiphertextBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                                env[mode + "MixedLegacy__VerificationTimeoutSeconds"] = "120";
+                                using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                                using var process = Process.Start(start) ?? throw new IOException("Detached verification operator unavailable.");
+                                try
+                                {
+                                    var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token);
+                                    var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
+                                    await Task.WhenAll(process.WaitForExitAsync(deadline.Token), stdout, stderr);
+                                    Assert.Equal(expectedExit, process.ExitCode);
+                                    Assert.DoesNotContain("Now listening on:", await stdout);
+                                    Assert.DoesNotContain("Now listening on:", await stderr);
+                                    if (expectedExit == 0)
+                                    {
+                                        using var result = JsonDocument.Parse(await stdout);
+                                        Assert.True(result.RootElement.GetProperty("detachedCopyVerified").GetBoolean());
+                                        Assert.Equal(revision, result.RootElement.GetProperty("closedRevision").GetGuid());
+                                        Assert.Equal(actualCuts.Length, result.RootElement.GetProperty("volumes").GetInt32());
+                                        Assert.False(result.RootElement.GetProperty("writerAdmissionGranted").GetBoolean());
+                                        Assert.False(result.RootElement.GetProperty("ordinaryWriterStarted").GetBoolean());
+                                        Assert.False(result.RootElement.GetProperty("normalReadServingStarted").GetBoolean());
+                                    }
+                                    else Assert.Equal("PairUnavailableOrUncertain", (await stderr).Trim());
+                                }
+                                finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+                            }
+                            await VerifyDetachedOperatorAsync(Guid.NewGuid(), 3);
+                            await VerifyDetachedOperatorAsync(sourceClosed.State.Revision, 0);
+
+                            // A complete signed namespace alone is insufficient:
+                            // verify a separate synthetic V8 bucket with an extra
+                            // unreferenced object, leaving the positive copy intact.
+                            string extraV8Bucket = "qa-mixed-extra-" + Guid.NewGuid().ToString("N");
+                            using (var sdk = new AmazonS3Client(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!,
+                                Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!, new AmazonS3Config
+                                { RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true }))
+                                await sdk.PutBucketAsync(extraV8Bucket, default);
+                            await using var extraV8 = OpenMultiSeaweedFixture("-r139-restored", false, extraV8Bucket);
+                            Assert.Empty(await extraV8.ListAsync(null));
+                            await extraV8.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                            foreach (string key in await retainedV8.ListAsync(null))
+                            {
+                                byte[] bytes = Assert.IsType<byte[]>(await retainedV8.ReadAsync(key));
+                                using var data = new MemoryStream(bytes, writable: false);
+                                Assert.True(await extraV8.TryCreateImmutableAsync(key, data));
+                            }
+                            const string extraKey = "v8/fixture-independent-orphan.bin";
+                            byte[] extraBytes = [19, 39, 81];
+                            using (var orphan = new MemoryStream(extraBytes, writable: false))
+                                Assert.True(await extraV8.TryCreateImmutableAsync(extraKey, orphan));
+                            foreach (var cut in actualCuts)
+                                Assert.Equal(await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(retainedDb, retainedV8,
+                                    cut.Expected, cut.IndependentlyPinnedOwner, default, budget),
+                                    await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredCandidate, extraV8,
+                                    cut.Expected, cut.IndependentlyPinnedOwner, default, budget));
+                            var extraBefore = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(extraV8, budget.MaxCiphertextBytes);
+                            Assert.NotEqual(restoredV8Before, extraBefore);
+                            Assert.Equal(restoredV8Before.Objects + 1, extraBefore.Objects);
+                            await VerifyDetachedOperatorAsync(sourceClosed.State.Revision, 3, extraV8Bucket);
+                            Assert.Equal(extraBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(extraV8, budget.MaxCiphertextBytes));
+                            Assert.Equal(extraBytes, await extraV8.ReadAsync(extraKey));
+                            Assert.Null(await V8WriterStorageAdmission.ReadAsync(extraV8, default));
+
                             Assert.Equal(sourceClosed, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed));
                             Assert.Equal(copied, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(restoredCandidate, restoredV8, default, restoredMixed));
                             Assert.Null(await V8WriterStorageAdmission.ReadAsync(restoredV8, default));
@@ -1837,6 +1942,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await using (var r139DumpStream = File.OpenRead(dumpPath)) Assert.Equal(dumpSha, await SHA256.HashDataAsync(r139DumpStream));
                             Console.WriteLine("V8_R139_PG_INDEPENDENT_CLOSED_RESTORE EXACT_PAIRED_DATA COPIED_CLAIM_PREPARE_REFUSED ORDINARY_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
                             Console.WriteLine("V8_R139_PG_RESTORED_UNPREPARED_ORDINARY_AND_LOCAL_READ_ONLY_REFUSED_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
+                            Console.WriteLine("V8_R139_PG_DETACHED_COPY_OPERATOR EXACT_CLOSED_REVISION_VERIFIED WRONG_REVISION_REFUSED NO_ADMISSION NO_LISTENER BOTH_DB_AND_STORES_UNCHANGED");
+                            Console.WriteLine("V8_R139_PG_DETACHED_FULL_PHYSICAL_V8_INVENTORY EXTRA_UNREFERENCED_OBJECT_REFUSED SIGNED_NAMESPACE_EQUAL ALL_COPIES_UNCHANGED");
                         }
 
 

@@ -58,6 +58,53 @@ internal static partial class V8PostgreSqlWriterAdmission
             throw new InvalidDataException("Preparation incomplete; serving must remain refused.");
     }
 
+    // Verification of a detached, independently restored mixed copy is not
+    // writer admission. In particular the copied claim is deliberately left
+    // bound to its original physical location; no markers or DB rows change.
+    internal static async Task<int> VerifyDetachedClosedMixedCopyAsync(AppDbContext retainedDb, IStorageProvider retained,
+        AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
+        Guid expectedClosedRevision, bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget,
+        V8MixedLegacyStorageSet mixed, CancellationToken ct = default)
+    {
+        if (!allWritersStoppedAndSourceRetained || expectedClosedRevision == Guid.Empty)
+            throw new InvalidDataException("Exact independently retained closed revision required.");
+        var cuts = Freeze(suppliedCuts);
+        var retainedLegacy = mixed.RequireRetained(candidate, retained);
+        string targetIdentity = await IndependentlyLocatedAsync(retainedDb, retained, candidateDb, candidate, ct, mixed);
+        var source = await ReadDbAsync(retainedDb, ct);
+        if (source is null || source.WriterId is not null || source.Revision != expectedClosedRevision
+            || source.DeploymentId != cuts[0].Expected.DeploymentId || source.StorageIdentitySha256 == targetIdentity
+            || await ReadDbAsync(candidateDb, ct) != source)
+            throw new InvalidDataException("The detached copy does not match the exact retained closed claim.");
+        // These are detached object copies, not prepared writer locations.
+        // Do not qualify storage, write a marker, or clear a copied claim.
+        if (!await UnmarkedAsync())
+            throw new InvalidDataException("Detached verification requires all four object copies unmarked.");
+        var a = await VerifyAsync(retainedDb, retained, cuts, budget, ct, true, retainedLegacy, mixed.Budget);
+        var b = await VerifyAsync(candidateDb, candidate, cuts, budget, ct, true, mixed.Live, mixed.Budget);
+        if (a != b || a.Owners != source.VerifiedOwnerSetSha256 || a.Digest != source.VerifiedCutSha256)
+            throw new InvalidDataException("The detached mixed logical cut differs.");
+        // The signed cut covers referenced V8 data. A detached complete copy
+        // must also match every retained physical object, without treating an
+        // unreferenced object as reclaimable or modifying either copy.
+        using var inventoryDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        inventoryDeadline.CancelAfter(budget.PerVerificationTimeout);
+        var retainedObjects = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(retained, budget.MaxCiphertextBytes, inventoryDeadline.Token);
+        var candidateObjects = await V8MixedLegacyCutVerifier.ComputeObjectsAsync(candidate, budget.MaxCiphertextBytes, inventoryDeadline.Token);
+        if (retainedObjects != candidateObjects
+            || await ReadDbAsync(retainedDb, inventoryDeadline.Token) != source
+            || await ReadDbAsync(candidateDb, inventoryDeadline.Token) != source
+            || !await UnmarkedAsync())
+            throw new InvalidDataException("The detached mixed cut differs or changed during verification.");
+        return cuts.Length;
+
+        async Task<bool> UnmarkedAsync()
+            => await V8WriterStorageAdmission.ReadAsync(retained, ct) is null
+                && await V8WriterStorageAdmission.ReadAsync(retainedLegacy, ct) is null
+                && await V8WriterStorageAdmission.ReadAsync(candidate, ct) is null
+                && await V8WriterStorageAdmission.ReadAsync(mixed.Live, ct) is null;
+    }
+
     internal static async Task<Claim?> TryAcquireStoppedAsync(AppDbContext db, IStorageProvider storage,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, bool allPreviousWritersStopped,
         V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
