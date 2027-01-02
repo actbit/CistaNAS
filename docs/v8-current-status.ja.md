@@ -48,6 +48,7 @@
 - [#486](https://github.com/actbit/CistaNAS/pull/486) SQLite/local 実 G2 ステージ後の別 Program 起動拒否、先行バックアップ保持、G1–G3 独立復元、CI 24/24。
 - [#436](https://github.com/actbit/CistaNAS/pull/436) Windows Dokan/Linux FUSE 実マウント・世代と独立復元。全ての物理チャンク変更条件を一律に合格とはしない。
 - [#484](https://github.com/actbit/CistaNAS/pull/484) Android の隔離実エミュレーターで合成 pinned viewer の実 keyguard、再生停止、解除後の手動再生、同一 PID とキャッシュ解放。通常の認証済み受信者動画ロックは別の試験。
+- [#513](https://github.com/actbit/CistaNAS/pull/513) 準備済み PostgreSQL/SeaweedFS の通常 HTTPS・実 Chromium 受領テキストプレビュー100回の表示・終了（各回全文一致、プレビュー DOM と入力欄の値の消去、書き込み・ダウンロード・429 なし、リビジョン維持）。別途の明示ダウンロードと独立復元の全 SHA 一致、CI 24/24。画像・動画・全クライアントの100回試験およびメモリの完全消去の証明ではない。詳細は [受領プレビューと保存](v8-browser-received-preview-save.ja.md)。
 - [#486 の Linux CI](https://github.com/actbit/CistaNAS/actions/runs/53123610877) の独立 SQLite V8 read-only pair で別 stock HTTPS プロセス、所有者・受信者の新規ログイン、署名・スロットと全 SHA 一致。物理別ホストおよび PG/S3 混在の復元先ログインを証明するものではない。
 
 個別の回帰ケースに対する実試験は継続中です。個別合格や CI 成功だけではリリース合格や製品全体の完成を意味しません。

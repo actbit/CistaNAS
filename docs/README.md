@@ -61,7 +61,7 @@
 - [V8 ブラウザ所有者テキストプレビュー（検証段階）](v8-browser-owner-text-preview.ja.md)
 - [V8 Webブラウザクライアントの所有者パスワード解除基盤](v8-browser-owner-wrap.ja.md)
 - [V8 ブラウザ受領ボリューム・名前空間（検証段階）](v8-browser-received-namespace.ja.md)
-- [V8 ブラウザ受領の写真・明示保存（検証段階）](v8-browser-received-preview-save.ja.md)
+- [V8 ブラウザ受領のテキスト・写真・明示保存の検証範囲](v8-browser-received-preview-save.ja.md)
 - [V8 ブラウザ受信スロット作成・未使用編集](v8-browser-receiver-slot-create.ja.md)
 - [通常 V8 デスクトップ所有ファイル操作](v8-desktop-normal-file-operations.ja.md)
 - [Private Linux V8 pinned read handles and RAM cache](v8-fuse-pinned-read-cache.md)
