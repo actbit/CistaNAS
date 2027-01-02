@@ -438,6 +438,17 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         if (V8StockPgNativeGuiQualification.NativeRandomRequested)
         {
             Guid id = LinuxVolume ?? WindowsVolume ?? throw new InvalidDataException("Native random volume absent.");
+            if (V8StockPgNativeGuiQualification.NativeConcurrentRequested ||
+                V8StockPgNativeGuiQualification.NativeMoveSaveRequested ||
+                V8StockPgNativeGuiQualification.NativeDeleteSaveRequested)
+            {
+                // The real peer mounts above used multiple new sessions from
+                // the same loopback IP. Respect the stock 60s login limiter
+                // before the independent fresh login; never resend credentials
+                // automatically after a rate-limit response.
+                await Task.Delay(TimeSpan.FromSeconds(61), ct);
+                Console.WriteLine("V8_RISK_NATIVE_MUTATION_LOGINS_DRAINED_BEFORE_FRESH_VERIFICATION");
+            }
             string freshToken = await api.LoginAsync(_owner, _login, ct);
             using var fresh = new CistaNasV8SigningIdentityClient(origin, freshToken, trust());
             var freshIdentity = Assert.IsType<V8OwnSigningIdentity>(await fresh.GetOwnAsync(ct));
