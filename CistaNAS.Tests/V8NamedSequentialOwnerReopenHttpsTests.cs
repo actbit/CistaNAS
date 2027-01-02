@@ -5183,7 +5183,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write,
             bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null,
             bool normalResolvedWriter = false, byte[]? randomPatch = null, long patchOffset = 0, byte[]? priorSha = null,
-            string? reopenMount = null, bool normalWritableRecoveryProbe = false, bool crashRecoveryProbe = false)
+            string? reopenMount = null, bool normalWritableRecoveryProbe = false, bool crashRecoveryProbe = false, bool pendingCrashProbe = false)
         {
             string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
             Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
@@ -5197,6 +5197,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string path = Path.Combine(mount, relativeFile ?? filename);
             Assert.False(normalReadOnly && (writable || write || expectedSha is null || relativeFile is null));
             Assert.False(crashRecoveryProbe && !normalWritableRecoveryProbe);
+            Assert.False(pendingCrashProbe && !crashRecoveryProbe);
             Assert.False(normalWritableRecoveryProbe && (!writable || write || normalReadOnly || normalResolvedWriter
                 || expectedSha is null || relativeFile is null || reopenMount is null));
             Assert.False(normalResolvedWriter && (!writable || !write || normalReadOnly || randomPatch is null || priorSha is null || expectedSha is null || relativeFile is null));
@@ -5303,12 +5304,39 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     // The first synthetic writer committed and detached normally. This fresh
                     // writable probe reopened and verified that committed SHA in the same directory.
-                    // Kill only the process tree created immediately above, while attached.
-                    // This is intentionally not an assertion about pending/unconfirmed writes.
-                    Assert.True(MountListed());
-                    child.Kill(entireProcessTree: true);
-                    await child.WaitForExitAsync(deadline.Token);
-                    Assert.True(child.HasExited);
+                    // The second, separate crash probe holds an unconfirmed dirty write open.
+                    // Kill only the synthetic process tree created immediately above.
+                    SafeFileHandle? pendingHandle = null;
+                    byte[]? pending = null;
+                    try
+                    {
+                        if (pendingCrashProbe)
+                        {
+                            Assert.True(bytes >= 64);
+                            pendingHandle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                            pending = new byte[64];
+                            Assert.Equal(pending.Length, await RandomAccess.ReadAsync(pendingHandle, pending, 0, deadline.Token));
+                            for (int i = 0; i < pending.Length; i++) pending[i] ^= 0xFF;
+                            // No fsync, explicit save/confirmation or close before killing.
+                            await RandomAccess.WriteAsync(pendingHandle, pending, 0, deadline.Token);
+                            byte[] observed = new byte[pending.Length];
+                            try
+                            {
+                                Assert.Equal(observed.Length, await RandomAccess.ReadAsync(pendingHandle, observed, 0, deadline.Token));
+                                Assert.Equal(pending, observed);
+                            }
+                            finally { CryptographicOperations.ZeroMemory(observed); }
+                        }
+                        Assert.True(MountListed());
+                        child.Kill(entireProcessTree: true);
+                        await child.WaitForExitAsync(deadline.Token);
+                        Assert.True(child.HasExited);
+                    }
+                    finally
+                    {
+                        pendingHandle?.Dispose();
+                        if (pending is not null) CryptographicOperations.ZeroMemory(pending);
+                    }
                     bool stale = MountListed();
                     if (stale)
                         Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
@@ -5321,7 +5349,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         relativeFile: relativeFile, expectedSha: expectedSha,
                         reopenMount: mount, normalWritableRecoveryProbe: true);
                     Assert.False(MountListed());
-                    Console.WriteLine($"V8_R265_DEDICATED_FUSE_CRASH_COMMITTED_SHA={Convert.ToHexString(expectedSha!)} STALE_MOUNT={stale} SAME_DIRECTORY_REOPENED");
+                    if (pendingCrashProbe)
+                        Console.WriteLine($"V8_R265_DEDICATED_FUSE_CRASH_UNCONFIRMED_WRITE COMMITTED_SHA={Convert.ToHexString(expectedSha!)} PENDING_BYTES_VISIBLE_TO_HANDLE=64 NO_EXPLICIT_FSYNC SAME_DIRECTORY_REOPENED STALE_MOUNT={stale}");
+                    else
+                    {
+                        Console.WriteLine($"V8_R265_DEDICATED_FUSE_CRASH_COMMITTED_SHA={Convert.ToHexString(expectedSha!)} STALE_MOUNT={stale} SAME_DIRECTORY_REOPENED");
+                        // Keep the committed crash probe separate. A second login
+                        // window makes the dirty-handle case independent, without
+                        // altering any product authentication rate limits.
+                        await Task.Delay(TimeSpan.FromSeconds(61), login.Token);
+                        await RunStandaloneCliMountAsync(origin, writable: true, bytes, write: false,
+                            relativeFile: relativeFile, expectedSha: expectedSha, reopenMount: mount,
+                            normalWritableRecoveryProbe: true, crashRecoveryProbe: true, pendingCrashProbe: true);
+                        Assert.False(MountListed());
+                    }
                 }
                 else
                 {
