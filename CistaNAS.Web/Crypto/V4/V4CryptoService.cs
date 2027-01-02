@@ -123,7 +123,8 @@ public sealed class V4CryptoService
             return null;
         }
 
-        await _accounts.ResetAccessFailedCountAsync(user);
+        if (!await _accounts.ResetAccessFailedCountAsync(user))
+            return null;
         return await _auth.IssueTokenAsync(user);
     }
 
