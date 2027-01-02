@@ -144,6 +144,7 @@ DEK の保存形式は現行の `WrappedFileKey` と別バージョンとして�
 - 正しいログインパスワードの照合だけで JWT 発行を確定しない。失敗カウンターのリセットが永続化できない場合、通常および V3/V4 認証は拒否し、新しい認証要求で再評価する（#520）。既存のロックアウト、security stamp、V7/V8 データと writer の条件を維持する。
 - 確定しない FUSE ハンドルの変更を公開しない。#522 の隔離実 Linux カーネル試験では未確定64 Bを保持した子プロセスの強制終了後、同じディレクトリの再マウントと独立復元で旧確定全 SHA が一致した。#521 は実 PG/S3 Chromium 受領写真50回・テキスト100回の表示／閉鎖と独立復元を確認した。個別の実測であり、全クライアント・全障害条件の完了を意味しない。
 - [追加7系統](https://github.com/actbit/CistaNAS/actions/runs/53290816968) で SQLite/PG の実 DB 枯渇、S3 の条件付き作成衝突、容量残0/1 B・1 B超過拒否、受領者の独立2セッションを確認。旧確定世代・参照・receipt を維持し、同一操作の再試行と独立復元 SHA が一致した。別に [DB/S3障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) も合格。別物理保存先への writer 再バインドは未実装。
+- [同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043)、[SQLite](https://github.com/actbit/CistaNAS/actions/runs/53298516855)・[PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53298511711) の順序外確定と [#526](https://github.com/actbit/CistaNAS/pull/526) の実 Windows/Dokan・Linux/FUSE 競合は、敗者や未完了操作を公開せず、独立復元した確定世代と全 SHA の一致を確認した。明示大容量プロファイルの [4GiB+1 B 実 Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53295591263) も各3世代の独立 SHA は一致したが、確定・全量読取の遅さは性能課題。
 - Windows Dokan と Linux FUSE の実読み書き、Android とブラウザの通常 HTTPS 経路、SQLite/local および PostgreSQL/SeaweedFS の独立復元は個別の実試験で確認済み。全リスク回帰完了とは区別する。macFUSE/Finder 実書き込みは保留、WebDAV E2EE と SMB3 は対象外。
 
 ### 保持済み添付とポリシー世代の追加設計（#499）

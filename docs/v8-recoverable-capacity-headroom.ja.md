@@ -11,3 +11,7 @@
 ## 容量末尾の実回帰（2027-01-02）
 
 [7系統の実回帰](https://github.com/actbit/CistaNAS/actions/runs/53290816968) で実 SQLite/local と PostgreSQL/SeaweedFS の暗号文容量境界を確認した。残0/1 Bまでの保存は正確な receipt を持ち、1 B 超過は admission・ordinal・receipt を追加せず旧確定 G1 と物理オブジェクト集合を保持した。通常 HTTPS SQLite の残0/1 B も HTTP 409 と適正量の確定、独立 G1/G2 全 SHA を確認した。実 DB/S3 の物理容量枯渇とは別で、検証予算・保守時余裕を不要にするものではない。
+
+## 同時予約と大容量実測（2027-01-02）
+
+[実 PG/S3 同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043) で同一名前への二つの予約を競合させ、一方のみを確定し他方は HTTP 409、本文取得・stage・admission・receipt なし。独立復元3ファイルの SHA 一致。明示的に拡大した容量と停止時検証予算の [4GiB+1 B 実 Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53295591263) は G1–G3 を独立復元した。これらは上限値を既定で引き上げるものではない。
