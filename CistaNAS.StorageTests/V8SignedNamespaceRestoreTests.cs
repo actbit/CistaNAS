@@ -2948,7 +2948,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         // cycles in the default scenario. Bound the test harness
                         // deadline only; do not alter product timeouts.
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
-                            ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 16 : 13) : (V8StockPgBrowserQualification.IncludesPhoto ? 13 : 10)));
+                            ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 16 : 13) + (V8StockPgBrowserQualification.IncludesPhoto ? 3 : 0)
+                            : (V8StockPgBrowserQualification.IncludesPhoto ? 13 : 10)));
 #else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
                             ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 12 : 9) : 6));

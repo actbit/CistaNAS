@@ -18,8 +18,7 @@ internal static class V8StockPgBrowserQualification
     // Synthetic 2x2 opaque RGBA: red, green, blue, white.
     internal static readonly byte[] PhotoOracle = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNBgAAEnICff5q7YNAAAAAElFTkSuQmCC");
     internal static bool IncludesPhoto => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_TWO_CONTEXTS") != "1"
-        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_REVOKE") != "1"
-        && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT"));
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_REVOKE") != "1";
     internal const string SlotPassword = "synthetic browser-only receive slot 51!";
     internal static async Task<(Guid VolumeId, Guid SlotId)> RunAsync(Uri origin, string certificateSpkiSha256,
         Guid deployment, V8ContactIdentityCard ownerCard, string ownerLogin, byte[] ownerCommunication, byte[] ownerPassword,
