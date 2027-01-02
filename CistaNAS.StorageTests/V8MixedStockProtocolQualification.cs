@@ -4059,8 +4059,23 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         => RunAsync(true, cuts, (_, _, _, _, _) => throw new InvalidOperationException("Restored claim unexpectedly served."),
             expectedStartupRefusal: "The matching closed PostgreSQL V8 writer admission was refused.");
 
+    internal async Task VerifyRestoredClaimRefusesUnpreparedModesBeforeListenAsync()
+    {
+        // Same independently restored DB and distinct S3 pair, with no copied
+        // provider markers. Disabling the writer flag must not turn that copied
+        // durable claim into a normal legacy server; the local read-only mode
+        // must not be usable as a PostgreSQL recovery shortcut either.
+        await RunAsync(false, [], (_, _, _, _, _) => throw new InvalidOperationException("Copied claim unexpectedly served ordinary startup."),
+            expectedStartupRefusal: "A durable V8 PostgreSQL writer claim requires explicit verified admission; ordinary startup refused.",
+            restoredReadOnlyProbe: false);
+        await RunAsync(false, [], (_, _, _, _, _) => throw new InvalidOperationException("Copied claim unexpectedly served local read profile."),
+            expectedStartupRefusal: "Normal V8 reading requires an explicit isolated SQLite/immutable local HTTPS pair.",
+            restoredReadOnlyProbe: true);
+    }
+
     private async Task RunAsync(bool mixed, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
-        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null, bool expectedCrash = false, Action<Process>? hostStarted = null, string? expectedStartupRefusal = null)
+        Func<CistaNasApiClient,string,Uri,Func<HttpClientHandler>,CancellationToken,Task> exercise, bool defaultInitialProfile = false, int? tokenMinutes = null, bool expectedCrash = false, Action<Process>? hostStarted = null, string? expectedStartupRefusal = null,
+        bool? restoredReadOnlyProbe = null)
     {
 #if CISTANAS_PG_NATIVE_QA
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(
@@ -4134,6 +4149,17 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
         }
 #endif
         env["CistaNas__V7__Enabled"] = "true";
+        if (restoredReadOnlyProbe.HasValue)
+        {
+            Assert.False(mixed);
+            Assert.NotNull(expectedStartupRefusal);
+            foreach (string setting in new[] { "NormalPostgreSqlWriteServing__Enabled",
+                "NormalHttpsWriteServing__Enabled", "NormalLocalWriteServing__Enabled",
+                "FirstOwnerCommissionServing__Enabled", "StandardLocal__FirstSetup__Enabled",
+                "EnrollmentEnabled", "ReceiverSlotManagementEnabled", "PasswordVaultEnabled" })
+                env["CistaNas__V8__" + setting] = "false";
+            env["CistaNas__V8__NormalReadServing__Enabled"] = restoredReadOnlyProbe.Value ? "true" : "false";
+        }
         if (!mixed)
         {
             env["ASPNETCORE_Kestrel__Certificates__Default__Path"] = pfx;
