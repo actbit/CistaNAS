@@ -60,8 +60,7 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
             volumeName = volume, chunkSize = 4095
         }))
         {
-            await AssertValidationErrorAsync(invalid, "ChunkSize");
-            await AssertValidationErrorAsync(invalid, "WrappedMasterKey");
+            await AssertValidationErrorAsync(invalid, "ChunkSize", "WrappedMasterKey");
         }
         using (var invalid = await admin.PostAsJsonAsync("/api/v1/volumes", new
         {
@@ -78,8 +77,7 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
             targetUsername = user, targetPassword = "", granterPassword = ""
         }))
         {
-            await AssertValidationErrorAsync(invalid, "TargetPassword");
-            await AssertValidationErrorAsync(invalid, "GranterPassword");
+            await AssertValidationErrorAsync(invalid, "TargetPassword", "GranterPassword");
         }
         using (var locked = await admin.PostAsync($"/api/v1/volumes/{volume}/lock", null))
             Assert.Equal(HttpStatusCode.NoContent, locked.StatusCode);
@@ -89,13 +87,16 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
             Assert.Equal(HttpStatusCode.OK, mounted.StatusCode);
     }
 
-    private static async Task AssertValidationErrorAsync(HttpResponseMessage response, string property)
+    private static async Task AssertValidationErrorAsync(HttpResponseMessage response, params string[] properties)
     {
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(problem.TryGetProperty("errors", out var errors));
-        Assert.Contains(errors.EnumerateObject(), error =>
-            error.Name.Equals(property, StringComparison.OrdinalIgnoreCase)
-            || error.Name.EndsWith("." + property, StringComparison.OrdinalIgnoreCase));
+        // HttpContent may own a non-rewindable stream; parse each response once
+        // and assert all required property errors against that single document.
+        foreach (var property in properties)
+            Assert.Contains(errors.EnumerateObject(), error =>
+                error.Name.Equals(property, StringComparison.OrdinalIgnoreCase)
+                || error.Name.EndsWith("." + property, StringComparison.OrdinalIgnoreCase));
     }
 }
