@@ -2794,8 +2794,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         bool nativeGui = !string.IsNullOrEmpty(guiProject);
                         // The additional actual Windows crash/reopen child adds a second
                         // independently bounded GUI read cycle; only the test harness deadline changes.
+#if CISTANAS_PG_BROWSER_QA
+                        // The stock recipient now exercises 100 actual preview
+                        // open/close operations. Allow a bounded extra four minutes
+                        // in this test harness only; do not alter product timeouts.
+                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
+                            ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 16 : 13) : 10));
+#else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
                             ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 12 : 9) : 6));
+#endif
 #if CISTANAS_PG_NATIVE_QA
                         Assert.True(nativeGui, "Explicit native GUI project required for native qualification.");
 #endif
