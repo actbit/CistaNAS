@@ -8,10 +8,12 @@ public sealed record CreateVolumeRequest(
     [StringLength(256)] string? Password,
     bool Encrypted = true);
 
+// The route and authenticated principal supply the authoritative name and user.
+// Older clients send only the password; optional legacy fields remain accepted.
 public sealed record MountRequest(
-    [Required] [StringLength(64, MinimumLength = 1)] string Name,
-    [Required] [StringLength(128)] string Username,
-    [StringLength(256)] string? Password);
+    [StringLength(64)] string? Name = null,
+    [StringLength(128)] string? Username = null,
+    [StringLength(256)] string? Password = null);
 
 public sealed record GrantAccessRequest(
     [Required] [StringLength(128)] string TargetUsername,
