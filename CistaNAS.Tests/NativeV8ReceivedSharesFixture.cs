@@ -314,7 +314,7 @@ internal static class NativeV8ReceivedSharesFixture
                     if(timer.Elapsed>=TimeSpan.FromSeconds(8))
                     {
                         var o=video.ObservePlayback();
-                        throw new TimeoutException($"Silent actual V8 {stage}: state={o?.State} position={o?.Position} displayed={o?.DisplayedPictures} pending={video.IsSeekPending}");
+                        throw new TimeoutException($"Silent actual V8 {stage}: state={o?.State} position={o?.Position} fraction={o?.Fraction} duration={o?.Duration} displayed={o?.DisplayedPictures} pending={video.IsSeekPending}");
                     }
                     await Task.Delay(40,deadline.Token);
                 }
@@ -327,14 +327,14 @@ internal static class NativeV8ReceivedSharesFixture
                 var before=video.ObservePlayback()!.Value;
                 bool forward=before.Position<6000;
                 long target=Math.Max(0,before.Position+(forward?10000:-10000));
-                Console.WriteLine($"V8_SILENT_SEEK_BEFORE step={i+1} time={before.Position} frames={before.DisplayedPictures} stream={stream.Position}/{stream.Length}");
+                Console.WriteLine($"V8_SILENT_SEEK_BEFORE step={i+1} time={before.Position} fraction={before.Fraction} duration={before.Duration} frames={before.DisplayedPictures} stream={stream.Position}/{stream.Length}");
                 try
                 {
                     Click(forward?"10秒進む":"10秒戻る");
                     await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
                         && Math.Abs(o.Position-target)<=1800,$"seek {i+1} target {target}");
                     var landed=video.ObservePlayback()!.Value;
-                    Console.WriteLine($"V8_SILENT_SEEK_LANDED step={i+1} time={landed.Position} frames={landed.DisplayedPictures} stream={stream.Position}/{stream.Length}");
+                    Console.WriteLine($"V8_SILENT_SEEK_LANDED step={i+1} time={landed.Position} fraction={landed.Fraction} duration={landed.Duration} frames={landed.DisplayedPictures} stream={stream.Position}/{stream.Length}");
                     await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
                         && o.Position>=landed.Position+100&&o.DisplayedPictures>landed.DisplayedPictures&&!video.IsSeekPending,$"seek {i+1} decoded motion");
                 }

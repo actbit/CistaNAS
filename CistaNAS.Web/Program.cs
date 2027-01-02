@@ -60,6 +60,9 @@ if (args.Contains(V8StoppedIndexedStatusCommand.Name, StringComparer.Ordinal))
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Validate bound HTTP request DTOs independently from application options.
+builder.Services.AddValidation();
+
 // HTTP/TLS の責務は設定で切り替える。Cloudflare 等が TLS を終端する場合は
 // CistaNas:Network:SchemeMode=proxy、閉域HTTPのみなら http を指定する。
 string schemeMode = (builder.Configuration["CistaNas:Network:SchemeMode"] ?? "https-redirect")

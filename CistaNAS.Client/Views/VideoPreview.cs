@@ -37,14 +37,14 @@ public sealed class VideoPreview : NativeControlHost
 
     // Read-only diagnostics used by the stand-alone native UI smoke test.
     internal (VLCState State, long Position, bool HasNativeSurface, bool IsSeekable,
-        int DisplayedPictures, int DecodedAudio)? ObservePlayback()
+        int DisplayedPictures, int DecodedAudio, float Fraction, long Duration)? ObservePlayback()
     {
         if (_player is not { } player || _media is not { } media) return null;
         bool attached = _surface is { Handle: not 0 } surface && (OperatingSystem.IsMacOS()
             ? player.NsObject == surface.Handle : OperatingSystem.IsLinux()
             ? player.XWindow == unchecked((uint)surface.Handle) : player.Hwnd == surface.Handle);
         var stats = media.Statistics;
-        return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio);
+        return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio, player.Position, player.Length);
     }
 
     internal Task NativePlaybackStopped => Task.WhenAll(_stopping, _starting);
@@ -176,6 +176,10 @@ public sealed class VideoPreview : NativeControlHost
         {
             _media.AddOption(":demux=mp4");
             _media.AddOption(":no-sub-autodetect-file");
+            // VLC 3 MP4 precise seeking uses decoder preroll; for the verified
+            // Windows preview, request keyframe alignment instead. Actual clock
+            // and picture progress are still required to finish a seek.
+            if (OperatingSystem.IsWindows()) _media.AddOption(":input-fast-seek");
         }
         if (!player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
     }
@@ -201,8 +205,7 @@ public sealed class VideoPreview : NativeControlHost
     {
         if (_player is not { IsSeekable: true } player) return;
         long current = player.Time;
-        long duration = Math.Max(0L, player.Length);
-        long target = Math.Clamp(current + milliseconds, 0L, duration);
+        long target = Math.Clamp(current + milliseconds, 0L, Math.Max(0L, player.Length));
         (_playingStream as CistaNAS.Client.Services.RemoteFilePreviewService.PreviewRangeStream)?.DiscardReadAhead();
         if (target != current)
         {
@@ -210,13 +213,7 @@ public sealed class VideoPreview : NativeControlHost
             _observedSeekTime = -1;
             SetSeekPending(true);
         }
-        // LibVLC 3 exposes separate time and normalized-position seek controls.
-        // Prefer the latter for a verified MP4 on Windows when duration is known;
-        // continue requiring actual clock AND picture progress before completion.
-        if (OperatingSystem.IsWindows() && VerifiedMp4Only && duration > 0)
-            player.Position = (float)((double)target / duration);
-        else
-            player.Time = target;
+        player.Time = target;
     }
 
     // The native clock can jump immediately on a seek while the actual picture is
