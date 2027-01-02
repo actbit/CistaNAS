@@ -4,25 +4,29 @@ namespace CistaNAS.Web.Models;
 
 public sealed record CreateVolumeRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string Name,
-    [StringLength(128)] string? Username,
+    string? Username,
     [StringLength(256)] string? Password,
     bool Encrypted = true);
 
+// The route and authenticated principal supply the authoritative name and user.
+// Older clients send only the password; optional legacy fields remain accepted.
 public sealed record MountRequest(
-    [Required] [StringLength(64, MinimumLength = 1)] string Name,
-    [Required] [StringLength(128)] string Username,
-    [StringLength(256)] string? Password);
+    string? Name = null,
+    string? Username = null,
+    string? Password = null);
 
+// Existing-account lookups and verification/unwrapping of existing secrets
+// retain their historical contract. New account/volume passwords are bounded.
+// The service still rejects missing/empty secrets and verifies authorization.
 public sealed record GrantAccessRequest(
-    [Required] [StringLength(128)] string TargetUsername,
-    [Required] [StringLength(256, MinimumLength = 1)] string TargetPassword,
-    [Required] [StringLength(256, MinimumLength = 1)] string GranterPassword);
+    [Required] string TargetUsername,
+    [Required(AllowEmptyStrings = true)] [MinLength(1)] string TargetPassword,
+    [Required(AllowEmptyStrings = true)] [MinLength(1)] string GranterPassword);
 
-public sealed record RevokeAccessRequest(
-    [Required] [StringLength(128)] string TargetUsername);
+public sealed record RevokeAccessRequest([Required] string TargetUsername);
 
 public sealed record ChangePasswordRequest(
-    [Required] [StringLength(256, MinimumLength = 1)] string OldPassword,
+    [Required] string OldPassword,
     [Required] [StringLength(256, MinimumLength = 8)] string NewPassword);
 
 /// <summary>ボリューム一覧表示用。</summary>

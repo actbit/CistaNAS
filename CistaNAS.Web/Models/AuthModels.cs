@@ -3,9 +3,12 @@ using System.ComponentModel.DataAnnotations;
 namespace CistaNAS.Web.Models;
 
 /// <summary>ログイン要求（/api/v1/auth/login・Blazor ログイン共通）。</summary>
+// Existing credentials can predate HTTP length validation. Authentication must
+// still verify the exact stored identity/password; new credentials are bounded
+// by SetupRequest/CreateUserRequest/ChangePasswordRequest.NewPassword.
 public sealed record LoginRequest(
-    [Required] [StringLength(128, MinimumLength = 1)] string Username,
-    [Required] [StringLength(256, MinimumLength = 1)] string Password);
+    [Required] string Username,
+    [Required] string Password);
 
 /// <summary>初期セットアップ要求（/api/v1/auth/setup）。</summary>
 public sealed record SetupRequest(
