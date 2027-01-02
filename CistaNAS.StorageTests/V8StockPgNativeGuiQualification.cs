@@ -240,11 +240,11 @@ internal static class V8StockPgNativeGuiQualification
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_BOUNDARIES");
         if (mixed && !dense && NativeRandomRequested) Set("RISK_RANDOM", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_RANDOM");
-        if (mixed && !dense && NativeConcurrentRequested) Set("RISK_CONFLICT", "1");
-        if (mixed && !dense && NativeMoveSaveRequested) Set("RISK_MOVE_SAVE", "1");
-        if (mixed && !dense && NativeDeleteSaveRequested) Set("RISK_DELETE_SAVE", "1");
-        if (mixed && !dense && NativeFolderCreateRequested) Set("RISK_FOLDER_CREATE", "1");
-        else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_CONFLICT");
+        V8NativeRiskEnvironment.ConfigureMutationModes(start.Environment,
+            conflict: mixed && !dense && NativeConcurrentRequested,
+            moveSave: mixed && !dense && NativeMoveSaveRequested,
+            deleteSave: mixed && !dense && NativeDeleteSaveRequested,
+            folderCreate: mixed && !dense && NativeFolderCreateRequested);
         if (mixed && !dense && NativeOpenMoveRequested) Set("RISK_OPEN_MOVE", "1");
         else start.Environment.Remove("CISTANAS_QA_PG_GUI_RISK_OPEN_MOVE");
         if (mixed && !dense && NativeNoopOverflowRequested) Set("RISK_NOOP_OVERFLOW", "1");
