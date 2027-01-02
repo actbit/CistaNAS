@@ -341,8 +341,8 @@ internal static class NativeV8ReceivedSharesFixture
                 catch (TimeoutException original)
                 {
                     // This is a diagnostic, not a passing fallback. Reopen the same
-                    // authenticated silent fixture from a fresh native player, then
-                    // compare the existing audio test's pause/seek/resume sequence.
+                    // authenticated silent media with a fresh native player and an
+                    // initial offset; distinguish native seeking from initialization.
                     // Always rethrow the original direct-seek failure.
                     Console.WriteLine($"V8_SILENT_DIRECT_SEEK_FAILED {original.Message} stream={stream.Position}/{stream.Length}");
                     try
@@ -350,27 +350,24 @@ internal static class NativeV8ReceivedSharesFixture
                         Click("表示を消す");
                         await video.NativePlaybackStopped.WaitAsync(deadline.Token);
                         Assert.False(stream.CanRead);
+                        video.SmokeStartTimeSeconds=10;
                         passwordBox.Text=password; Click("MP4を開く"); await IdleAsync();
                         Stream diagnosticStream=Assert.IsAssignableFrom<Stream>(video.Input);
-                        await WaitForAsync(()=>video.ObservePlayback() is {HasNativeSurface:true,IsSeekable:true,State:LibVLCSharp.Shared.VLCState.Playing,DisplayedPictures:>0,Position:>100},"diagnostic fresh startup");
-                        Click("再生 / 一時停止");
-                        await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Paused},"diagnostic paused");
-                        var paused=video.ObservePlayback()!.Value;
-                        Click("10秒進む");
-                        Click("再生 / 一時停止");
-                        await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
-                            && Math.Abs(o.Position-(paused.Position+10000))<=1800,"diagnostic pause-seek target");
+                        await WaitForAsync(()=>video.ObservePlayback() is {HasNativeSurface:true,IsSeekable:true,State:LibVLCSharp.Shared.VLCState.Playing,DisplayedPictures:>0} o
+                            && Math.Abs(o.Position-10000)<=1800,"diagnostic fresh start-time target");
                         var diagnosticLanded=video.ObservePlayback()!.Value;
+                        Console.WriteLine($"V8_SILENT_FRESH_OFFSET_LANDED time={diagnosticLanded.Position} fraction={diagnosticLanded.Fraction} frames={diagnosticLanded.DisplayedPictures} stream={diagnosticStream.Position}/{diagnosticStream.Length}");
                         await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
-                            && o.Position>=diagnosticLanded.Position+100&&o.DisplayedPictures>diagnosticLanded.DisplayedPictures&&!video.IsSeekPending,"diagnostic pause-seek decoded motion");
+                            && o.Position>=diagnosticLanded.Position+100&&o.DisplayedPictures>diagnosticLanded.DisplayedPictures&&!video.IsSeekPending,"diagnostic fresh start-time decoded motion");
                         var recovered=video.ObservePlayback()!.Value;
                         Assert.Equal(0,recovered.DecodedAudio);
-                        Console.WriteLine($"V8_SILENT_PAUSE_SEEK_DIAGNOSTIC_MOTION time={recovered.Position} frames={recovered.DisplayedPictures} stream={diagnosticStream.Position}/{diagnosticStream.Length}");
+                        Console.WriteLine($"V8_SILENT_FRESH_OFFSET_DIAGNOSTIC_MOTION time={recovered.Position} fraction={recovered.Fraction} frames={recovered.DisplayedPictures} stream={diagnosticStream.Position}/{diagnosticStream.Length}");
                         Click("表示を消す");
                         await video.NativePlaybackStopped.WaitAsync(deadline.Token);
                         Assert.False(diagnosticStream.CanRead);
                     }
-                    catch (Exception diagnostic) { Console.WriteLine($"V8_SILENT_PAUSE_SEEK_DIAGNOSTIC_FAILED {diagnostic.GetType().Name}: {diagnostic.Message}"); }
+                    catch (Exception diagnostic) { Console.WriteLine($"V8_SILENT_FRESH_OFFSET_DIAGNOSTIC_FAILED {diagnostic.GetType().Name}: {diagnostic.Message}"); }
+                    finally { video.SmokeStartTimeSeconds=null; }
                     throw;
                 }
                 var after=video.ObservePlayback()!.Value;

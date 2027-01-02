@@ -51,6 +51,9 @@ public sealed class VideoPreview : NativeControlHost
     internal bool IsPreparingPlayback => !_starting.IsCompleted;
     internal bool HasAvailableNativeSurface => _surface is { Handle: not 0 };
     internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
+    // Native synthetic smoke fixture only: compare fresh media initialization
+    // at an offset with seeking the already playing media. Never set by UI.
+    internal int? SmokeStartTimeSeconds { get; set; }
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
@@ -176,10 +179,8 @@ public sealed class VideoPreview : NativeControlHost
         {
             _media.AddOption(":demux=mp4");
             _media.AddOption(":no-sub-autodetect-file");
-            // VLC 3 MP4 precise seeking uses decoder preroll; for the verified
-            // Windows preview, request keyframe alignment instead. Actual clock
-            // and picture progress are still required to finish a seek.
-            if (OperatingSystem.IsWindows()) _media.AddOption(":input-fast-seek");
+            if (SmokeStartTimeSeconds is int start && start > 0)
+                _media.AddOption(":start-time=" + start.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         if (!player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
     }
