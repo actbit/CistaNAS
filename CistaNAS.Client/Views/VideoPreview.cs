@@ -201,7 +201,8 @@ public sealed class VideoPreview : NativeControlHost
     {
         if (_player is not { IsSeekable: true } player) return;
         long current = player.Time;
-        long target = Math.Clamp(current + milliseconds, 0L, Math.Max(0L, player.Length));
+        long duration = Math.Max(0L, player.Length);
+        long target = Math.Clamp(current + milliseconds, 0L, duration);
         (_playingStream as CistaNAS.Client.Services.RemoteFilePreviewService.PreviewRangeStream)?.DiscardReadAhead();
         if (target != current)
         {
@@ -209,7 +210,13 @@ public sealed class VideoPreview : NativeControlHost
             _observedSeekTime = -1;
             SetSeekPending(true);
         }
-        player.Time = target;
+        // LibVLC 3 exposes separate time and normalized-position seek controls.
+        // Prefer the latter for a verified MP4 on Windows when duration is known;
+        // continue requiring actual clock AND picture progress before completion.
+        if (OperatingSystem.IsWindows() && VerifiedMp4Only && duration > 0)
+            player.Position = (float)((double)target / duration);
+        else
+            player.Time = target;
     }
 
     // The native clock can jump immediately on a seek while the actual picture is
