@@ -2944,10 +2944,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         // independently bounded GUI read cycle; only the test harness deadline changes.
 #if CISTANAS_PG_BROWSER_QA
                         // The stock recipient now exercises 100 actual preview
-                        // open/close operations. Allow a bounded extra four minutes
-                        // in this test harness only; do not alter product timeouts.
+                        // text open/close operations, plus 50 still-image
+                        // cycles in the default scenario. Bound the test harness
+                        // deadline only; do not alter product timeouts.
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
-                            ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 16 : 13) : 10));
+                            ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 16 : 13) : (V8StockPgBrowserQualification.IncludesPhoto ? 13 : 10)));
 #else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui
                             ? (V8StockPgNativeGuiQualification.MixedWindowsRequested ? 12 : 9) : 6));
@@ -3342,7 +3343,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var dynamicFinalCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(writerDb, priorPins, dynamicStop, allowSignedExtensions: true);
 #if CISTANAS_PG_BROWSER_QA
                         Assert.Equal(5, dynamicFinalCuts.Length);
-                        Assert.Equal(1, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == browserCreation.VolumeId)).Expected.CatalogRevision);
+                        Assert.Equal(V8StockPgBrowserQualification.IncludesPhoto ? 2 : 1, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == browserCreation.VolumeId)).Expected.CatalogRevision);
 #else
                         Assert.Equal(4, dynamicFinalCuts.Length);
 #endif
@@ -3526,6 +3527,23 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }, dynamicStop);
                             Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(browserRestoredReader, dynamicStop));
                             Console.WriteLine($"V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                            if (V8StockPgBrowserQualification.IncludesPhoto)
+                            {
+                                var photoEntry = Assert.Single(browserListing.Entries.Where(e => e.RelativePath == V8StockPgBrowserQualification.PhotoName));
+                                var photoScope = Assert.IsType<V8PinnedReadScope>(photoEntry.FileScope); Assert.Equal(1, photoScope.ContentGeneration);
+                                var photoDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(dynamicDb)
+                                    .DescribeNamedOwnForAccountAsync(photoScope, owner, dynamicStop));
+                                var photoLayout = V8ReadManifestCommitment.OpenVerifiedLayout(photoScope, photoEntry.VerifiedMetadata!,
+                                    photoDescriptor.Dek, browserRecipientKey, photoDescriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                using var photoReader = V8PinnedFileReader.Open(photoScope, photoLayout, browserRecipientKey, async (request, dst, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await browserObjects.ReadAsync(
+                                        V8SequentialStagingService.ObjectKey(photoDescriptor.Reservation, request.Ordinal), ct));
+                                    body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                }, dynamicStop);
+                                Assert.Equal(V8StockPgBrowserQualification.PhotoOracle, await ReadAllAsync(photoReader, dynamicStop));
+                                Console.WriteLine($"V8_R296_PG_BROWSER_PHOTO_INDEPENDENT_RESTORE FULL_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.PhotoOracle))}");
+                            }
                             if (revokedBrowserSlot is Guid removed)
                             {
                                 var revoked = await dynamicDb.Set<V8SlotVolume>().AsNoTracking().SingleAsync(x =>
