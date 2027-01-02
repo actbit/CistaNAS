@@ -7,3 +7,7 @@
 ## 現行の追加構成
 
 上記は既存ボリューム限定プロファイルの説明です。署名付き動的作成、任意保管庫、V7/V8 同一サーバーは別の明示設定で実装されています。全て従来の独立ピン・停止確認・直接HTTPS・immutable/条件付き S3・閉じた claim が前提です。[混在三面資格](v8-mixed-admission.ja.md)、[現行運用状況](v8-current-status.ja.md) を参照。別保存先への既存 claim の引き継ぎは未実装です。
+
+## 実障害時の確定保全（2027-01-02）
+
+[7系統の実回帰](https://github.com/actbit/CistaNAS/actions/runs/53290816968) の明示準備済み PostgreSQL/SeaweedFS 構成では、tablespace の実 ENOSPC（SQLSTATE 53100、HTTP 500）で旧 G1 と DB/オブジェクト集合を保全し確定 receipt を追加せず、、容量回復後の同じ確定操作は HTTP 200。S3 の条件付き作成衝突は実 412 を返し、旧 G1 を変更せず、正常な保存と独立 G1/G2・現行 G3 の全 SHA を確認した。[DB/S3 障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) では PG 読取専用・確定後応答喪失・S3 実容量枯渇も確認した。従来の全 writer gate・検証済み停止ペアを維持し、復元先再バインドは別。

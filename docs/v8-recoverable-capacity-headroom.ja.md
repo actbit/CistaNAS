@@ -7,3 +7,7 @@
 検証例: MaxInitialFileBytes=33554432、MaxRetainedInitialRoots=4、VerificationMaxCiphertextBytes=8589934592、VerificationTimeoutSeconds=300。停止時のオペレーターも同一の --max-ciphertext-bytes と --verification-timeout-seconds を指定する。既存の切断面が大きい場合は追加余裕が必要。検証予算は転送時間の保証ではなく、最大ファイル数、履歴数、保持予約数の上限は別途適用される。既定化、無制限保存、未検証ログの切り捨て、物理削除や容量クレジットを有効にしない。
 
 検証: 非空の停止済み実PostgreSQL/SeaweedFSペアで既存参照＋予約余裕不足を拒否し両方のマーカーが不変であること、通常HTTPSで18MiB超のG1を保存・読み戻し、G2への縮小後も独立復元先でG1とG2の全バイト一致を確認する。
+
+## 容量末尾の実回帰（2027-01-02）
+
+[7系統の実回帰](https://github.com/actbit/CistaNAS/actions/runs/53290816968) で実 SQLite/local と PostgreSQL/SeaweedFS の暗号文容量境界を確認した。残0/1 Bまでの保存は正確な receipt を持ち、1 B 超過は admission・ordinal・receipt を追加せず旧確定 G1 と物理オブジェクト集合を保持した。通常 HTTPS SQLite の残0/1 B も HTTP 409 と適正量の確定、独立 G1/G2 全 SHA を確認した。実 DB/S3 の物理容量枯渇とは別で、検証予算・保守時余裕を不要にするものではない。

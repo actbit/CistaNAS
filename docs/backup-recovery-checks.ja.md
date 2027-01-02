@@ -10,3 +10,7 @@
 ## V8 署名済み停止ペア（混在を含む）
 
 通常自動バックアップや別時点の pg_dump だけでは V8 の同一 cut を保証しません。SQLite/local 標準 binding または明示 PG/S3 writer では、停止・ドレイン、全所有者 pin、確定世代・DB 論理 cut・参照暗号文の長さと SHA、混在時の V7/V8 両領域を検証する必要があります。停止未確認や稼働中の第二プロセスは拒否し、既存ペアを保持します。別ホストへの復元後認証／書込許可の再設定は、内容の独立復元検証とは別です。#517 の [PG/S3 独立復元コピー検証](v8-postgresql-writer-operator.ja.md) は論理 cut と全物理オブジェクト集合を照合するだけで、書込資格を付与せず、コピーや claim を変更しません。詳細は [V8 現行運用](v8-current-status.ja.md) と [混在停止ペア](v8-mixed-admission.ja.md)。
+
+## 障害と独立復元の追加実証（2027-01-02）
+
+[DB/S3 障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) と [容量・DB・受信者7系統](https://github.com/actbit/CistaNAS/actions/runs/53290816968) は、確定前後切断・実 DB/保存領域枯渇・条件付き S3 衝突・容量境界で旧確定データや receipt を保全し、正確な操作の再試行と別保管先での全 SHA 一致を確認した。実 PG/S3 の別 DB と別バケット／prefix への移行・通常ログイン・writer 資格の再設定を実装したものではない。復旧機能は既存機能と回帰の評価後に追加する予定。
