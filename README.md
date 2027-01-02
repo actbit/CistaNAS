@@ -16,6 +16,8 @@ New group-volume creation defaults to V8 in the desktop, Android and browser cli
 
 HTTP-bound annotated request DTOs are validated by the .NET 10 Minimal API validation pipeline (#509); invalid declared values produce HTTP 400 before the handler. New credential creation/change retains explicit length limits; existing credentials are still verified using the existing authentication, authorization and unwrap paths so older accounts and volume contents remain accessible. This is not a change to the V8 writer admission or independent recovery requirements.
 
+Successful authentication must also persist the failed-access counter reset before token issuance; otherwise normal and V3/V4 login refuse the request (#520). Native SQLite and PostgreSQL regression checks preserve existing lockout and security-stamp behavior. The dedicated Linux FUSE interruption test (#522) verifies that an unconfirmed handle write cannot replace confirmed contents after a forced process exit and remount. The prepared PostgreSQL/S3 Chromium receiver loop (#521) checks 50 PNG previews and 100 text previews with exact display checks, no writes/downloads during the loop, and an independent restore. These scoped checks are not full release qualification.
+
 - [V8 design (Japanese)](docs/CistaNAS-v8-volume-slots-design.md)
 - [Current capabilities, admission and recovery constraints (Japanese)](docs/v8-current-status.ja.md)
 - [Documentation index](docs/README.md)
