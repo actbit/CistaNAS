@@ -974,6 +974,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     if (nativeFixture && androidUiFixture) throw new InvalidOperationException("Select one native fixture.");
                     var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
                     var videoFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+#if !CISTANAS_ANDROID_RECIPIENT_HOST
+                    var silentVideoFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                    bool silentVideoUploaded = false;
+#endif
                     string? mp4Fixture = Environment.GetEnvironmentVariable("CISTANAS_V8_MP4_FIXTURE");
                     // Publish the PNG before capturing the canonical catalog revision for the
                     // later multi-login fixture. A real extra file commit advances that revision.
@@ -996,16 +1000,54 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         }
                         if (mp4Fixture is not null)
                         {
-                            using var clip = File.OpenRead(mp4Fixture);
-                            await CistaNAS.Shared.Media.V8SelfContainedMp4.VerifyAsync(clip, loginLifetime.Token);
-                            var save = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
-                                videoFile, Guid.NewGuid(), 0, clip, clip.Length, password, loginLifetime.Token);
-                            await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
-                            for (int i = 0; i < save.ChunkCount; i++)
-                                await typedOwner.StageOwnerFileChunkAsync(ownerBinding, save, i, loginLifetime.Token);
-                            var confirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
-                            var videoProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, confirmed, ownerCommunication, loginLifetime.Token);
-                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, confirmed, videoProof, loginLifetime.Token);
+                            async Task PublishClipAsync(string path, V8FileDekContext context)
+                            {
+                                using var clip = File.OpenRead(path);
+                                await CistaNAS.Shared.Media.V8SelfContainedMp4.VerifyAsync(clip, loginLifetime.Token);
+                                var save = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                                    context, Guid.NewGuid(), 0, clip, clip.Length, password, loginLifetime.Token);
+                                await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
+                                for (int i = 0; i < save.ChunkCount; i++)
+                                    await typedOwner.StageOwnerFileChunkAsync(ownerBinding, save, i, loginLifetime.Token);
+                                var confirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
+                                var videoProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, confirmed, ownerCommunication, loginLifetime.Token);
+                                await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, confirmed, videoProof, loginLifetime.Token);
+                            }
+                            await PublishClipAsync(mp4Fixture, videoFile);
+#if !CISTANAS_ANDROID_RECIPIENT_HOST
+                            if (nativeFixture)
+                            {
+                                // Test-only silent variant of the existing synthetic CI clip.
+                                // No FFmpeg dependency is added to the product or runtime.
+                                // Match the original fixture's bitexact remux policy: FFmpeg otherwise
+                                // inserts a muxer signature rejected by the unchanged strict MP4 verifier.
+                                var silentRoot = Directory.CreateTempSubdirectory("cistanas-native-silent-fixture-");
+                                try
+                                {
+                                    string silentPath = Path.Combine(silentRoot.FullName, "silent.mp4");
+                                    var spec = new System.Diagnostics.ProcessStartInfo("ffmpeg")
+                                    { UseShellExecute=false, CreateNoWindow=true, RedirectStandardError=true, RedirectStandardOutput=true };
+                                    foreach (var arg in new[] { "-nostdin","-hide_banner","-loglevel","error","-i",mp4Fixture,
+                                        "-map","0:v:0","-c:v","copy","-an","-map_metadata","-1","-fflags","+bitexact","-flags:v","+bitexact","-movflags","+faststart",silentPath })
+                                        spec.ArgumentList.Add(arg);
+                                    using var process = System.Diagnostics.Process.Start(spec) ?? throw new IOException("Silent synthetic fixture process unavailable.");
+                                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime.Token);
+                                    stop.CancelAfter(TimeSpan.FromSeconds(25));
+                                    var stderr = process.StandardError.ReadToEndAsync(stop.Token);
+                                    var stdout = process.StandardOutput.ReadToEndAsync(stop.Token);
+                                    try
+                                    {
+                                        await Task.WhenAll(process.WaitForExitAsync(stop.Token), stderr, stdout);
+                                        Assert.True(process.ExitCode==0, "Silent synthetic MP4 creation failed: "+await stderr);
+                                    }
+                                    finally { if (!process.HasExited) { process.Kill(entireProcessTree:true); await process.WaitForExitAsync(); } }
+                                    Assert.True(File.Exists(silentPath) && new FileInfo(silentPath).Length>0);
+                                    await PublishClipAsync(silentPath,silentVideoFile);
+                                    silentVideoUploaded=true;
+                                }
+                                finally { silentRoot.Delete(recursive:true); }
+                            }
+#endif
                         }
                     }
                     await using var services = app.Services.CreateAsyncScope();
@@ -1147,7 +1189,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
                                         inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
                                     file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
-                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId, mp4Fixture is null ? null : videoFile.FileId);
+                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId, mp4Fixture is null ? null : videoFile.FileId,
+                                    silentVideoUploaded ? silentVideoFile.FileId : null);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));

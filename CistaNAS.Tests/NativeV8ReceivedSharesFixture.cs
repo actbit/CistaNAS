@@ -11,7 +11,7 @@ namespace CistaNAS.Tests;
 internal static class NativeV8ReceivedSharesFixture
 {
     public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
-        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId)
+        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId, Guid? silentVideoFileId)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
         var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
@@ -20,7 +20,7 @@ internal static class NativeV8ReceivedSharesFixture
         {
             try
             {
-                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests, imageFileId, videoFileId);
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests, imageFileId, videoFileId, silentVideoFileId);
                 lifetime.Cancel();
                 checkedDialog.TrySetResult();
             }
@@ -33,7 +33,7 @@ internal static class NativeV8ReceivedSharesFixture
         var closed = dialog.ShowDialog(owner);
         try
         {
-            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(55));
+            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(silentVideoFileId.HasValue ? 100 : 55));
             await closed.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(dialog.IsVisible);
             Assert.Empty(dialog.FindControl<ListBox>("VolumeRows")!.Items);
@@ -142,7 +142,7 @@ internal static class NativeV8ReceivedSharesFixture
     }
 
     private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
-        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId)
+        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId, Guid? silentVideoFileId)
     {
         Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
         T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
@@ -158,7 +158,7 @@ internal static class NativeV8ReceivedSharesFixture
             new ButtonAutomationPeer(button).Invoke();
         }
 
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(48));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(silentVideoFileId.HasValue ? 90 : 48));
         async Task IdleAsync()
         {
             while (!panel.IsEnabled) await Task.Delay(25, deadline.Token);
@@ -297,6 +297,88 @@ internal static class NativeV8ReceivedSharesFixture
             Assert.IsAssignableFrom<Avalonia.Media.Imaging.Bitmap>(image.Source);
             Assert.Equal(new[] { 0 }, chunkRequests().Skip(stopped));
             Console.WriteLine("V8_DESKTOP_SIGNED_MP4_WIN32: authenticated upload and playback, native frames, pause, seek, stop.");
+        }
+        if (silentVideoFileId is Guid silentId)
+        {
+            var video=Find<VideoPreview>("PreviewVideo");
+            video.ConfigureSmokePlayback=player=>player.Mute=true;
+            files.SelectedItem=Assert.Single(files.Items,row=>row!.ToString()!.Contains(silentId.ToString("D"),StringComparison.Ordinal));
+            Assert.Null(image.Source);
+            passwordBox.Text=password; Click("MP4を開く"); await IdleAsync();
+            Stream stream=Assert.IsAssignableFrom<Stream>(video.Input);
+            async Task WaitForAsync(Func<bool> ready,string stage)
+            {
+                var timer=System.Diagnostics.Stopwatch.StartNew();
+                while(!ready())
+                {
+                    if(timer.Elapsed>=TimeSpan.FromSeconds(8))
+                    {
+                        var o=video.ObservePlayback();
+                        throw new TimeoutException($"Silent actual V8 {stage}: state={o?.State} position={o?.Position} fraction={o?.Fraction} duration={o?.Duration} displayed={o?.DisplayedPictures} pending={video.IsSeekPending}");
+                    }
+                    await Task.Delay(40,deadline.Token);
+                }
+            }
+            await WaitForAsync(()=>video.ObservePlayback() is {HasNativeSurface:true,IsSeekable:true,State:LibVLCSharp.Shared.VLCState.Playing,DisplayedPictures:>0,Position:>100},"startup");
+            Assert.Equal(0,video.ObservePlayback()!.Value.DecodedAudio);
+            Assert.Empty(passwordBox.Text??"");
+            for(int i=0;i<6;i++)
+            {
+                var before=video.ObservePlayback()!.Value;
+                bool forward=before.Position<6000;
+                long target=Math.Max(0,before.Position+(forward?10000:-10000));
+                Console.WriteLine($"V8_SILENT_SEEK_BEFORE step={i+1} time={before.Position} fraction={before.Fraction} duration={before.Duration} frames={before.DisplayedPictures} stream={stream.Position}/{stream.Length}");
+                try
+                {
+                    Click(forward?"10秒進む":"10秒戻る");
+                    await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
+                        && Math.Abs(o.Position-target)<=1800,$"seek {i+1} target {target}");
+                    var landed=video.ObservePlayback()!.Value;
+                    Console.WriteLine($"V8_SILENT_SEEK_LANDED step={i+1} time={landed.Position} fraction={landed.Fraction} duration={landed.Duration} frames={landed.DisplayedPictures} stream={stream.Position}/{stream.Length}");
+                    await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
+                        && o.Position>=landed.Position+100&&o.DisplayedPictures>landed.DisplayedPictures&&!video.IsSeekPending,$"seek {i+1} decoded motion");
+                }
+                catch (TimeoutException original)
+                {
+                    // This is a diagnostic, not a passing fallback. Reopen the same
+                    // authenticated silent media with a fresh native player and an
+                    // initial offset; distinguish native seeking from initialization.
+                    // Always rethrow the original direct-seek failure.
+                    Console.WriteLine($"V8_SILENT_DIRECT_SEEK_FAILED {original.Message} stream={stream.Position}/{stream.Length}");
+                    try
+                    {
+                        Click("表示を消す");
+                        await video.NativePlaybackStopped.WaitAsync(deadline.Token);
+                        Assert.False(stream.CanRead);
+                        video.SmokeStartTimeSeconds=10;
+                        passwordBox.Text=password; Click("MP4を開く"); await IdleAsync();
+                        Stream diagnosticStream=Assert.IsAssignableFrom<Stream>(video.Input);
+                        await WaitForAsync(()=>video.ObservePlayback() is {HasNativeSurface:true,IsSeekable:true,State:LibVLCSharp.Shared.VLCState.Playing,DisplayedPictures:>0} o
+                            && Math.Abs(o.Position-10000)<=1800,"diagnostic fresh start-time target");
+                        var diagnosticLanded=video.ObservePlayback()!.Value;
+                        Console.WriteLine($"V8_SILENT_FRESH_OFFSET_LANDED time={diagnosticLanded.Position} fraction={diagnosticLanded.Fraction} frames={diagnosticLanded.DisplayedPictures} stream={diagnosticStream.Position}/{diagnosticStream.Length}");
+                        await WaitForAsync(()=>video.ObservePlayback() is {State:LibVLCSharp.Shared.VLCState.Playing} o
+                            && o.Position>=diagnosticLanded.Position+100&&o.DisplayedPictures>diagnosticLanded.DisplayedPictures&&!video.IsSeekPending,"diagnostic fresh start-time decoded motion");
+                        var recovered=video.ObservePlayback()!.Value;
+                        Assert.Equal(0,recovered.DecodedAudio);
+                        Console.WriteLine($"V8_SILENT_FRESH_OFFSET_DIAGNOSTIC_MOTION time={recovered.Position} fraction={recovered.Fraction} frames={recovered.DisplayedPictures} stream={diagnosticStream.Position}/{diagnosticStream.Length}");
+                        Click("表示を消す");
+                        await video.NativePlaybackStopped.WaitAsync(deadline.Token);
+                        Assert.False(diagnosticStream.CanRead);
+                    }
+                    catch (Exception diagnostic) { Console.WriteLine($"V8_SILENT_FRESH_OFFSET_DIAGNOSTIC_FAILED {diagnostic.GetType().Name}: {diagnostic.Message}"); }
+                    finally { video.SmokeStartTimeSeconds=null; }
+                    throw;
+                }
+                var after=video.ObservePlayback()!.Value;
+                Assert.Equal(0,after.DecodedAudio);
+                Console.WriteLine($"V8_SIGNED_SILENT_SEEK_REAL_UI step={i+1} target={target} position={after.Position} frames={after.DisplayedPictures} decodedAudio={after.DecodedAudio}");
+            }
+            Click("表示を消す");
+            await video.NativePlaybackStopped.WaitAsync(deadline.Token);
+            Assert.Null(video.Input); Assert.Null(video.ObservePlayback()); Assert.False(stream.CanRead);
+            Assert.False(video.IsSeekPending); Assert.Empty(passwordBox.Text??"");
+            Console.WriteLine("V8_DESKTOP_SIGNED_SILENT_MP4_WIN32: six actual seeks, sustained decoded motion, no audio, native close released.");
         }
         // The caller now cancels the real session and ensures that the dialog and content clear.
         Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_WIN32: exact text visible; wrong password, close and selection cleared.");

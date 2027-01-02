@@ -37,20 +37,23 @@ public sealed class VideoPreview : NativeControlHost
 
     // Read-only diagnostics used by the stand-alone native UI smoke test.
     internal (VLCState State, long Position, bool HasNativeSurface, bool IsSeekable,
-        int DisplayedPictures, int DecodedAudio)? ObservePlayback()
+        int DisplayedPictures, int DecodedAudio, float Fraction, long Duration)? ObservePlayback()
     {
         if (_player is not { } player || _media is not { } media) return null;
         bool attached = _surface is { Handle: not 0 } surface && (OperatingSystem.IsMacOS()
             ? player.NsObject == surface.Handle : OperatingSystem.IsLinux()
             ? player.XWindow == unchecked((uint)surface.Handle) : player.Hwnd == surface.Handle);
         var stats = media.Statistics;
-        return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio);
+        return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio, player.Position, player.Length);
     }
 
     internal Task NativePlaybackStopped => Task.WhenAll(_stopping, _starting);
     internal bool IsPreparingPlayback => !_starting.IsCompleted;
     internal bool HasAvailableNativeSurface => _surface is { Handle: not 0 };
     internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
+    // Native synthetic smoke fixture only: compare fresh media initialization
+    // at an offset with seeking the already playing media. Never set by UI.
+    internal int? SmokeStartTimeSeconds { get; set; }
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
@@ -176,6 +179,8 @@ public sealed class VideoPreview : NativeControlHost
         {
             _media.AddOption(":demux=mp4");
             _media.AddOption(":no-sub-autodetect-file");
+            if (SmokeStartTimeSeconds is int start && start > 0)
+                _media.AddOption(":start-time=" + start.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         if (!player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
     }
