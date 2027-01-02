@@ -14,6 +14,11 @@ internal static class V8StockPgBrowserQualification
 {
     internal const string FileName = "browser-production-path.txt";
     internal static readonly byte[] Oracle = Encoding.UTF8.GetBytes("通常HTTPS経路のファイル共有を検証します。\n" + new string('q', 2033));
+    internal const string PhotoName = "browser-production-photo.png";
+    // Synthetic 2x2 opaque RGBA: red, green, blue, white.
+    internal static readonly byte[] PhotoOracle = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNBgAAEnICff5q7YNAAAAAElFTkSuQmCC");
+    internal static bool IncludesPhoto => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_TWO_CONTEXTS") != "1"
+        && Environment.GetEnvironmentVariable("CISTANAS_QA_PG_RECIPIENT_REVOKE") != "1";
     internal const string SlotPassword = "synthetic browser-only receive slot 51!";
     internal static async Task<(Guid VolumeId, Guid SlotId)> RunAsync(Uri origin, string certificateSpkiSha256,
         Guid deployment, V8ContactIdentityCard ownerCard, string ownerLogin, byte[] ownerCommunication, byte[] ownerPassword,
@@ -136,6 +141,26 @@ internal static class V8StockPgBrowserQualification
             await page.Locator("#v8-owner-upload-confirm").ClickAsync();
             await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true })
                 .WaitForAsync(new() { Timeout = timeout });
+            if (IncludesPhoto)
+            {
+                // Actual second file through the ordinary upload picker, not
+                // API seeding. Preserve the existing text file and share.
+                await Fill(page, "#v8-volume-password", pass);
+                await page.Locator("#v8-owner-unlock").ClickAsync();
+                await Assertions.Expect(page.Locator("#v8-owner-namespace")).ToContainTextAsync(FileName, new() { Timeout = timeout });
+                await page.Locator("#v8-owner-upload").WaitForAsync(new() { Timeout = timeout });
+                await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
+                    { Name = PhotoName, MimeType = "image/png", Buffer = PhotoOracle });
+                await Fill(page, "#v8-volume-password", pass);
+                await Fill(page, "#v8-owner-upload-signing-password", signing);
+                int beforePhoto = Volatile.Read(ref writes);
+                await page.Locator("#v8-owner-upload-root").ClickAsync();
+                await Assertions.Expect(page.Locator("#v8-owner-upload-prepared")).ToContainTextAsync(PhotoName, new() { Timeout = timeout });
+                Assert.Equal(beforePhoto, Volatile.Read(ref writes));
+                await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+                await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true })
+                    .WaitForAsync(new() { Timeout = timeout });
+            }
             await Fill(page, "#v8-share-slot", slot.ToString("D"));
             await Fill(page, "#v8-share-recipient", receiverCard.UserId);
             await Fill(page, "#v8-share-fingerprint", receiverCard.Fingerprint);
@@ -271,6 +296,51 @@ internal static class V8StockPgBrowserQualification
                 // Original explicit download and independent pair verification remain.
                 await selectedFile.ClickAsync(new() { Timeout = timeout });
                 Assert.Equal(Convert.ToHexString(SHA256.HashData(Oracle)), await ReadRecipient(page));
+                if (IncludesPhoto)
+                {
+                    var photo = page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button,
+                        new() { Name = "ファイル: " + PhotoName, Exact = true });
+                    var canvas = page.Locator("#v8-received-preview-image");
+                    Interlocked.Exchange(ref previewWrites, 0);
+                    Interlocked.Exchange(ref previewChunks, 0);
+                    Interlocked.Exchange(ref previewLimited, 0);
+                    Interlocked.Exchange(ref previewDownloads, 0);
+                    Volatile.Write(ref measuring, true);
+                    var photoElapsed = System.Diagnostics.Stopwatch.StartNew();
+                    for (int i = 0; i < 50; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await photo.ClickAsync(new() { Timeout = timeout });
+                        await Fill(page, "#v8-received-slot-password", SlotPassword);
+                        await page.Locator("#v8-received-image-preview").ClickAsync();
+                        await canvas.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = timeout });
+                        Assert.Equal(2, await canvas.EvaluateAsync<int>("c => c.width"));
+                        Assert.Equal(2, await canvas.EvaluateAsync<int>("c => c.height"));
+                        Assert.Equal(new[] {255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255},
+                            await canvas.EvaluateAsync<int[]>("c => Array.from(c.getContext('2d').getImageData(0,0,2,2).data)"));
+                        await Assertions.Expect(page.Locator("#v8-received-error")).ToHaveCountAsync(0);
+                        await close.ClickAsync(new() { Timeout = timeout });
+                        await Assertions.Expect(canvas).ToHaveCountAsync(0);
+                        await Assertions.Expect(page.Locator("#v8-received-preview-text")).ToHaveCountAsync(0);
+                        await Assertions.Expect(page.Locator("#v8-received-image-preview")).ToHaveCountAsync(0);
+                        await Assertions.Expect(page.Locator("#v8-received-slot-password")).ToHaveValueAsync("");
+                    }
+                    Volatile.Write(ref measuring, false);
+                    photoElapsed.Stop();
+                    Assert.Equal(0, Volatile.Read(ref previewWrites));
+                    Assert.Equal(0, Volatile.Read(ref previewDownloads));
+                    Assert.Equal(0, Volatile.Read(ref previewLimited));
+                    Assert.True(Volatile.Read(ref previewChunks) > 0);
+                    Assert.Equal(revision, await page.Locator("#v8-received-revision").TextContentAsync());
+                    Console.WriteLine($"V8_R296_PG_BROWSER_RECIPIENT_ACTUAL_PHOTO_CYCLES PNG=50 PIXELS_EQUAL DOM_CLEARED_EACH_CLOSE ELAPSED_MS={photoElapsed.ElapsedMilliseconds} CHUNK_REQUESTS={Volatile.Read(ref previewChunks)} NO_WRITES NO_DOWNLOADS NO_RATE_REJECTIONS REVISION_UNCHANGED");
+                    await photo.ClickAsync(new() { Timeout = timeout });
+                    await Fill(page, "#v8-received-slot-password", SlotPassword);
+                    var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(), new() { Timeout = timeout });
+                    Assert.Equal(PhotoName, download.SuggestedFilename);
+                    byte[] bytes = await File.ReadAllBytesAsync(await download.PathAsync(), ct);
+                    try { Assert.Equal(PhotoOracle, bytes); }
+                    finally { CryptographicOperations.ZeroMemory(bytes); await download.DeleteAsync(); }
+                }
             }
         }
         Console.WriteLine($"V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA={Convert.ToHexString(SHA256.HashData(Oracle))}");
