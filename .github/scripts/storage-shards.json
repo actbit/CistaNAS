@@ -255,7 +255,8 @@
         "CistaNAS.StorageTests.V8PgSlotHistoryInterruptedQualification.RealStoppedMixedUpgradeInterruptedBeforeClosedAndOrdinaryWriterRefused",
         "CistaNAS.StorageTests.V8PgSlotHistoryOrdinaryResumeQualification.IndependentlyRestoredG4AndUnchangedV7FullPlaintext",
         "CistaNAS.StorageTests.V8PgSlotHistoryOrdinaryResumeQualification.SamePhysicalStoppedSchemaUpgradeResumesOrdinaryHttpsG4",
-        "CistaNAS.StorageTests.V8StandardLocalOldSchemaUpgradeQualification.ExplicitStoppedUpgradeReopensOrdinaryHostAndPreservesActiveRecipient"
+        "CistaNAS.StorageTests.V8StandardLocalOldSchemaUpgradeQualification.ExplicitStoppedUpgradeReopensOrdinaryHostAndPreservesActiveRecipient",
+        "CistaNAS.StorageTests.V8StandardLocalOrdinaryProgramTests.OrdinaryUnusedReceiverSlotEditThroughActualAndroidAndIndependentBackups"
       ]
     }
   },
