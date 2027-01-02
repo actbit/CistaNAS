@@ -3028,6 +3028,7 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     // The original request and ciphertext are retried after actual
                     // provider capacity is restored; no new encryption or operation.
                     var accepted = await base.SendAsync(request, ct);
+                    await ObserveS3CapacityRetryAsync(accepted.StatusCode, initial: true);
                     Assert.Equal(System.Net.HttpStatusCode.OK, accepted.StatusCode);
                     initialCapacityArmed = false;
                     initialCapacityObserved = true;
@@ -3394,6 +3395,80 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                 Console.WriteLine($"V8_RISK_S3_CAPACITY ID=R-106 ACTUAL_PROVIDER_FILESYSTEM_ENOSPC HTTP={firstStatus}/{repeatedStatus} OLD_G1 ONE_BOUND_ORDINAL NO_READY_NO_RECEIPT DB_SHA={bound.Db} OBJECTS_SHA={bound.Objects}");
         }
 
+        private static async Task ObserveS3CapacityRetryAsync(System.Net.HttpStatusCode status, bool initial)
+        {
+            // Diagnostic only; no readiness wait, new request, retry or access
+            // to credentials/container environment. Preserve the original status
+            // assertion even if the hosted fixture's diagnostics are unavailable.
+            Console.WriteLine($"V8_RISK_S3_CAPACITY_RETRY INITIAL={initial} HTTP={(int)status}");
+            if (status == System.Net.HttpStatusCode.OK || !OperatingSystem.IsLinux()
+                || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true"
+                || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
+                return;
+            try
+            {
+                string runner = Path.GetFullPath(Environment.GetEnvironmentVariable("RUNNER_TEMP")!) + Path.DirectorySeparatorChar;
+                string mount = Path.GetFullPath(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_S3_CAPACITY_MOUNT")!);
+                if (!mount.StartsWith(runner, StringComparison.Ordinal)
+                    || !Path.GetFileName(mount).StartsWith("cista-s3-capacity.", StringComparison.Ordinal))
+                    return;
+                async Task<(string Output, string Error)> Read(string command, params string[] args)
+                {
+                    var spec = new ProcessStartInfo(command)
+                    { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                    foreach (var arg in args) spec.ArgumentList.Add(arg);
+                    using var proc = Process.Start(spec) ?? throw new IOException("Could not start capacity diagnostic.");
+                    var stdout = proc.StandardOutput.ReadToEndAsync();
+                    var stderr = proc.StandardError.ReadToEndAsync();
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    try { await proc.WaitForExitAsync(limit.Token); }
+                    catch (OperationCanceledException)
+                    {
+                        if (!proc.HasExited) proc.Kill();
+                        throw;
+                    }
+                    if (proc.ExitCode != 0) throw new IOException("Capacity diagnostic command failed.");
+                    return (await stdout, await stderr);
+                }
+                if ((await Read("stat", "-f", "-c", "%T", mount)).Output.Trim() != "tmpfs"
+                    || (await Read("findmnt", "-n", "-o", "TARGET", "--target", mount)).Output.Trim() != mount)
+                    return;
+                var space = (await Read("stat", "-f", "-c", "%a:%S", mount)).Output.Trim();
+                if (space.Split(':') is [var blocks, var blockSize]
+                    && long.TryParse(blocks, out long available) && long.TryParse(blockSize, out long bytes)
+                    && available >= 0 && bytes > 0)
+                    Console.WriteLine($"V8_RISK_S3_CAPACITY_RETRY_FREE_BYTES={checked(available * bytes)}");
+                const string image = "chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168";
+                string[] ids = (await Read("docker", "ps", "--filter", "ancestor=" + image, "--format", "{{.ID}}"))
+                    .Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                if (ids.Length != 1 || ids[0].Length != 12 || !ids[0].All(Uri.IsHexDigit))
+                    return;
+                const string mountFormat = "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}";
+                if ((await Read("docker", "inspect", "--format", mountFormat, ids[0])).Output.Trim() != Path.Combine(mount, "data"))
+                    return;
+                var log = await Read("docker", "logs", "--timestamps", "--since", "2m", "--tail", "200", ids[0]);
+                // Report only a bounded count and latest timestamp, never raw
+                // upstream log text, which may contain secrets.
+                var diskSpaceMessages = (log.Output + "\n" + log.Error).Split('\n').Where(line =>
+                    line.Contains("dir /data ", StringComparison.Ordinal)
+                    && line.Contains("free", StringComparison.OrdinalIgnoreCase)).ToArray();
+                DateTimeOffset? latest = null;
+                foreach (string line in diskSpaceMessages)
+                {
+                    string timestamp = line.Split(' ', 2)[0];
+                    if (DateTimeOffset.TryParse(timestamp, System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.AssumeUniversal, out var observed)
+                        && (latest is null || observed > latest.Value))
+                        latest = observed;
+                }
+                Console.WriteLine($"V8_RISK_S3_CAPACITY_RETRY_PROVIDER_DISK_MESSAGES={diskSpaceMessages.Length} LATEST_UTC={latest?.ToUniversalTime():O}");
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine($"V8_RISK_S3_CAPACITY_RETRY_DIAGNOSTIC_UNAVAILABLE={error.GetType().Name}");
+            }
+        }
+
         private async Task RejectActualS3WritesAsync(HttpRequestMessage request, V8FileDekContext file,
             byte[] bytes, byte[] digest, CancellationToken ct)
         {
@@ -3585,6 +3660,8 @@ internal sealed class V8MixedStockProtocolQualification : IDisposable
                     if (S3CapacityRequested)
                         await RejectActualS3CapacityAsync(request, file, bytes, digest, ct);
                     using var acknowledged = await base.SendAsync(request, ct);
+                    if (S3CapacityRequested)
+                        await ObserveS3CapacityRetryAsync(acknowledged.StatusCode, initial: false);
                     Assert.Equal(System.Net.HttpStatusCode.OK, acknowledged.StatusCode);
                     stageReceipt = await acknowledged.Content.ReadAsByteArrayAsync(ct);
                     await AssertGenerationAsync(file, 1, ct);
