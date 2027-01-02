@@ -18,7 +18,7 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Token);
         using (var invalid = await anonymous.PostAsJsonAsync("/api/v1/auth/login", new
         {
-            username = AspireFixture.Username, password = new string('x', 257)
+            username = AspireFixture.Username, password = ""
         }))
             await AssertValidationErrorAsync(invalid, "Password");
         using (var valid = await anonymous.PostAsJsonAsync("/api/v1/auth/login", new
@@ -38,6 +38,16 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
             username = user, password = "short", role = "user"
         }))
             await AssertValidationErrorAsync(invalid, "Password");
+        using (var oversized = await admin.PostAsJsonAsync("/api/v1/account/users", new
+        {
+            username = user, password = new string('x', 257), role = "user"
+        }))
+            await AssertValidationErrorAsync(oversized, "Password");
+        using (var oversized = await admin.PostAsJsonAsync("/api/v1/auth/change-password", new
+        {
+            oldPassword = AspireFixture.Password, newPassword = new string('x', 257)
+        }))
+            await AssertValidationErrorAsync(oversized, "NewPassword");
         using (var users = await admin.GetAsync("/api/v1/account/users"))
         {
             users.EnsureSuccessStatusCode();
@@ -63,6 +73,14 @@ public sealed class HttpRequestValidationTests(AspireFixture fixture)
             name = volume, password = AspireFixture.Password, encrypted = true
         }))
             Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        using (var invalid = await admin.PostAsJsonAsync($"/api/v1/volumes/{volume}/grant", new
+        {
+            targetUsername = user, targetPassword = "", granterPassword = ""
+        }))
+        {
+            await AssertValidationErrorAsync(invalid, "TargetPassword");
+            await AssertValidationErrorAsync(invalid, "GranterPassword");
+        }
         using (var locked = await admin.PostAsync($"/api/v1/volumes/{volume}/lock", null))
             Assert.Equal(HttpStatusCode.NoContent, locked.StatusCode);
         // Desktop and CLI do not send the optional legacy username or volume name.
