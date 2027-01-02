@@ -34,7 +34,7 @@
 - 安定した導入 ID、完全な独立所有者 pin 集合、停止済み・ドレイン済み writer、直接 HTTPS、独立復元で検証済みの閉じた claim。
 - 初回署名作成と独立空 DB への取得・準備後、明示的に `NormalPostgreSqlWriteServing` を有効化する。署名必須共存は [混在三面資格](v8-mixed-admission.ja.md) と [署名必須通常運用](v8-strict-signed-normal-writer.ja.md) に従う。
 - 停止時に active のまま保持し、新しい独立 PG dump/restore と両オブジェクト領域の一致を確認して正確な WriterId/Revision を指定し close。古いバックアップ・停止未確認・部分 claim では閉鎖しない。
-- 独立復元の内容検証と、別 DB・別 S3 バケット／prefix で通常稼働することは別の条件。現行 prepare は複製済み claim を拒否し、DB OID と保存先に束縛された claim をそのまま引き継げない。PG/S3 の明示的な安全な復旧再バインドは未実装。元・復元先の claim を消去して起動しない。安全な別復元先での通常認証も追加検証対象。
+- 独立復元の内容検証と、別 DB・別 S3 バケット／prefix で通常稼働することは別の条件。現行 prepare は複製済み claim を拒否し、DB OID と保存先に束縛された claim をそのまま引き継げない。PG/S3 の明示的な安全な復旧再バインドは未実装。元・復元先の claim を消去して起動しない。実 PG17.12／SeaweedFS4.58 の #515 では、複製済み閉じた claim を持つ復元先の未準備通常起動と誤った local 読取専用モードが listener 起動前に拒否され、元／復元先の DB 論理 cut・両保存先・claim・保持 dump が不変であることを確認した（実試験 1/1、CI 24/24）。安全な別復元先での通常認証も追加検証対象。
 
 [PG writer オペレーター](v8-postgresql-writer-operator.ja.md)、[停止ペア](v8-offline-postgresql-pair.md)、[バックアップと復元](backup-recovery-checks.ja.md) を参照してください。
 
