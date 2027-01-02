@@ -1832,7 +1832,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
                                 ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint
                             })));
-                            async Task VerifyDetachedOperatorAsync(Guid revision, int expectedExit, string? v8Bucket = null)
+                            async Task VerifyDetachedOperatorAsync(Guid revision, int expectedExit, string? v8Bucket = null, string? targetConnection = null, string? retainedConnection = null, string? s3Access = null, string? s3Secret = null)
                             {
                                 string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!;
                                 var start = new ProcessStartInfo("dotnet")
@@ -1848,16 +1848,16 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     "--verification-timeout-seconds", "120" }) start.ArgumentList.Add(arg);
                                 var env = start.Environment;
                                 env["CistaNas__Database__Provider"] = "postgresql";
-                                env["CistaNas__Database__ConnectionString"] = restoredCandidate.Database.GetConnectionString()!;
-                                env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = retainedDb.Database.GetConnectionString()!;
+                                env["CistaNas__Database__ConnectionString"] = targetConnection ?? restoredCandidate.Database.GetConnectionString()!;
+                                env["CISTANAS_V8_RETAINED_PG_CONNECTION"] = retainedConnection ?? retainedDb.Database.GetConnectionString()!;
                                 env["CistaNas__Storage__Provider"] = "s3";
                                 env["CistaNas__Storage__BucketOrContainer"] = restoredLegacyBucket;
                                 env["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
                                 env["CistaNas__Storage__EndpointOverride"] = endpoint.AbsoluteUri;
                                 env["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-r139-restored";
                                 env["CistaNas__Storage__EnableImmutableCreate"] = "true";
-                                env["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
-                                env["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+                                env["AWS_ACCESS_KEY_ID"] = s3Access ?? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+                                env["AWS_SECRET_ACCESS_KEY"] = s3Secret ?? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
                                 env.Remove("AWS_SESSION_TOKEN");
                                 const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
                                 env[mode + "RequireSignedVolumeCreationProofs"] = "true";
@@ -1892,6 +1892,45 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }
                             await VerifyDetachedOperatorAsync(Guid.NewGuid(), 3);
                             await VerifyDetachedOperatorAsync(sourceClosed.State.Revision, 0);
+
+                            // Optional isolated least-privilege qualification.
+                            // No mutation is attempted against the retained or
+                            // positive candidate stores; the SQL role has only SELECT.
+                            string? readAccess = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_READ_ACCESS");
+                            string? readSecret = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_READ_SECRET");
+                            if (!string.IsNullOrWhiteSpace(readAccess) && !string.IsNullOrWhiteSpace(readSecret))
+                            {
+                                string role = "qa_read_" + Guid.NewGuid().ToString("N");
+                                string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+                                async Task<string> ReadOnlyConnectionAsync(AppDbContext db, bool createRole)
+                                {
+                                    var builder = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()!);
+                                    await using (var admin = new NpgsqlConnection(builder.ConnectionString))
+                                    {
+                                        await admin.OpenAsync();
+                                        if (createRole)
+                                        {
+                                            await using var create = new NpgsqlCommand("CREATE ROLE " + role + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '" + password + "'; ALTER ROLE " + role + " SET default_transaction_read_only = on", admin);
+                                            await create.ExecuteNonQueryAsync();
+                                        }
+                                        await using var grant = new NpgsqlCommand("GRANT USAGE ON SCHEMA public TO " + role + "; GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role + "; GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO " + role, admin);
+                                        await grant.ExecuteNonQueryAsync();
+                                    }
+                                    builder.Username = role; builder.Password = password; builder.Pooling = false;
+                                    await using (var reader = new NpgsqlConnection(builder.ConnectionString))
+                                    {
+                                        await reader.OpenAsync();
+                                        await using var check = new NpgsqlCommand("SELECT current_setting('transaction_read_only') = 'on' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND (has_table_privilege(current_user, format('%I.%I', schemaname, tablename), 'INSERT') OR has_table_privilege(current_user, format('%I.%I', schemaname, tablename), 'UPDATE') OR has_table_privilege(current_user, format('%I.%I', schemaname, tablename), 'DELETE') OR has_table_privilege(current_user, format('%I.%I', schemaname, tablename), 'TRUNCATE'))) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_sequences WHERE schemaname = 'public' AND (has_sequence_privilege(current_user, format('%I.%I', schemaname, sequencename), 'USAGE') OR has_sequence_privilege(current_user, format('%I.%I', schemaname, sequencename), 'UPDATE')))", reader);
+                                        Assert.True((bool)(await check.ExecuteScalarAsync())!);
+                                    }
+                                    return builder.ConnectionString;
+                                }
+                                string retainedRead = await ReadOnlyConnectionAsync(retainedDb, true);
+                                string candidateRead = await ReadOnlyConnectionAsync(restoredCandidate, false);
+                                await VerifyDetachedOperatorAsync(sourceClosed.State.Revision, 0, targetConnection: candidateRead,
+                                    retainedConnection: retainedRead, s3Access: readAccess, s3Secret: readSecret);
+                                Console.WriteLine("V8_R139_PG_DETACHED_READ_ONLY_CREDENTIALS PG_SELECT_ONLY READ_ONLY_TRANSACTION S3_READ_LIST_OPERATOR_VERIFIED");
+                            }
 
                             // A complete signed namespace alone is insufficient:
                             // verify a separate synthetic V8 bucket with an extra
