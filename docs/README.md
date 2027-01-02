@@ -9,7 +9,7 @@
 - [CistaNAS V7 グループ鍵共有](CistaNAS-v7-hybrid-kem.md)
 - [CistaNAS V8: DEK ラップとボリュームスロット（現行設計と実装状況）](CistaNAS-v8-volume-slots-design.md)
 - [バックアップの収録と復元の確認](backup-recovery-checks.ja.md)
-- [V8 現行実装・検証状況（2027-01-01）](v8-current-status.ja.md)
+- [V8 現行実装・検証状況（2027-01-02）](v8-current-status.ja.md)
 
 ## V8 署名・ストレージと復元（段階／プロファイル別）
 
@@ -62,7 +62,7 @@
 - [V8 Webブラウザクライアントの所有者パスワード解除基盤](v8-browser-owner-wrap.ja.md)
 - [V8 ブラウザ受領ボリューム・名前空間（検証段階）](v8-browser-received-namespace.ja.md)
 - [V8 ブラウザ受領のテキスト・写真・明示保存の検証範囲](v8-browser-received-preview-save.ja.md)
-- [V8 ブラウザ受信スロット作成・未使用編集](v8-browser-receiver-slot-create.ja.md)
+- [V8 ブラウザ受信スロット作成・未使用／使用中編集](v8-browser-receiver-slot-create.ja.md)
 - [通常 V8 デスクトップ所有ファイル操作](v8-desktop-normal-file-operations.ja.md)
 - [Private Linux V8 pinned read handles and RAM cache](v8-fuse-pinned-read-cache.md)
 - [Private Linux V8 nested empty mkdir](v8-fuse-verified-child-mkdir.md)
