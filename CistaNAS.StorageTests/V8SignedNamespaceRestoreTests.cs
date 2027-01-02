@@ -1821,6 +1821,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 "paired-multi/" + deployment.ToString("N") + "-r139-restored", restoredLegacyBucket,
                                 restoredV8Bucket, owner, stockLoginPassword);
                             await restoredProtocol.VerifyRestoredClaimRefusesBeforeListenAsync(actualCuts);
+                            await restoredProtocol.VerifyRestoredClaimRefusesUnpreparedModesBeforeListenAsync();
                             Assert.Equal(sourceClosed, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(candidate, liveV8, default, mixed));
                             Assert.Equal(copied, await V8PostgreSqlWriterAdmission.InspectStoppedAsync(restoredCandidate, restoredV8, default, restoredMixed));
                             Assert.Null(await V8WriterStorageAdmission.ReadAsync(restoredV8, default));
@@ -1835,6 +1836,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Assert.Equal(restoredLegacyBefore, await V8MixedLegacyCutVerifier.ComputeObjectsAsync(restoredLegacy, legacyBudget.MaxCiphertextBytes));
                             await using (var r139DumpStream = File.OpenRead(dumpPath)) Assert.Equal(dumpSha, await SHA256.HashDataAsync(r139DumpStream));
                             Console.WriteLine("V8_R139_PG_INDEPENDENT_CLOSED_RESTORE EXACT_PAIRED_DATA COPIED_CLAIM_PREPARE_REFUSED ORDINARY_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
+                            Console.WriteLine("V8_R139_PG_RESTORED_UNPREPARED_ORDINARY_AND_LOCAL_READ_ONLY_REFUSED_BEFORE_LISTEN BOTH_DB_AND_STORES_UNCHANGED");
                         }
 
 
