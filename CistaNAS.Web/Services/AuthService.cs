@@ -55,8 +55,10 @@ public sealed class AuthService(
             return null;
         }
 
-        // 認証成功時に失敗カウンタをリセット
-        await accountService.ResetAccessFailedCountAsync(user);
+        // 認証成功時に失敗カウンタをリセット。競合などで永続化できなければ
+        // 古い認証状態でトークンを発行しない。再試行は新しい認証要求で行う。
+        if (!await accountService.ResetAccessFailedCountAsync(user))
+            return null;
 
         logger.LogInformation("ログイン成功: ユーザー '{Username}'", username);
         return await IssueTokenAsync(user);

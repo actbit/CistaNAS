@@ -315,12 +315,22 @@ public sealed class AccountService(
         => await userManager.IsLockedOutAsync(user);
 
     /// <summary>認証失敗回数をインクリメント。</summary>
-    public async Task AccessFailedAsync(ApplicationUser user)
-        => await userManager.AccessFailedAsync(user);
+    public async Task<bool> AccessFailedAsync(ApplicationUser user)
+    {
+        var result = await userManager.AccessFailedAsync(user);
+        if (!result.Succeeded)
+            logger.LogWarning("認証失敗カウンタの更新が確定しませんでした。");
+        return result.Succeeded;
+    }
 
-    /// <summary>認証失敗カウンタをリセット。</summary>
-    public async Task ResetAccessFailedCountAsync(ApplicationUser user)
-        => await userManager.ResetAccessFailedCountAsync(user);
+    /// <summary>認証失敗カウンタをリセット。競合などで確定できなければ false。</summary>
+    public async Task<bool> ResetAccessFailedCountAsync(ApplicationUser user)
+    {
+        var result = await userManager.ResetAccessFailedCountAsync(user);
+        if (!result.Succeeded)
+            logger.LogWarning("認証失敗カウンタのリセットが確定しませんでした。");
+        return result.Succeeded;
+    }
 
     /// <summary>パスワードを変更し、サーバー暗号化ボリュームの KEK を再ラップ。E2EE の鍵は変更しない。</summary>
     public async Task<bool> ChangePasswordAsync(string username, string oldPassword, string newPassword)
