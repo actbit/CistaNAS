@@ -11,3 +11,7 @@
 ## 実障害時の確定保全（2027-01-02）
 
 [7系統の実回帰](https://github.com/actbit/CistaNAS/actions/runs/53290816968) の明示準備済み PostgreSQL/SeaweedFS 構成では、tablespace の実 ENOSPC（SQLSTATE 53100、HTTP 500）で旧 G1 と DB/オブジェクト集合を保全し確定 receipt を追加せず、、容量回復後の同じ確定操作は HTTP 200。S3 の条件付き作成衝突は実 412 を返し、旧 G1 を変更せず、正常な保存と独立 G1/G2・現行 G3 の全 SHA を確認した。[DB/S3 障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) では PG 読取専用・確定後応答喪失・S3 実容量枯渇も確認した。従来の全 writer gate・検証済み停止ペアを維持し、復元先再バインドは別。
+
+## 通常 HTTPS 書込みの追加実証（2027-01-02）
+
+[同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043) は同名・別操作 ID の片方のみ確定（敗者409・本文取得/ステージ/admission/receiptなし）、[順序外保存](https://github.com/actbit/CistaNAS/actions/runs/53298511711) は欠落 ordinal の確定を拒否して旧 G1 を維持し同一操作を確定。[#526](https://github.com/actbit/CistaNAS/pull/526) の実 [Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53304962930)・[Windows Dokan](https://github.com/actbit/CistaNAS/actions/runs/53304962896) の競合では2ファイルの3世代独立復元 SHA と receipt が一致し敗者の admission はなし。 [4GiB+1 B の実 Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53295591263) は明示大容量プロファイルで3世代全 SHA と独立復元を確認した。性能保証、無条件の大容量許可、別物理構成への安全な復旧再稼働は含まない。

@@ -25,3 +25,7 @@ budget for large pairs; the default stopped backup limit does not silently
 change. This is a private sequential replacement milestone, not general
 random writes beyond the current differential geometry, arbitrary hierarchy,
 or ordinary product startup activation. Those require further work.
+
+### Scoped 4 GiB + 1 byte qualification (2027-01-02)
+
+A later explicitly configured [native Linux FUSE/PG/S3 qualification](https://github.com/actbit/CistaNAS/actions/runs/53295591263) wrote 4,294,967,297 bytes (4097 logical pages at 1 MiB) and verified three complete native readbacks and independent retained G1–G3 full SHA values. This is evidence for that large-file profile, not a 64 GiB transfer, a default admission change, or a latency guarantee. See [current status](v8-current-status.ja.md) for timing and deployment constraints.

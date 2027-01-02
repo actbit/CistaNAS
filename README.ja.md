@@ -20,6 +20,8 @@
 
 追加の [容量・DB・受領者7系統](https://github.com/actbit/CistaNAS/actions/runs/53290816968) と [DB/S3 障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) は全成功。実 DB 枯渇、条件付き S3 衝突、容量境界、独立セッション、旧世代保全と独立復元を確認しました。全リスク回帰・復旧機能の完成を意味しません。
 
+追加の [PG/S3 同時作成](https://github.com/actbit/CistaNAS/actions/runs/53295597043)、[SQLite](https://github.com/actbit/CistaNAS/actions/runs/53298516855)・[PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53298511711) の順序外書込み、[#526](https://github.com/actbit/CistaNAS/pull/526) の実 [Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53304962930)・[Windows Dokan](https://github.com/actbit/CistaNAS/actions/runs/53304962896) 競合書込みが合格。明示した大容量プロファイルでは [4GiB+1 B](https://github.com/actbit/CistaNAS/actions/runs/53295591263) の実 Linux FUSE 3世代書込・全 SHA・独立復元を確認しました。大容量時の確定・全量読取の時間は長く、性能の合格・既定上限の変更を意味しません。
+
 - [V8 設計](docs/CistaNAS-v8-volume-slots-design.md)
 - [現行の構成、書き込み資格、復元手順と制約](docs/v8-current-status.ja.md)
 - [全ドキュメント索引](docs/README.md)

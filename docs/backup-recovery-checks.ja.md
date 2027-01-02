@@ -14,3 +14,5 @@
 ## 障害と独立復元の追加実証（2027-01-02）
 
 [DB/S3 障害4系統](https://github.com/actbit/CistaNAS/actions/runs/53288677951) と [容量・DB・受信者7系統](https://github.com/actbit/CistaNAS/actions/runs/53290816968) は、確定前後切断・実 DB/保存領域枯渇・条件付き S3 衝突・容量境界で旧確定データや receipt を保全し、正確な操作の再試行と別保管先での全 SHA 一致を確認した。実 PG/S3 の別 DB と別バケット／prefix への移行・通常ログイン・writer 資格の再設定を実装したものではない。復旧機能は既存機能と回帰の評価後に追加する予定。
+
+追加の [SQLite](https://github.com/actbit/CistaNAS/actions/runs/53298516855)・[PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53298511711) 順序外書込みと [#526](https://github.com/actbit/CistaNAS/pull/526) の実 Windows/Linux 競合は不完全・敗者の確定を拒否し、各 G1–G3 の独立 SHA を照合した。[4GiB+1 B 実 Linux FUSE/PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53295591263) は明示大容量プロファイルの同一ファイル各3世代を独立復元できた。別 DB/別保存先の復元先に書き込み権を自動移行する機能とは別。

@@ -62,6 +62,11 @@
 - [Linux実ネイティブ3系統](https://github.com/actbit/CistaNAS/actions/runs/53285732271) と [Windows実ネイティブ2系統](https://github.com/actbit/CistaNAS/actions/runs/53285732302) でフォルダー作成・移動競合、別ボリューム同名ファイルの並行 G1/G2 の独立 SHA 一致、Linux で S3 遅延時の旧世代・バッファ保全を確認。別ボリューム移動の確認とは異なる。追加の [実Windows/Dokan](https://github.com/actbit/CistaNAS/actions/runs/53285715868) は強制終了後の同一ドライブ再マウントと独立 G3 SHA 一致を確認。
 - [DB/S3 障害4/4](https://github.com/actbit/CistaNAS/actions/runs/53288677951)（同じ試験対象）: SQLite の確定前／後切断・読取専用・ロック・実ローカル容量枯渇、実 PG 読取専用と確定後応答喪失、実 S3 保存領域枯渇。旧世代・確定 receipt の維持、同一操作再試行、独立復元で全 SHA 一致を確認。これらは実際の障害を含む限定したケースで、別物理 DB/S3 への writer 再バインド、復旧機能、全リスク台帳の合格を意味しない。
 
+- [PG/S3 容量競合](https://github.com/actbit/CistaNAS/actions/runs/53295597043)（R073/R082）では同名・別操作 ID の同時作成で片方のみ確定し、敗者は HTTP 409、本文取得・ステージ・admission・receipt なし。独立復元3ファイルの全 SHA 一致。
+- [SQLite の順序外確定](https://github.com/actbit/CistaNAS/actions/runs/53298516855) と [PG/S3 の順序外確定](https://github.com/actbit/CistaNAS/actions/runs/53298511711)（R095/R310/R311）は順序の異なる受領を保持し、欠落 ordinal の確定を HTTP 409 で拒否（G1維持、ready/receipt なし、DB・オブジェクト集合不変）。欠落ステージを補って同一操作で確定、G1/G2 の独立 SHA と現行 G3 を確認。
+- [#526](https://github.com/actbit/CistaNAS/pull/526) の実 [Linux FUSE](https://github.com/actbit/CistaNAS/actions/runs/53304962930) と [Windows Dokan](https://github.com/actbit/CistaNAS/actions/runs/53304962896)（R068/R069）は別認証・別実マウントから同じ G1 を変更し、片方の G2 確定、敗者 fsync I/O エラーと新しいマウントでの確定値を確認。各2,097,153 B の2ファイル、各3世代の独立 SHA・receipt が両 OS で一致し、敗者 admission なし。試験側で個別のモード選択を修正し、複数ログイン後は通常の60秒制限を維持して待機した。製品の制限・writer gate は変更していない（[統合 CI 24/24](https://github.com/actbit/CistaNAS/actions/runs/53304969056)）。
+- [4GiB+1 B の実 Linux FUSE/PG/S3](https://github.com/actbit/CistaNAS/actions/runs/53295591263)（明示大容量、試験対象 `421849c4eae9eb3d1dacb1c0b4f6820e9d6e8623`）は4,294,967,297 Bの G1–G3 を実書込・再読込し、独立保持ペアから各世代の全 SHA 一致。実 native 試験約59分29秒、stock の全試験約90分。G1/G2/G3 の fsync は665.0/898.9/44.4秒、全量読取は334.4/462.7/761.4秒。データ保全を実証した限定条件で、性能目標の達成・既定上限の変更・64GiB実測・全プラットフォーム同等の証明ではない。
+
 個別の回帰ケースに対する実試験は継続中です。個別合格や CI 成功だけではリリース合格や製品全体の完成を意味しません。
 
 ## 残る要件
