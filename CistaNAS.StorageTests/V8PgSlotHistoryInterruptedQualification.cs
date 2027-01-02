@@ -35,15 +35,21 @@ public sealed class V8PgSlotHistoryInterruptedQualification
         var mixed=new V8MixedLegacyStorageSet(legacy,legacyCopy,new(67108864,TimeSpan.FromSeconds(120)));
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(4));var ct=deadline.Token;
         var before=await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db,live,ct,mixed);Assert.True(before.HasValue&&before.Value.Matches);Assert.Equal(m.Claim,before!.Value.State);
+        var fault=Enum.Parse<V8SlotHistoryTransitionPoint>(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_SLOT_HISTORY_FAULT")??"MaintenanceFirstMarker");
+        Assert.Contains(fault,new[]{V8SlotHistoryTransitionPoint.MaintenanceDb,V8SlotHistoryTransitionPoint.MaintenanceFirstMarker,V8SlotHistoryTransitionPoint.SchemaMigrated,V8SlotHistoryTransitionPoint.ClosedDb,V8SlotHistoryTransitionPoint.ClosedFirstMarker});
+        bool schemaCurrent=fault is V8SlotHistoryTransitionPoint.SchemaMigrated or V8SlotHistoryTransitionPoint.ClosedDb or V8SlotHistoryTransitionPoint.ClosedFirstMarker;
+        bool closedDb=fault is V8SlotHistoryTransitionPoint.ClosedDb or V8SlotHistoryTransitionPoint.ClosedFirstMarker;
+        bool sameMarkers=fault is V8SlotHistoryTransitionPoint.MaintenanceDb or V8SlotHistoryTransitionPoint.SchemaMigrated or V8SlotHistoryTransitionPoint.ClosedDb;
+        Task<string> Digest()=>schemaCurrent?V8PostgreSqlLogicalCut.ComputeAsync(db,ct):V8PostgreSqlLogicalCut.ComputePreviousSlotHistoryAsync(db,ct);
         var failure=await Assert.ThrowsAsync<IOException>(()=>V8PostgreSqlWriterAdmission.UpgradeSlotHistoryClosedAsync(db,live,retainedDb,next,projection,retained,history,m.Cuts,intent,true,budget,true,mixed,ct,
-            observeTransition:phase=>{if(phase==V8SlotHistoryTransitionPoint.MaintenanceFirstMarker)throw new IOException("synthetic interrupted mixed marker CAS");}));
+            observeTransition:phase=>{if(phase==fault)throw new IOException("synthetic interrupted mixed marker CAS");}));
         Assert.Equal("synthetic interrupted mixed marker CAS",failure.Message);Assert.True(File.Exists(intent));
-        var partial=await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db,live,ct,mixed);Assert.True(partial.HasValue&&!partial.Value.Matches);Assert.True(V8SlotHistoryMaintenance.IsWriter(partial!.Value.State.WriterId));
-        byte[] one=Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(live,ct)),two=Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(legacy,ct));Assert.False(one.SequenceEqual(two));
-        string logical=await V8PostgreSqlLogicalCut.ComputePreviousSlotHistoryAsync(db,ct);
+        var partial=await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db,live,ct,mixed);Assert.True(partial.HasValue);Assert.Equal(fault==V8SlotHistoryTransitionPoint.SchemaMigrated,partial!.Value.Matches);if(closedDb)Assert.Null(partial.Value.State.WriterId);else Assert.True(V8SlotHistoryMaintenance.IsWriter(partial.Value.State.WriterId));
+        byte[] one=Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(live,ct)),two=Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(legacy,ct));Assert.Equal(sameMarkers,one.SequenceEqual(two));
+        string logical=await Digest();
         using var protocol=new V8MixedStockProtocolQualification(Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")!,Path.Combine(root,"refused-mixed-startup"),db,m.Claim.DeploymentId,m.Prefix,m.LegacyBucket,m.V8Bucket,"qa-snapshot-owner","synthetic-PG-login9!");
         await protocol.VerifyRestoredClaimRefusesBeforeListenAsync(m.Cuts);
-        Assert.Equal(partial,await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db,live,ct,mixed));Assert.Equal(one,await V8WriterStorageAdmission.ReadAsync(live,ct));Assert.Equal(two,await V8WriterStorageAdmission.ReadAsync(legacy,ct));Assert.Equal(logical,await V8PostgreSqlLogicalCut.ComputePreviousSlotHistoryAsync(db,ct));
-        Console.WriteLine("V8_PG_SLOT_HISTORY_MAINTENANCE_FIRST_MARKER_INTERRUPTED_NORMAL_HTTPS_REFUSED_EXACT_SOURCE_UNCHANGED");
+        Assert.Equal(partial,await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db,live,ct,mixed));Assert.Equal(one,await V8WriterStorageAdmission.ReadAsync(live,ct));Assert.Equal(two,await V8WriterStorageAdmission.ReadAsync(legacy,ct));Assert.Equal(logical,await Digest());
+        Console.WriteLine($"V8_PG_SLOT_HISTORY_{fault}_INTERRUPTED_NORMAL_HTTPS_REFUSED_EXACT_SOURCE_UNCHANGED");
     }
 }
